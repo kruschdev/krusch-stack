@@ -23,12 +23,24 @@ import {
   DEFERRED_BRIDGE_TOOL_NAMES,
   PINNED_CORE_TOOL_NAMES
 } from './deferred-bridge.js';
+import {
+  createStackPackRegistry,
+  parsePacksOption,
+  DEFAULT_CORE_TOOL_BUDGET,
+  STACK_ENABLE_PACK_TOOL,
+  STACK_PACK_METADATA
+} from './pack-registry.js';
 
 export {
   createStackDeferredBridge,
   DEFERRED_BRIDGE_TOOLS,
   DEFERRED_BRIDGE_TOOL_NAMES,
-  PINNED_CORE_TOOL_NAMES
+  PINNED_CORE_TOOL_NAMES,
+  createStackPackRegistry,
+  parsePacksOption,
+  DEFAULT_CORE_TOOL_BUDGET,
+  STACK_ENABLE_PACK_TOOL,
+  STACK_PACK_METADATA
 };
 
 const SERVER_TO_COMPONENT = {
@@ -1482,6 +1494,8 @@ export function getStackTools({
   components,
   server,
   deferTools = false,
+  packs,
+  maxCoreTools = DEFAULT_CORE_TOOL_BUDGET,
   pinnedToolNames,
   includeExtended = false
 } = {}) {
@@ -1492,6 +1506,15 @@ export function getStackTools({
       pinnedToolNames: resolveEffectivePinnedTools(server, pinnedToolNames)
     });
     return [...bridge.exposedTools];
+  }
+  const parsedPacks = parsePacksOption(packs);
+  if (parsedPacks !== undefined) {
+    const registry = createStackPackRegistry(rawAllowed, {
+      pinnedToolNames: resolveEffectivePinnedTools(server, pinnedToolNames),
+      initialPacks: parsedPacks,
+      maxCoreTools
+    });
+    return registry.listTools();
   }
   return rawAllowed.map(({ component: _c, ...toolDef }) => toolDef);
 }
@@ -1891,6 +1914,9 @@ export function createMcpServer(options = {}) {
       (process.env.KRUSCH_STACK_DEFER_TOOLS === '1' ||
         process.env.KRUSCH_STACK_DEFER_TOOLS === 'true')
   );
+  const parsedPacks = parsePacksOption(
+    options.packs !== undefined ? options.packs : process.env.KRUSCH_STACK_PACKS
+  );
   const allowedSet = resolveAllowedComponentSet({
     profile: effectiveProfile,
     components: options.components,
@@ -1910,9 +1936,21 @@ export function createMcpServer(options = {}) {
           })
       })
     : null;
+  const packRegistry =
+    !deferTools && parsedPacks !== undefined
+      ? createStackPackRegistry(rawAllowed, {
+          pinnedToolNames: resolveEffectivePinnedTools(options.server, options.pinnedToolNames),
+          initialPacks: parsedPacks,
+          maxCoreTools: options.maxCoreTools ?? DEFAULT_CORE_TOOL_BUDGET,
+          enforceBudget: options.enforceBudget !== false,
+          onToolsChanged: options.onToolsChanged
+        })
+      : null;
   const tools = deferTools
     ? [...deferredBridge.exposedTools]
-    : rawAllowed.map(({ component: _c, ...toolDef }) => toolDef);
+    : packRegistry
+      ? packRegistry.listTools()
+      : rawAllowed.map(({ component: _c, ...toolDef }) => toolDef);
   const allowedNames = new Set(tools.map((t) => t.name));
 
   const mcpServer = new Server(
@@ -1922,20 +1960,60 @@ export function createMcpServer(options = {}) {
     },
     {
       capabilities: {
-        tools: {}
+        tools: packRegistry ? { listChanged: true } : {}
       }
     }
   );
 
   mcpServer.setRequestHandler(ListToolsRequestSchema, async () => {
-    return { tools };
+    return { tools: packRegistry ? packRegistry.listTools() : tools };
   });
 
   mcpServer.setRequestHandler(CallToolRequestSchema, async (request) => {
-    const toolName = request.params.name;
-    const args = request.params.arguments || {};
+    const toolName = String(request?.params?.name ?? '').trim();
+    const args = request?.params?.arguments || {};
 
-    if (!allowedNames.has(toolName)) {
+    if (packRegistry) {
+      if (packRegistry.enablePackToolName && toolName === packRegistry.enablePackToolName) {
+        const { listChanged, envelope } = packRegistry.handleControlTool(args);
+        if (listChanged && typeof mcpServer.sendToolListChanged === 'function') {
+          try {
+            await mcpServer.sendToolListChanged();
+          } catch {
+            // Best-effort notification when transport is not yet connected
+          }
+        }
+        return {
+          content: [{ type: 'text', text: JSON.stringify(envelope, null, 2) }],
+          isError: !envelope.ok
+        };
+      }
+
+      if (!packRegistry.isToolActive(toolName)) {
+        const disabledPack = packRegistry.getPackForTool(toolName);
+        if (disabledPack) {
+          const enableTool = packRegistry.enablePackToolName || STACK_ENABLE_PACK_TOOL;
+          const envelope = okEnvelope(
+            toolName,
+            `Tool '${toolName}' belongs to opt-in pack '${disabledPack}', which is not enabled. Call ${enableTool}({ pack: "${disabledPack}" }) first.`,
+            {
+              code: 'PACK_NOT_ENABLED',
+              pack: disabledPack,
+              enableTool
+            },
+            false
+          );
+          return {
+            content: [{ type: 'text', text: JSON.stringify(envelope, null, 2) }],
+            isError: true
+          };
+        }
+        throw new McpError(
+          ErrorCode.MethodNotFound,
+          `Tool '${toolName}' is not enabled in the active profile`
+        );
+      }
+    } else if (!allowedNames.has(toolName)) {
       throw new McpError(
         ErrorCode.MethodNotFound,
         `Tool '${toolName}' is not enabled in the active profile`
@@ -1975,7 +2053,7 @@ export function createMcpServer(options = {}) {
     }
   });
 
-  return { mcpServer, stack, tools, deferredBridge };
+  return { mcpServer, stack, tools, deferredBridge, packRegistry };
 }
 
 /**

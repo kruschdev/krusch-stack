@@ -93,6 +93,20 @@ function getModularServersForProfile(normalizedProfile) {
   return [...CORE_MODULAR_SERVERS, ...FULL_EXTRA_SERVERS];
 }
 
+function normalizePacksArg(packs) {
+  if (typeof packs === 'string') {
+    const cleaned = packs.replace(/[\r\n\0]/g, '').trim();
+    return cleaned || undefined;
+  }
+  if (Array.isArray(packs)) {
+    const parts = packs
+      .map((p) => String(p || '').replace(/[\r\n\0]/g, '').trim())
+      .filter(Boolean);
+    return parts.length > 0 ? parts.join(',') : 'none';
+  }
+  return undefined;
+}
+
 /**
  * Generate MCP server configuration for a target IDE, mode, and profile.
  * @param {object} [options]
@@ -101,6 +115,7 @@ function getModularServersForProfile(normalizedProfile) {
  * @param {'memory-only'|'coding-agent'|'core'|'full'} [options.profile='full']
  * @param {string} [options.workspaceRoot=process.cwd()]
  * @param {boolean} [options.deferTools=false]
+ * @param {string|string[]} [options.packs]
  * @param {boolean} [options.includeExtended=false]
  */
 export function generateIdeConfig({
@@ -109,10 +124,12 @@ export function generateIdeConfig({
   profile = 'full',
   workspaceRoot = process.cwd(),
   deferTools = false,
+  packs,
   includeExtended = false
 } = {}) {
   const normalizedProfile = normalizeStackProfile(profile, 'full');
   const normalizedMode = mode === 'modular' ? 'modular' : 'unified';
+  const normalizedPacks = normalizePacksArg(packs);
   const resolvedRoot = path.resolve(workspaceRoot);
 
   const mcpServers = {};
@@ -120,7 +137,11 @@ export function generateIdeConfig({
   if (normalizedMode === 'unified') {
     const unifiedArgs = ['-y', 'krusch-stack', 'mcp', '--profile', normalizedProfile];
     if (includeExtended) unifiedArgs.push('--include-extended');
-    if (deferTools) unifiedArgs.push('--defer-tools');
+    if (deferTools) {
+      unifiedArgs.push('--defer-tools');
+    } else if (normalizedPacks) {
+      unifiedArgs.push('--packs', normalizedPacks);
+    }
     mcpServers['krusch-stack'] = {
       command: 'npx',
       args: unifiedArgs,
@@ -133,7 +154,11 @@ export function generateIdeConfig({
 
     for (const serverName of serverNames) {
       const serverArgs = ['-y', 'krusch-stack', 'mcp', '--server', serverName];
-      if (deferTools) serverArgs.push('--defer-tools');
+      if (deferTools) {
+        serverArgs.push('--defer-tools');
+      } else if (normalizedPacks) {
+        serverArgs.push('--packs', normalizedPacks);
+      }
       mcpServers[serverName] = {
         command: 'npx',
         args: serverArgs,
@@ -246,6 +271,7 @@ export function buildDefaultAgentsMd({
  * @param {'unified'|'modular'} [options.mode='unified']
  * @param {'memory-only'|'coding-agent'|'core'|'full'} [options.profile='full']
  * @param {boolean} [options.deferTools=false]
+ * @param {string|string[]} [options.packs]
  * @param {boolean} [options.includeExtended=false]
  */
 export function writeIdeConfigs({
@@ -254,11 +280,13 @@ export function writeIdeConfigs({
   mode = 'unified',
   profile = 'full',
   deferTools = false,
+  packs,
   includeExtended = false
 } = {}) {
   const resolvedDir = path.resolve(targetDir);
   const normalizedProfile = normalizeStackProfile(profile, 'full');
   const normalizedMode = mode === 'modular' ? 'modular' : 'unified';
+  const normalizedPacks = normalizePacksArg(packs);
   const selectedIdes =
     ide === 'all'
       ? Object.keys(IDE_CONFIG_PATHS)
@@ -272,6 +300,7 @@ export function writeIdeConfigs({
     profile: normalizedProfile,
     workspaceRoot: resolvedDir,
     deferTools,
+    packs: normalizedPacks,
     includeExtended
   });
 

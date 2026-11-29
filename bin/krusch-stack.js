@@ -62,6 +62,10 @@ export function parseCliArgs(argv = process.argv.slice(2)) {
     deferTools:
       process.env.KRUSCH_STACK_DEFER_TOOLS === '1' ||
       process.env.KRUSCH_STACK_DEFER_TOOLS === 'true',
+    packs:
+      typeof process.env.KRUSCH_STACK_PACKS === 'string' && process.env.KRUSCH_STACK_PACKS.trim()
+        ? process.env.KRUSCH_STACK_PACKS.trim()
+        : undefined,
     includeExtended:
       process.env.KRUSCH_STACK_INCLUDE_EXTENDED === '1' ||
       process.env.KRUSCH_STACK_INCLUDE_EXTENDED === 'true',
@@ -107,6 +111,10 @@ export function parseCliArgs(argv = process.argv.slice(2)) {
       flags.deferTools = true;
     } else if (arg === '--no-defer-tools') {
       flags.deferTools = false;
+    } else if (arg === '--packs' && argv[i + 1]) {
+      flags.packs = argv[++i];
+    } else if (arg.startsWith('--packs=')) {
+      flags.packs = arg.slice('--packs='.length);
     } else if (arg === '--include-extended') {
       flags.includeExtended = true;
     } else if (arg === '--no-include-extended') {
@@ -177,6 +185,7 @@ Commands:
 Options:
   --profile <name>          'memory-only' (5), 'coding-agent' (19, init default), 'core' (27), or 'full' (39)
   --defer-tools             Collapse wide tool catalog into 6 pinned tools + 3 BM25 bridge tools
+  --packs <none|csv|all>    Dynamic pack mode: 'none' (7 default tools + krusch_enable_pack), CSV pillar slugs, or 'all'
   --include-extended        Include the 23 modular extension tools (hydrascope, brick-exchange, grounded-harness)
   --mode <unified|modular>  Register a single 'krusch-stack' MCP entry or separate per-pillar MCP entries
   --ide <all|claude|cursor|windsurf|antigravity>
@@ -1218,12 +1227,14 @@ async function main() {
       mode: flags.mode,
       profile: flags.profile,
       deferTools: flags.deferTools,
+      packs: flags.packs,
       includeExtended: flags.includeExtended
     });
     const docRes = stack.doctor();
     const activeToolCount = getStackTools({
       profile: flags.profile,
       deferTools: flags.deferTools,
+      packs: flags.packs,
       includeExtended: flags.includeExtended || flags.mode === 'modular'
     }).length;
     if (flags.json) {
@@ -1310,6 +1321,7 @@ async function main() {
     components: flags.components,
     server: flags.server,
     deferTools: flags.deferTools,
+    packs: flags.packs,
     includeExtended: flags.includeExtended,
     ephemeral: flags.ephemeral
   });
