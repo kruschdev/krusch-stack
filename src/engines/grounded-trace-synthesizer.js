@@ -434,7 +434,7 @@ export function mineFailureTrajectories({
     );
   }
 
-  const failureTaxonomy = {};
+  const failureTaxonomy = Object.create(null);
   const minedSamples = [];
   const passingCommandSet = new Set(CANONICAL_CLEAN_COMMANDS);
   const failingCommandSet = new Set();
@@ -476,7 +476,8 @@ export function mineFailureTrajectories({
     }
 
     for (const mode of classification.modes) {
-      if (!failureTaxonomy[mode]) {
+      if (mode === '__proto__' || mode === 'constructor' || mode === 'prototype') continue;
+      if (!Object.hasOwn(failureTaxonomy, mode)) {
         failureTaxonomy[mode] = {
           count: 0,
           totalTurns: 0,
@@ -520,7 +521,7 @@ export function mineFailureTrajectories({
       hydratedTrajFiles,
       cleanPassEpisodes,
       failedEpisodes: failedOrSuboptimalEpisodes,
-      failureTaxonomy,
+      failureTaxonomy: { ...failureTaxonomy },
       minedSamples,
       passingCommandCorpus: Array.from(passingCommandSet),
       failingCommandCorpus: Array.from(failingCommandSet)

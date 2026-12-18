@@ -2040,7 +2040,13 @@ export function createMcpServer(options = {}) {
       };
     } catch (err) {
       if (err instanceof McpError) throw err;
-      const errEnvelope = okEnvelope(toolName, `Error: ${err.message}`, { error: err.message }, false);
+      const rawMsg = String(err?.message || 'Internal tool error').split('\n')[0];
+      const safeMsg = rawMsg
+        .replace(/(?:postgres(?:ql)?|redis|https?):\/\/[^\s@]+@/gi, '[REDACTED_URL]')
+        .replace(/\b(?:sk-[a-zA-Z0-9_-]{8,}|Bearer\s+[^\s]+)\b/gi, '[REDACTED_SECRET]')
+        .replace(/(?:\/[\w.-]+){2,}/g, '[PATH]')
+        .slice(0, 240);
+      const errEnvelope = okEnvelope(toolName, `Error: ${safeMsg}`, { error: safeMsg }, false);
       return {
         content: [
           {
