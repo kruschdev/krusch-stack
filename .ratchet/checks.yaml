@@ -75,7 +75,9 @@ checks:
     kind: action
     from: { source: .ratchet/checks.yaml, quote: "Never open or merge a GitHub PR via `gh pr` without explicit human approval." }
     level: enforce
-    match: { program: [gh], subcommand: [pr] }
+    match:
+      program: [gh]
+      pattern: "\\bgh\\s+pr\\s+(?:create|merge)\\b"
     message: "GitHub PR creation and merges require explicit human approval."
     fix: "Present the local diff and verification summary first; wait for the user to approve."
     tests:
@@ -83,6 +85,8 @@ checks:
         - "gh pr create --fill"
         - "gh pr merge 1"
       no_match:
+        - "gh pr view 1"
+        - "gh pr list"
         - "gh issue list"
         - "gh repo view"
 
