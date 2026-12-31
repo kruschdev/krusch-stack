@@ -161,6 +161,88 @@ const TICKET_REF_PROSE_RE = /\b(?:ticket|issue|item|order|case|bug|pr)\s*#\d+\b/
 const SQL_DEFINITIVE_CLAUSE_RE =
   /(?:\bWHERE\s+["'`\[]?[a-zA-Z_][\w."'`\[\]]*\s*(?:=|!=|<>|<|>|\bIN\b|\bIS\b|\bLIKE\b|\bILIKE\b|\bBETWEEN\b)|\b(?:INNER\s+JOIN|LEFT\s+JOIN|RIGHT\s+JOIN|FULL\s+JOIN|CROSS\s+JOIN|JOIN|GROUP\s+BY|ORDER\s+BY|HAVING|LIMIT\s+\d+|OFFSET\s+\d+|UNION|INTERSECT|EXCEPT)\b|;\s*$)/i;
 
+function matchDollarQuoteTag(str, pos) {
+  if (str[pos] !== '$') return null;
+  const match = /^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/.exec(str.slice(pos));
+  return match ? match[0] : null;
+}
+
+function stripSqlCommentsAndLiterals(raw) {
+  const src = String(raw ?? '');
+  let out = '';
+  let inSingle = false;
+  let inLineComment = false;
+  let inBlockComment = false;
+  let dollarQuoteTag = null;
+
+  for (let i = 0; i < src.length; i += 1) {
+    const ch = src[i];
+    const next = src[i + 1] || '';
+
+    if (inLineComment) {
+      if (ch === '\n') {
+        inLineComment = false;
+        out += '\n';
+      }
+      continue;
+    }
+    if (inBlockComment) {
+      if (ch === '*' && next === '/') {
+        inBlockComment = false;
+        out += ' ';
+        i += 1;
+      }
+      continue;
+    }
+    if (dollarQuoteTag !== null) {
+      if (src.startsWith(dollarQuoteTag, i)) {
+        i += dollarQuoteTag.length - 1;
+        dollarQuoteTag = null;
+        out += ' ';
+      }
+      continue;
+    }
+    if (inSingle) {
+      if (ch === "'" && next === "'") {
+        i += 1;
+        continue;
+      }
+      if (ch === "'") {
+        inSingle = false;
+        out += ' ';
+      }
+      continue;
+    }
+    if (ch === '-' && next === '-') {
+      inLineComment = true;
+      out += ' ';
+      i += 1;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      inBlockComment = true;
+      out += ' ';
+      i += 1;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      out += ' ';
+      continue;
+    }
+    const tag = matchDollarQuoteTag(src, i);
+    if (tag) {
+      dollarQuoteTag = tag;
+      i += tag.length - 1;
+      out += ' ';
+      continue;
+    }
+    out += ch;
+  }
+
+  return out;
+}
+
 function isLikelySqlQuery(value) {
   const raw = String(value ?? '').trim();
   if (!raw) return false;
@@ -197,7 +279,8 @@ function isLikelySqlQuery(value) {
     SQL_DEFINITIVE_CLAUSE_RE.test(raw) || hasStrongSqlFrom || hasQuotedSelectIdent;
 
   // Reject ticket-reference prose (e.g., "Select account, email from ticket #1") lacking strong SQL clauses.
-  if (TICKET_REF_PROSE_RE.test(raw) && !hasStrongSql) return false;
+  // Strip SQL comments and quoted literals first so "-- ticket #1" or "'ticket #1'" does not misclassify SQL.
+  if (TICKET_REF_PROSE_RE.test(stripSqlCommentsAndLiterals(raw)) && !hasStrongSql) return false;
 
   // Strong SQL syntax indicators (reject plain prose like "Select account from ticket #1").
   if (selectList === '*' || /^\*(?:\s|$)|^(?:DISTINCT|ALL)\s+\*/i.test(selectList)) return true;
@@ -447,9 +530,13 @@ export function normalizeCodeSnippetForHash(source = '', keyHint = '') {
   const cleanedLines = [];
 
   let inBlockComment = false;
+  let inSingle = false;
+  let dollarQuoteTag = null;
   for (const line of lines) {
     let out = '';
-    let inSingle = false;
+    if (!isSql) {
+      inSingle = false;
+    }
     let inDouble = false;
     let inBacktick = false;
 
@@ -469,7 +556,31 @@ export function normalizeCodeSnippetForHash(source = '', keyHint = '') {
         continue;
       }
 
-      if ((inSingle || inDouble || inBacktick) && ch === '\\') {
+      if (isSql && dollarQuoteTag !== null) {
+        if (line.startsWith(dollarQuoteTag, i)) {
+          out += dollarQuoteTag;
+          i += dollarQuoteTag.length - 1;
+          dollarQuoteTag = null;
+          continue;
+        }
+        out += ch;
+        continue;
+      }
+
+      if (isSql && inSingle) {
+        if (ch === "'" && next === "'") {
+          out += "''";
+          i += 1;
+          continue;
+        }
+        if (ch === "'") {
+          inSingle = false;
+        }
+        out += ch;
+        continue;
+      }
+
+      if ((!isSql && inSingle || inDouble || inBacktick) && ch === '\\') {
         out += ch + next;
         i += 1;
         continue;
@@ -491,6 +602,15 @@ export function normalizeCodeSnippetForHash(source = '', keyHint = '') {
       }
 
       if (!inSingle && !inDouble && !inBacktick) {
+        if (isSql) {
+          const tag = matchDollarQuoteTag(line, i);
+          if (tag) {
+            dollarQuoteTag = tag;
+            out += tag;
+            i += tag.length - 1;
+            continue;
+          }
+        }
         if (isSql && ch === '-' && next === '-') {
           break;
         }

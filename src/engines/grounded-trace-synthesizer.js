@@ -251,14 +251,176 @@ export const DEFAULT_EVOLVED_HARNESS_RULES = Object.freeze([
 const INLINE_JS_ASSERTION_EVIDENCE_RE =
   /(?:__ASSERT_MODULE__\s*\)\s*(?:\(|(?:\.\s*(?:strict|default))*\s*\.\s*(?:ok|equal|notEqual|strictEqual|notStrictEqual|deepEqual|notDeepEqual|deepStrictEqual|notDeepStrictEqual|throws|doesNotThrow|rejects|doesNotReject|fail|match|doesNotMatch|ifError|partialDeepStrictEqual|test|strict|default)\s*\()|\b(?:assert|expect|console\.assert)\s*(?:\(|\.)|\b(?:strictEqual|deepStrictEqual|deepEqual|test)\s*\()/;
 
-const NON_EXEC_TEST_FLAGS = new Set([
+const ASSERT_CALL_METHOD_NAMES = new Set([
+  'ok',
+  'equal',
+  'notEqual',
+  'strictEqual',
+  'notStrictEqual',
+  'deepEqual',
+  'notDeepEqual',
+  'deepStrictEqual',
+  'notDeepStrictEqual',
+  'throws',
+  'doesNotThrow',
+  'rejects',
+  'doesNotReject',
+  'fail',
+  'match',
+  'doesNotMatch',
+  'ifError',
+  'partialDeepStrictEqual',
+  'test'
+]);
+
+const ASSERT_CALL_METHOD_PATTERN = Array.from(ASSERT_CALL_METHOD_NAMES).join('|');
+
+const GLOBAL_NON_EXEC_TEST_FLAGS = new Set([
   '--help',
   '-h',
   '--version',
-  '-v',
   '-V',
-  '--list-tests'
+  '--list-tests',
+  '--collect-only',
+  '--dry-run'
 ]);
+
+const VERSION_FLAG_V_RUNNERS = new Set([
+  'node',
+  'npm',
+  'npx',
+  'bun',
+  'bunx',
+  'pnpm',
+  'yarn',
+  'deno',
+  'jest',
+  'vitest',
+  'mocha',
+  'cargo',
+  'go'
+]);
+
+const VERBOSE_FLAG_V_RUNNERS = new Set(['pytest', 'py.test', 'rspec']);
+
+function escapeRegexIdent(ident) {
+  return String(ident || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function parseDestructuredAssertBindings(braceBody, methodBindings, namespaceBindings) {
+  const parts = String(braceBody || '').split(',');
+  for (const part of parts) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const match = trimmed.match(/^([A-Za-z_$][\w$]*)(?:\s*(?::|as)\s*([A-Za-z_$][\w$]*))?/);
+    if (!match) continue;
+    const importedName = match[1];
+    const localName = match[2] || importedName;
+    if (ASSERT_CALL_METHOD_NAMES.has(importedName)) {
+      methodBindings.add(localName);
+    } else if (importedName === 'strict' || importedName === 'default') {
+      namespaceBindings.add(localName);
+    }
+  }
+}
+
+function hasAliasedAssertInvocation(stripped) {
+  const src = String(stripped || '');
+  if (!src.includes('__ASSERT_MODULE__')) return false;
+
+  const namespaceBindings = new Set();
+  const methodBindings = new Set();
+
+  // CommonJS/dynamic import default/namespace: const a = [await] require|import(__ASSERT_MODULE__)[.strict|.default][.prop]
+  const cjsIdentRe =
+    /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:await\s+)?(?:require|import)\s*\(\s*__ASSERT_MODULE__\s*\)((?:\s*\.\s*(?:strict|default|[A-Za-z_$][\w$]*))*)/g;
+  for (const m of src.matchAll(cjsIdentRe)) {
+    const localName = m[1];
+    const chain = (m[2] || '').replace(/\s+/g, '');
+    if (!chain) {
+      namespaceBindings.add(localName);
+      continue;
+    }
+    const props = chain.split('.').filter(Boolean);
+    const last = props[props.length - 1];
+    if (last === 'strict' || last === 'default') {
+      namespaceBindings.add(localName);
+    } else if (ASSERT_CALL_METHOD_NAMES.has(last)) {
+      methodBindings.add(localName);
+    }
+  }
+
+  // CommonJS/dynamic import destructuring: const { ok, strictEqual: eq } = [await] require|import(__ASSERT_MODULE__)[.strict|.default]
+  const cjsDestructRe =
+    /\b(?:const|let|var)\s*\{([^}]*)\}\s*=\s*(?:await\s+)?(?:require|import)\s*\(\s*__ASSERT_MODULE__\s*\)(?:\s*\.\s*(?:strict|default))*/g;
+  for (const m of src.matchAll(cjsDestructRe)) {
+    parseDestructuredAssertBindings(m[1], methodBindings, namespaceBindings);
+  }
+
+  // ESM import * as a from __ASSERT_MODULE__
+  const esmStarRe = /\bimport\s*\*\s*as\s+([A-Za-z_$][\w$]*)\s+from\s+__ASSERT_MODULE__/g;
+  for (const m of src.matchAll(esmStarRe)) {
+    namespaceBindings.add(m[1]);
+  }
+
+  // ESM import a[, { ok, strictEqual as eq }] from __ASSERT_MODULE__
+  const esmDefaultAndNamedRe =
+    /\bimport\s+([A-Za-z_$][\w$]*)(?:\s*,\s*\{([^}]*)\})?\s+from\s+__ASSERT_MODULE__/g;
+  for (const m of src.matchAll(esmDefaultAndNamedRe)) {
+    namespaceBindings.add(m[1]);
+    if (m[2]) {
+      parseDestructuredAssertBindings(m[2], methodBindings, namespaceBindings);
+    }
+  }
+
+  // ESM import { ok, strictEqual as eq } from __ASSERT_MODULE__
+  const esmNamedRe = /\bimport\s*\{([^}]*)\}\s*from\s+__ASSERT_MODULE__/g;
+  for (const m of src.matchAll(esmNamedRe)) {
+    parseDestructuredAssertBindings(m[1], methodBindings, namespaceBindings);
+  }
+
+  for (const fnName of methodBindings) {
+    const callRe = new RegExp(`(?:^|[^\\w$.])${escapeRegexIdent(fnName)}\\s*\\(`);
+    if (callRe.test(src)) return true;
+  }
+
+  for (const nsName of namespaceBindings) {
+    const escaped = escapeRegexIdent(nsName);
+    const callRe = new RegExp(
+      `(?:^|[^\\w$.])${escaped}\\s*(?:\\.\\s*(?:strict|default)\\s*)*(?:\\(|\\.\\s*(?:${ASSERT_CALL_METHOD_PATTERN})\\s*\\()`
+    );
+    if (callRe.test(src)) return true;
+  }
+
+  return false;
+}
+
+function hasNonExecTestFlag(tokens) {
+  if (!Array.isArray(tokens) || tokens.length < 2) return false;
+  const bin = path.basename(tokens[0]).toLowerCase();
+  const a1 = (tokens[1] || '').toLowerCase();
+  const a2 = (tokens[2] || '').toLowerCase();
+  const rest = tokens.slice(1);
+  if (rest.some((t) => GLOBAL_NON_EXEC_TEST_FLAGS.has(t))) {
+    return true;
+  }
+  if (!rest.includes('-v')) {
+    return false;
+  }
+  if (VERBOSE_FLAG_V_RUNNERS.has(bin)) {
+    return false;
+  }
+  if (['python', 'python3'].includes(bin) && a1 === '-m' && (a2 === 'pytest' || a2 === 'unittest')) {
+    return false;
+  }
+  if (['npx', 'bunx'].includes(bin) && VERBOSE_FLAG_V_RUNNERS.has(path.basename(a1).toLowerCase())) {
+    return false;
+  }
+  if ((bin === 'go' || bin === 'cargo') && a1 === 'test') {
+    return false;
+  }
+  return VERSION_FLAG_V_RUNNERS.has(bin);
+}
 
 const INLINE_PY_ASSERTION_EVIDENCE_RE =
   /\b(?:assert\b|sys\.exit\b|raise\s+|unittest\b|pytest\b)/;
@@ -311,7 +473,17 @@ function splitShellSegments(commandText = '') {
       i += 1;
       continue;
     }
-    if (ch === ';' || ch === '|') {
+    if (ch === '&') {
+      const prev = i > 0 ? raw[i - 1] : '';
+      if (prev !== '>' && prev !== '<' && next !== '>') {
+        const trimmed = current.trim();
+        if (trimmed) segments.push({ text: trimmed, prevOp, nextOp: '&' });
+        current = '';
+        prevOp = '&';
+        continue;
+      }
+    }
+    if (ch === ';' || ch === '|' || ch === '\n') {
       const trimmed = current.trim();
       if (trimmed) segments.push({ text: trimmed, prevOp, nextOp: ch });
       current = '';
@@ -401,16 +573,16 @@ function stripLeadingEnvPrefix(tokens) {
 function isStandaloneTestSegment(rawTokens) {
   const tokens = stripLeadingEnvPrefix(rawTokens);
   if (tokens.length === 0) return false;
-  if (tokens.slice(1).some((t) => NON_EXEC_TEST_FLAGS.has(t))) {
+  if (hasNonExecTestFlag(tokens)) {
     return false;
   }
   const bin = path.basename(tokens[0]).toLowerCase();
-  if (['pytest', 'py.test', 'tox', 'runtests', 'jest', 'vitest'].includes(bin)) {
+  if (['pytest', 'py.test', 'tox', 'runtests', 'jest', 'vitest', 'rspec'].includes(bin)) {
     return true;
   }
   if (['npx', 'bunx'].includes(bin) && tokens[1]) {
     const runner = path.basename(tokens[1]).toLowerCase();
-    if (['pytest', 'jest', 'vitest'].includes(runner)) return true;
+    if (['pytest', 'jest', 'vitest', 'rspec'].includes(runner)) return true;
   }
   if (['python', 'python3'].includes(bin) && tokens[1] === '-m' && tokens[2]) {
     const mod = tokens[2].toLowerCase();
@@ -559,42 +731,95 @@ export function stripInlineScriptStringLiterals(commandText = '') {
   return raw;
 }
 
+function updatePipefailState(tokens, currentState) {
+  const stripped = stripLeadingEnvPrefix(tokens);
+  if (stripped.length < 2 || stripped[0] !== 'set') return currentState;
+  let state = currentState;
+  for (let i = 1; i < stripped.length; i += 1) {
+    const tok = stripped[i];
+    const next = stripped[i + 1] || '';
+    if (tok === '--') break;
+    if (/^-[a-zA-Z]*o$/.test(tok) && next === 'pipefail') {
+      state = true;
+      i += 1;
+    } else if (/^\+[a-zA-Z]*o$/.test(tok) && next === 'pipefail') {
+      state = false;
+      i += 1;
+    }
+  }
+  return state;
+}
+
+function groupShellAndOrLists(segments) {
+  const lists = [];
+  let current = [];
+  for (const seg of segments) {
+    if (
+      current.length > 0 &&
+      (seg.prevOp === null || seg.prevOp === ';' || seg.prevOp === '\n' || seg.prevOp === '&')
+    ) {
+      lists.push(current);
+      current = [];
+    }
+    current.push(seg);
+  }
+  if (current.length > 0) lists.push(current);
+  return lists;
+}
+
 /**
- * Return true iff a command is either not an inline `-e`/`-c` script, contains a genuine
- * standalone test command segment, OR its extracted inline script body contains structural
- * assertion/test evidence.
+ * Return true iff a command contains an eligible, non-short-circuited standalone test
+ * command segment OR an inline `-e`/`-c` script with structural assertion/test evidence.
  * @param {string} [commandText='']
  * @returns {boolean}
  */
 export function hasInlineVerifyAssertionEvidence(commandText = '') {
   const raw = String(commandText ?? '');
   const segments = splitShellSegments(raw);
-  let sawInlineScript = false;
-  for (const seg of segments) {
-    const tokens = tokenizeShellSegment(seg.text);
-    if (tokens.length === 0) continue;
-    const inlineInfo = extractInlineScriptInfo(tokens);
-    if (inlineInfo) {
-      sawInlineScript = true;
+  const lists = groupShellAndOrLists(segments);
+  let pipefailActive = false;
+
+  for (const list of lists) {
+    const hasOr = list.map((s) => s.nextOp === '||');
+    const downstreamOr = new Array(list.length).fill(false);
+    let seenOrAhead = false;
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      if (hasOr[i]) seenOrAhead = true;
+      downstreamOr[i] = seenOrAhead;
     }
-    if (seg.prevOp === '||' || seg.nextOp === '||') {
-      continue;
-    }
-    if (isStandaloneTestSegment(tokens)) {
-      return true;
-    }
-    if (inlineInfo) {
-      const stripped = stripScriptStringLiterals(inlineInfo.script, inlineInfo.lang === 'python');
-      const re =
-        inlineInfo.lang === 'python'
+
+    for (let i = 0; i < list.length; i += 1) {
+      const seg = list[i];
+      const tokens = tokenizeShellSegment(seg.text);
+      if (tokens.length === 0) continue;
+
+      if (seg.prevOp !== '||' && !downstreamOr[i] && seg.nextOp !== '|' && seg.prevOp !== '|') {
+        pipefailActive = updatePipefailState(tokens, pipefailActive);
+      }
+
+      if (seg.prevOp === '||' || downstreamOr[i]) {
+        continue;
+      }
+      if (seg.nextOp === '|' && !pipefailActive) {
+        continue;
+      }
+      if (isStandaloneTestSegment(tokens)) {
+        return true;
+      }
+      const inlineInfo = extractInlineScriptInfo(tokens);
+      if (inlineInfo) {
+        const isPy = inlineInfo.lang === 'python';
+        const stripped = stripScriptStringLiterals(inlineInfo.script, isPy);
+        const re = isPy
           ? INLINE_PY_ASSERTION_EVIDENCE_RE
           : INLINE_JS_ASSERTION_EVIDENCE_RE;
-      if (re.test(stripped)) {
-        return true;
+        if (re.test(stripped) || (!isPy && hasAliasedAssertInvocation(stripped))) {
+          return true;
+        }
       }
     }
   }
-  return !sawInlineScript;
+  return false;
 }
 
 function extractCallId(obj) {

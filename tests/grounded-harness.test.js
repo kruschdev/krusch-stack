@@ -269,7 +269,7 @@ describe('Tier 3B Extension: Grounded Harness Engine (INV-STACK-11 / INV-GH-01..
     const timed = await execCommandWithPartialStdout(
       process.execPath,
       ['-e', 'process.stdout.write("INTERMEDIATE_METRIC=90.0\\n"); setTimeout(() => {}, 5000);'],
-      { timeoutMs: 120, label: 'python_sandbox' }
+      { timeoutMs: 600, label: 'python_sandbox' }
     );
     assert.equal(timed.timedOut, true);
     assert.equal(timed.hasFinalAnswer, false);

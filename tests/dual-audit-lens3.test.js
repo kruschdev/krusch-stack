@@ -2301,4 +2301,570 @@ describe('Dual-Audit Lens 3 Remediation (40 P0/P1 Findings)', () => {
       fs.rmSync(ws, { recursive: true, force: true });
     }
   });
+
+  test('R05 Lens 3 Remediation (Astra #1-#9, Carbon #1-#3)', async () => {
+    const ws = makeTempDir('krusch-l3-r05-');
+    const db = makeDb();
+    try {
+      const harness = createHarnessEngine({ db, workspaceRoot: ws });
+
+      // --- Astra #1 [P0]: PARTIAL_DRIFT_CONFLICT preserves ALL temp files (drifted AND non-drifted) ---
+      const a1Path = path.join(ws, 'r05_p1.txt');
+      const a2Path = path.join(ws, 'r05_p2.txt');
+      const a1Tmp = path.join(ws, '.r05_p1.txt.krusch-tmp-66661-aaaabbbbcccc');
+      const a2Tmp = path.join(ws, '.r05_p2.txt.krusch-tmp-66661-ddddeeeeffff');
+      const a1Base = 'a1-base\n';
+      const a1Staged = 'a1-staged\n';
+      const a2Base = 'a2-base\n';
+      const a2Staged = 'a2-staged\n';
+      fs.writeFileSync(a1Path, a1Staged, 'utf8');
+      fs.writeFileSync(a1Tmp, a1Staged, 'utf8');
+      fs.writeFileSync(a2Path, a2Staged, 'utf8');
+      fs.writeFileSync(a2Tmp, a2Staged, 'utf8');
+      harness.run({
+        goal: 'R05 partial drift preserves all temp files',
+        task_id: 'r05-pd-keep-temps',
+        edits: [
+          { file_path: 'r05_p1.txt', content: a1Staged },
+          { file_path: 'r05_p2.txt', content: a2Staged }
+        ]
+      });
+      // Make p1 drifted (tempStillExists=true with staged bytes) and p2 genuinely renamed
+      // (using legacy tx_pid matching a2Tmp so old cleanupTempFilesForItems(!isDrift) WOULD have deleted a2Tmp).
+      db.prepare(`
+        INSERT OR REPLACE INTO harness_apply_journal (task_id, state, entries_json)
+        VALUES ('r05-pd-keep-temps', 'APPLYING', ?)
+      `).run(
+        JSON.stringify([
+          {
+            file_path: 'r05_p1.txt',
+            has_content: true,
+            phase: 'APPLYING',
+            rename_capable: true,
+            existed_before: true,
+            base_content: a1Base,
+            base_content_base64: Buffer.from(a1Base).toString('base64'),
+            base_sha256: crypto.createHash('sha256').update(Buffer.from(a1Base)).digest('hex'),
+            staged_sha256: crypto.createHash('sha256').update(Buffer.from(a1Staged)).digest('hex'),
+            temp_name: path.basename(a1Tmp)
+          },
+          {
+            file_path: 'r05_p2.txt',
+            has_content: true,
+            phase: 'APPLYING',
+            rename_capable: true,
+            existed_before: true,
+            base_content: a2Base,
+            base_content_base64: Buffer.from(a2Base).toString('base64'),
+            base_sha256: crypto.createHash('sha256').update(Buffer.from(a2Base)).digest('hex'),
+            staged_sha256: crypto.createHash('sha256').update(Buffer.from(a2Staged)).digest('hex'),
+            tx_pid: 66661
+          }
+        ])
+      );
+      const pdKeepRec = harness.recoverInFlight();
+      assert.equal(pdKeepRec.ok, false);
+      assert.equal(pdKeepRec.data.outcomes[0].outcome, 'PARTIAL_DRIFT_CONFLICT');
+      assert.equal(fs.readFileSync(a2Path, 'utf8'), a2Base, 'renamed non-drifted file restored');
+      assert.equal(fs.readFileSync(a1Path, 'utf8'), a1Staged, 'drifted file preserved');
+      assert.equal(fs.existsSync(a1Tmp), true, 'drifted item temp file preserved while RECOVERY_PENDING');
+      assert.equal(fs.existsSync(a2Tmp), true, 'non-drifted item temp file MUST ALSO be preserved while RECOVERY_PENDING');
+      assert.equal(
+        db.prepare("SELECT state FROM harness_apply_journal WHERE task_id = 'r05-pd-keep-temps'").get().state,
+        'RECOVERY_PENDING'
+      );
+      db.prepare("DELETE FROM harness_apply_journal WHERE task_id = 'r05-pd-keep-temps'").run();
+      fs.rmSync(a1Tmp, { force: true });
+      fs.rmSync(a2Tmp, { force: true });
+
+      // --- Astra #2 [P0] & Carbon #3 [P1]: Post-commit temp cleanup EIO never reopens terminal journal ---
+      const mkUnlinkFailFs = (failPattern) => ({
+        ...fs,
+        unlinkSync(p) {
+          if (String(p).includes(failPattern)) {
+            const err = new Error(`EIO unlinking ${path.basename(String(p))}`);
+            err.code = 'EIO';
+            throw err;
+          }
+          return fs.unlinkSync(p);
+        }
+      });
+
+      const terminalCases = [
+        {
+          taskId: 'r05-term-drift',
+          outcome: 'DRIFT_REJECTED',
+          expectedJournal: 'ROLLED_BACK',
+          setup: () => {
+            const fp = path.join(ws, 'r05_t_drift.txt');
+            const tmp = path.join(ws, '.r05_t_drift.txt.krusch-tmp-70001-111122223333');
+            fs.writeFileSync(fp, 'external-drift\n', 'utf8');
+            fs.writeFileSync(tmp, 'staged\n', 'utf8');
+            harness.run({
+              goal: 'drift cleanup eio',
+              task_id: 'r05-term-drift',
+              edits: [{ file_path: 'r05_t_drift.txt', content: 'staged\n' }]
+            });
+            return {
+              tmp,
+              entries: [
+                {
+                  file_path: 'r05_t_drift.txt',
+                  has_content: true,
+                  phase: 'APPLYING',
+                  rename_capable: true,
+                  existed_before: true,
+                  base_content: 'base\n',
+                  base_content_base64: Buffer.from('base\n').toString('base64'),
+                  base_sha256: crypto.createHash('sha256').update(Buffer.from('base\n')).digest('hex'),
+                  staged_sha256: crypto.createHash('sha256').update(Buffer.from('staged\n')).digest('hex'),
+                  temp_name: path.basename(tmp)
+                }
+              ]
+            };
+          }
+        },
+        {
+          taskId: 'r05-term-promoted',
+          outcome: 'PROMOTED_APPLIED',
+          expectedJournal: 'APPLIED',
+          setup: () => {
+            const fp = path.join(ws, 'r05_t_promoted.txt');
+            const tmp = path.join(ws, '.r05_t_promoted.txt.krusch-tmp-70002-111122223333');
+            const staged = 'promoted-staged\n';
+            fs.writeFileSync(fp, staged, 'utf8');
+            fs.writeFileSync(tmp, staged, 'utf8');
+            harness.run({
+              goal: 'promoted cleanup eio',
+              task_id: 'r05-term-promoted',
+              edits: [{ file_path: 'r05_t_promoted.txt', content: staged }]
+            });
+            return {
+              tmp,
+              entries: [
+                {
+                  file_path: 'r05_t_promoted.txt',
+                  has_content: true,
+                  phase: 'APPLYING',
+                  rename_capable: true,
+                  existed_before: true,
+                  base_content: 'base\n',
+                  base_content_base64: Buffer.from('base\n').toString('base64'),
+                  base_sha256: crypto.createHash('sha256').update(Buffer.from('base\n')).digest('hex'),
+                  staged_sha256: crypto.createHash('sha256').update(Buffer.from(staged)).digest('hex'),
+                  tx_pid: 70002
+                }
+              ]
+            };
+          }
+        },
+        {
+          taskId: 'r05-term-reverted',
+          outcome: 'REVERTED_STAGED',
+          expectedJournal: 'ROLLED_BACK',
+          setup: () => {
+            const fp = path.join(ws, 'r05_t_reverted.txt');
+            const tmp = path.join(ws, '.r05_t_reverted.txt.krusch-tmp-70003-111122223333');
+            const base = 'reverted-base\n';
+            fs.writeFileSync(fp, base, 'utf8');
+            fs.writeFileSync(tmp, 'staged\n', 'utf8');
+            harness.run({
+              goal: 'reverted cleanup eio',
+              task_id: 'r05-term-reverted',
+              edits: [{ file_path: 'r05_t_reverted.txt', content: 'staged\n' }]
+            });
+            return {
+              tmp,
+              entries: [
+                {
+                  file_path: 'r05_t_reverted.txt',
+                  has_content: true,
+                  phase: 'APPLYING',
+                  rename_capable: true,
+                  existed_before: true,
+                  base_content: base,
+                  base_content_base64: Buffer.from(base).toString('base64'),
+                  base_sha256: crypto.createHash('sha256').update(Buffer.from(base)).digest('hex'),
+                  staged_sha256: crypto.createHash('sha256').update(Buffer.from('staged\n')).digest('hex'),
+                  temp_name: path.basename(tmp)
+                }
+              ]
+            };
+          }
+        },
+        {
+          taskId: 'r05-term-rolledback',
+          outcome: 'ROLLED_BACK_TO_STAGED',
+          expectedJournal: 'ROLLED_BACK',
+          setup: () => {
+            const f1 = path.join(ws, 'r05_t_rb1.txt');
+            const f2 = path.join(ws, 'r05_t_rb2.txt');
+            const tmp = path.join(ws, '.r05_t_rb1.txt.krusch-tmp-70004-111122223333');
+            const base1 = 'rb1-base\n';
+            const staged1 = 'rb1-staged\n';
+            const base2 = 'rb2-base\n';
+            fs.writeFileSync(f1, staged1, 'utf8');
+            fs.writeFileSync(f2, base2, 'utf8');
+            fs.writeFileSync(tmp, staged1, 'utf8');
+            harness.run({
+              goal: 'rolled back cleanup eio',
+              task_id: 'r05-term-rolledback',
+              edits: [
+                { file_path: 'r05_t_rb1.txt', content: staged1 },
+                { file_path: 'r05_t_rb2.txt', content: 'rb2-staged\n' }
+              ]
+            });
+            return {
+              tmp,
+              entries: [
+                {
+                  file_path: 'r05_t_rb1.txt',
+                  has_content: true,
+                  phase: 'APPLYING',
+                  rename_capable: true,
+                  existed_before: true,
+                  base_content: base1,
+                  base_content_base64: Buffer.from(base1).toString('base64'),
+                  base_sha256: crypto.createHash('sha256').update(Buffer.from(base1)).digest('hex'),
+                  staged_sha256: crypto.createHash('sha256').update(Buffer.from(staged1)).digest('hex'),
+                  tx_pid: 70004
+                },
+                {
+                  file_path: 'r05_t_rb2.txt',
+                  has_content: true,
+                  phase: 'APPLYING',
+                  rename_capable: true,
+                  existed_before: true,
+                  base_content: base2,
+                  base_content_base64: Buffer.from(base2).toString('base64'),
+                  base_sha256: crypto.createHash('sha256').update(Buffer.from(base2)).digest('hex'),
+                  staged_sha256: crypto.createHash('sha256').update(Buffer.from('rb2-staged\n')).digest('hex'),
+                  temp_name: '.r05_t_rb2.txt.krusch-tmp-70004-888877776666'
+                }
+              ]
+            };
+          }
+        }
+      ];
+
+      for (const tc of terminalCases) {
+        const { tmp, entries } = tc.setup();
+        db.prepare(`
+          INSERT OR REPLACE INTO harness_apply_journal (task_id, state, entries_json)
+          VALUES (?, 'APPLYING', ?)
+        `).run(tc.taskId, JSON.stringify(entries));
+        const failHarness = createHarnessEngine({
+          db,
+          workspaceRoot: ws,
+          fsOps: mkUnlinkFailFs(path.basename(tmp))
+        });
+        const rec = failHarness.recoverInFlight();
+        assert.equal(rec.ok, true, `${tc.outcome} must stay ok:true on post-commit cleanup EIO`);
+        assert.equal(rec.data.pending_errors.length, 0, `${tc.outcome} must not record pending_errors`);
+        assert.equal(rec.data.outcomes[0].outcome, tc.outcome);
+        assert.equal(
+          rec.data.outcomes[0].cleanup_warnings?.length > 0,
+          true,
+          `${tc.outcome} must report cleanup_warnings`
+        );
+        assert.equal(
+          rec.data.cleanup_warnings?.length > 0,
+          true,
+          `${tc.outcome} must report top-level cleanup_warnings`
+        );
+        const stateRow = db
+          .prepare('SELECT state FROM harness_apply_journal WHERE task_id = ?')
+          .get(tc.taskId);
+        assert.equal(
+          stateRow.state,
+          tc.expectedJournal,
+          `${tc.outcome} journal must remain ${tc.expectedJournal} (never reopened to RECOVERY_PENDING)`
+        );
+        db.prepare('DELETE FROM harness_apply_journal WHERE task_id = ?').run(tc.taskId);
+        fs.rmSync(tmp, { force: true });
+      }
+
+      // --- Astra #3 [P1] & Carbon #2 [P1]: Kernel SQLite BEGIN EXCLUSIVE mutex race & SIGKILL recovery ---
+      const mutexRaceWs = makeTempDir('krusch-l3-r05-mutex-');
+      try {
+        const lockDir = path.join(mutexRaceWs, '.krusch-stack');
+        const lockPath = path.join(lockDir, '.harness-apply.lock');
+        const mutexPath = path.join(lockDir, '.harness-apply-reclaim.sqlite');
+        fs.mkdirSync(lockDir, { recursive: true });
+        fs.writeFileSync(
+          lockPath,
+          JSON.stringify({ pid: 999991, token: 'stale-race-r05', createdAt: Date.now() - 60000 })
+        );
+        const engineUrl = new URL('../src/engines/harness-engine.js', import.meta.url).href;
+        const dbUrl = new URL('../src/db/sqlite.js', import.meta.url).href;
+        const raceWorker = `
+          import fs from 'node:fs';
+          import { DatabaseSync } from 'node:sqlite';
+          import { STACK_SCHEMA_SQL, ensureStackSchemaMigrations } from ${JSON.stringify(dbUrl)};
+          import { createHarnessEngine } from ${JSON.stringify(engineUrl)};
+          const ws = process.argv[1];
+          const db = new DatabaseSync(':memory:');
+          db.exec(STACK_SCHEMA_SQL);
+          ensureStackSchemaMigrations(db);
+          const slowFs = {
+            ...fs,
+            renameSync(o, n) {
+              Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 220);
+              fs.renameSync(o, n);
+            }
+          };
+          const h = createHarnessEngine({ db, workspaceRoot: ws, fsOps: slowFs });
+          const st = h.run({ goal: 'mutex race', edits: [{ file_path: 'm_' + process.pid + '.txt', content: 'ok\\n' }] });
+          const res = h.applyDiff({ task_id: st.data.task_id });
+          console.log(JSON.stringify({ ok: res.ok, error: res.data?.error || null }));
+          db.close();
+        `;
+        const runMutexWorker = () =>
+          new Promise((resolve, reject) => {
+            const c = spawn(process.execPath, ['--input-type=module', '-e', raceWorker, mutexRaceWs], {
+              stdio: ['ignore', 'pipe', 'pipe']
+            });
+            let out = '';
+            let err = '';
+            c.stdout.on('data', (d) => (out += d));
+            c.stderr.on('data', (d) => (err += d));
+            c.on('error', reject);
+            c.on('close', (code) => {
+              if (code !== 0) reject(new Error(`race worker exit ${code}: ${err}`));
+              else resolve(JSON.parse(out.trim()));
+            });
+          });
+        const raceResults = await Promise.all([runMutexWorker(), runMutexWorker()]);
+        assert.equal(raceResults.filter((r) => r.ok).length, 1, `expected 1 winner: ${JSON.stringify(raceResults)}`);
+        assert.equal(
+          raceResults.filter((r) => !r.ok && r.error === 'WORKSPACE_APPLY_LOCKED').length,
+          1
+        );
+        assert.equal(fs.existsSync(mutexPath), true, 'kernel SQLite mutex file should exist');
+
+        // SIGKILL of a process holding BEGIN EXCLUSIVE on the reclaim mutex MUST NOT wedge workspace
+        fs.writeFileSync(
+          lockPath,
+          JSON.stringify({ pid: 999990, token: 'stale-after-kill', createdAt: Date.now() - 60000 })
+        );
+        const holder = spawn(
+          process.execPath,
+          [
+            '--input-type=module',
+            '-e',
+            `
+              import { DatabaseSync } from 'node:sqlite';
+              const db = new DatabaseSync(process.argv[1], { timeout: 0 });
+              db.exec('BEGIN EXCLUSIVE');
+              process.stdout.write('LOCKED\\n');
+              setTimeout(() => {}, 30000);
+            `,
+            mutexPath
+          ],
+          { stdio: ['ignore', 'pipe', 'pipe'] }
+        );
+        await new Promise((resolve, reject) => {
+          let buf = '';
+          holder.stdout.on('data', (d) => {
+            buf += d.toString();
+            if (buf.includes('LOCKED')) resolve();
+          });
+          holder.on('error', reject);
+          holder.on('exit', (code) => {
+            if (!buf.includes('LOCKED')) reject(new Error(`holder exited early: ${code}`));
+          });
+        });
+        const blockedWhileHeld = createHarnessEngine({ db, workspaceRoot: mutexRaceWs }).recoverInFlight();
+        assert.equal(blockedWhileHeld.ok, true);
+        assert.equal(blockedWhileHeld.data.skipped_active_lock, true, 'must fail closed while mutex is held');
+
+        holder.kill('SIGKILL');
+        await new Promise((resolve) => holder.on('close', resolve));
+
+        const afterKillHarness = createHarnessEngine({ db, workspaceRoot: mutexRaceWs });
+        const afterKillTask = afterKillHarness.run({
+          goal: 'apply after SIGKILL of reclaimer',
+          edits: [{ file_path: 'after_kill.txt', content: 'recovered\n' }]
+        });
+        const afterKillApply = afterKillHarness.applyDiff({ task_id: afterKillTask.data.task_id });
+        assert.equal(afterKillApply.ok, true, 'SIGKILL of mutex holder must never wedge workspace');
+        assert.equal(fs.readFileSync(path.join(mutexRaceWs, 'after_kill.txt'), 'utf8'), 'recovered\n');
+      } finally {
+        fs.rmSync(mutexRaceWs, { recursive: true, force: true });
+      }
+
+      // --- Astra #4 [P1]: Multiline SQL strings, '' escapes, and PG dollar-quoting ---
+      assert.notEqual(
+        normalizeCodeSnippetForHash("SELECT 'a\n/*1*/' FROM docs", 'sql'),
+        normalizeCodeSnippetForHash("SELECT 'a\n/*2*/' FROM docs", 'sql')
+      );
+      assert.notEqual(
+        normalizeCodeSnippetForHash("SELECT 'it''s /*1*/' FROM docs", 'sql'),
+        normalizeCodeSnippetForHash("SELECT 'it''s /*2*/' FROM docs", 'sql')
+      );
+      assert.notEqual(
+        normalizeCodeSnippetForHash('SELECT $$/*1*/$$ FROM docs', 'sql'),
+        normalizeCodeSnippetForHash('SELECT $$/*2*/$$ FROM docs', 'sql')
+      );
+      assert.notEqual(
+        normalizeCodeSnippetForHash('SELECT $body$\n/*1*/\n$body$ FROM docs', 'sql'),
+        normalizeCodeSnippetForHash('SELECT $body$\n/*2*/\n$body$ FROM docs', 'sql')
+      );
+      assert.equal(
+        normalizeCodeSnippetForHash('SELECT $1 /*c1*/ FROM docs', 'sql'),
+        normalizeCodeSnippetForHash('SELECT $1 /*c2*/ FROM docs', 'sql')
+      );
+
+      // --- Astra #5 [P1]: SQL comments/literals containing "ticket #1" do not break SQL classification ---
+      const gh = createGroundedHarnessEngine({ db, workspaceRoot: ws });
+      gh.startSession({ session_id: 'r05-sql-comments', goal: 'SQL comment hash parity', model: 'gemini-4-argon' });
+      const sqlComment1 = gh.interceptToolCall({
+        session_id: 'r05-sql-comments',
+        step: 1,
+        tool_name: 'run_sql',
+        args: { query: 'SELECT * FROM docs -- ticket #1' }
+      });
+      gh.recordToolOutcome({ session_id: 'r05-sql-comments', event_id: sqlComment1.data.event_id, ok: true });
+      const sqlComment2 = gh.interceptToolCall({
+        session_id: 'r05-sql-comments',
+        step: 2,
+        tool_name: 'run_sql',
+        args: { query: 'SELECT * FROM docs -- ticket #2' }
+      });
+      assert.equal(sqlComment2.data.decision, 'BLOCK');
+      assert.equal(sqlComment2.data.reason, 'BLOCK_DUPLICATE_WRITE');
+      const sigRow1 = db.prepare('SELECT call_signature FROM grounded_events WHERE event_id = ?').get(sqlComment1.data.event_id);
+      const sigRow2 = db.prepare('SELECT call_signature FROM grounded_events WHERE event_id = ?').get(sqlComment2.data.event_id);
+      assert.equal(sigRow2.call_signature, sigRow1.call_signature);
+
+      const sqlBlock1 = gh.interceptToolCall({
+        session_id: 'r05-sql-comments',
+        step: 3,
+        tool_name: 'run_sql',
+        args: { query: 'SELECT id FROM docs /* ticket #1 */' }
+      });
+      gh.recordToolOutcome({ session_id: 'r05-sql-comments', event_id: sqlBlock1.data.event_id, ok: true });
+      const sqlBlock2 = gh.interceptToolCall({
+        session_id: 'r05-sql-comments',
+        step: 4,
+        tool_name: 'run_sql',
+        args: { query: 'SELECT id FROM docs /* ticket #2 */' }
+      });
+      assert.equal(sqlBlock2.data.decision, 'BLOCK');
+      assert.equal(sqlBlock2.data.reason, 'BLOCK_DUPLICATE_WRITE');
+      assert.equal(
+        normalizeCodeSnippetForHash('SELECT id FROM docs /* ticket #1 */'),
+        normalizeCodeSnippetForHash('SELECT id FROM docs /* ticket #2 */')
+      );
+      assert.equal(
+        normalizeCodeSnippetForHash("SELECT id FROM docs WHERE note = 'ticket #1' -- ticket #1"),
+        normalizeCodeSnippetForHash("SELECT id FROM docs WHERE note = 'ticket #1' -- ticket #2")
+      );
+      assert.equal(
+        normalizeCodeSnippetForHash('SELECT payload FROM docs $$ticket #1$$ -- ticket #1'),
+        normalizeCodeSnippetForHash('SELECT payload FROM docs $$ticket #1$$ -- ticket #2')
+      );
+
+      // --- Astra #6-#9 [P1] & Carbon #1 [P1]: standalone fallback, AND-OR/pipeline, -v per runner, aliased assert ---
+      const r05False = [
+        // Astra #6: standalone commands without node -e
+        'npm test --help',
+        'npm test || true',
+        'true || npm test',
+        'echo hi || npm test',
+        'pytest || true',
+        'node --test --list-tests',
+        'pytest --help',
+        'pytest --collect-only',
+        'pytest --dry-run',
+        'pytest --version',
+        'pytest -V',
+        'go test --help',
+        'cargo test --dry-run',
+        'npm test -- --help',
+        // Astra #9: complete AND-OR lists & pipelines without pipefail
+        'node -e \'require("node:assert")(false)\' && echo done || true',
+        'npm test && echo ok || true',
+        'npm test | cat',
+        'npm test | tee out.log',
+        'set -o pipefail; npm test | cat || true',
+        'set -o pipefail; set +o pipefail; npm test | cat',
+        'node -e \'require("node:assert")(true)\' && true || false',
+        'npm test\n',
+        // Wait: single npm test followed by newline is valid; test below puts it in r05True!
+        // Astra #7 / Carbon #1: -v rejected on version-flag runners
+        'npm test -v',
+        'node --test -v',
+        'jest -v',
+        'vitest -v',
+        'mocha -v',
+        'bun test -v',
+        'pnpm test -v',
+        'yarn test -v',
+        'deno test -v',
+        'npx jest -v',
+        // Astra #8: bare/uninvoked/non-assert bindings rejected
+        'import a from \'node:assert\';',
+        'import { ok } from \'node:assert\';',
+        'const a = require("node:assert");',
+        'const { ok } = require("node:assert");',
+        'node -e \'const a = require("node:assert"); typeof a;\'',
+        'node -e \'const a = require("node:assert"); a.toString();\'',
+        'node -e \'typeof require("node:assert")\'',
+        'node -e \'const { toString: ts } = require("node:assert"); ts();\'',
+        'node -e \'const { ok } = require("node:assert"); foo.ok(1);\''
+      ].filter((c) => c !== 'npm test\n');
+      for (const cmd of r05False) {
+        assert.equal(
+          hasInlineVerifyAssertionEvidence(cmd),
+          false,
+          `R05 expected false for: ${cmd}`
+        );
+      }
+
+      const r05True = [
+        // Valid standalone & AND-OR / newline / background separation
+        'npm test',
+        'false || true; npm test',
+        'npm test; echo hi || true',
+        'false || true\nnpm test',
+        'echo bg & npm test',
+        'set -o pipefail && npm test | cat',
+        'set -euo pipefail; npm test | tee out.log',
+        'echo hi | pytest',
+        // Astra #7 / Carbon #1: verbose -v allowed on verbose-flag runners
+        'pytest -v',
+        'py.test -v',
+        'python -m pytest -v',
+        'python3 -m pytest -v',
+        'python3 -m unittest -v',
+        'go test -v',
+        'go test -v ./...',
+        'cargo test -v',
+        'rspec -v',
+        'npx pytest -v',
+        // Astra #8: aliased node:assert / assert bindings invoked
+        'node -e \'const { ok, strictEqual: eq } = require("node:assert"); ok(true);\'',
+        'node -e \'const { ok, strictEqual: eq } = require("node:assert"); eq(1, 1);\'',
+        'node -e \'const a = require("node:assert"); a(true);\'',
+        'node -e \'const a = require("node:assert"); a.ok(true);\'',
+        'node -e \'const a = require("node:assert"); a.strict.equal(1, 1);\'',
+        'node -e \'const eq = require("node:assert").strictEqual; eq(1, 1);\'',
+        'node -e "import a from \'node:assert\'; a.ok(1);"',
+        'node -e "import * as a from \'node:assert\'; a.strictEqual(1, 1);"',
+        'node -e "import { ok } from \'node:assert\'; ok(true);"',
+        'node -e "import { strictEqual as eq } from \'node:assert\'; eq(1, 1);"'
+      ];
+      for (const cmd of r05True) {
+        assert.equal(
+          hasInlineVerifyAssertionEvidence(cmd),
+          true,
+          `R05 expected true for: ${cmd}`
+        );
+      }
+    } finally {
+      db.close();
+      fs.rmSync(ws, { recursive: true, force: true });
+    }
+  });
 });
