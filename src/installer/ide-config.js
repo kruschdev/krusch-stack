@@ -150,6 +150,62 @@ function isKruschStackPackageOrScriptToken(token) {
   return false;
 }
 
+const KNOWN_KRUSCH_STACK_VALUE_FLAGS = new Set([
+  '--profile',
+  '--mode',
+  '--ide',
+  '--components',
+  '--server',
+  '--packs',
+  '--workspace',
+  '--port',
+  '--limit',
+  '--last',
+  '--session',
+  '--db-path'
+]);
+
+const KNOWN_KRUSCH_STACK_BOOL_FLAGS = new Set([
+  '--modular',
+  '--unified',
+  '--defer-tools',
+  '--no-defer-tools',
+  '--include-extended',
+  '--no-include-extended',
+  '--json',
+  '--crash-drill',
+  '--ephemeral',
+  '--blocked',
+  '--only-blocked'
+]);
+
+function isKruschStackManagedInvocationArgs(args, startIndex = 0) {
+  for (let i = startIndex; i < args.length; i++) {
+    const raw = args[i];
+    if (typeof raw !== 'string') return false;
+    const token = raw.trim();
+    if (!token) continue;
+    if (token === 'mcp' || token === 'serve') return true;
+    if (token === '-h' || token === '--help' || token === '-v' || token === '--version') {
+      return false;
+    }
+    const eqIdx = token.indexOf('=');
+    const flagName = eqIdx === -1 ? token : token.slice(0, eqIdx);
+    if (KNOWN_KRUSCH_STACK_VALUE_FLAGS.has(flagName)) {
+      if (eqIdx === -1) {
+        if (i + 1 >= args.length) return false;
+        i++;
+      }
+      continue;
+    }
+    if (eqIdx === -1 && KNOWN_KRUSCH_STACK_BOOL_FLAGS.has(flagName)) {
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
 function isKruschStackManagedServerEntry(serverName, entry) {
   if (!KNOWN_MANAGED_SERVER_NAMES.has(serverName)) return false;
   if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false;
@@ -157,8 +213,7 @@ function isKruschStackManagedServerEntry(serverName, entry) {
   const args = Array.isArray(entry.args) ? entry.args : [];
   const cmdBase = path.basename(command.replace(/\\/g, '/'));
   if (command === 'krusch-stack' || cmdBase === 'krusch-stack') {
-    const firstArg = args[0];
-    return firstArg === undefined || firstArg === 'mcp' || firstArg === 'serve';
+    return isKruschStackManagedInvocationArgs(args, 0);
   }
   const cmdLower = cmdBase.toLowerCase();
   if (
@@ -183,8 +238,7 @@ function isKruschStackManagedServerEntry(serverName, entry) {
         continue;
       }
       if (isKruschStackPackageOrScriptToken(trimmed)) {
-        const nextArg = args[i + 1];
-        return nextArg === 'mcp' || nextArg === 'serve';
+        return isKruschStackManagedInvocationArgs(args, i + 1);
       }
       return false;
     }
@@ -344,38 +398,40 @@ export function generateIdeConfig({
 
     for (const serverName of serverNames) {
       const serverArgs = ['-y', 'krusch-stack', 'mcp', '--server', serverName];
+      const serverEnv = {
+        KRUSCH_WORKSPACE_ROOT: resolvedRoot
+      };
+      const serverAllowed = resolveAllowedComponentSet({
+        server: serverName,
+        includeExtended: true
+      });
+      const serverRawTools = resolveRawToolCatalog(serverAllowed, true);
+      const serverRegistry = createStackPackRegistry(serverRawTools, {
+        pinnedToolNames: resolveEffectivePinnedTools(serverName),
+        initialPacks: 'none'
+      });
+      if (serverRegistry.packs.length === 0) {
+        serverEnv.KRUSCH_STACK_PACKS = 'none';
+      } else if (!deferTools && parsedPacks !== undefined) {
+        if (parsedPacks === 'all') {
+          serverArgs.push('--packs', 'all');
+        } else if (parsedPacks === 'none') {
+          serverArgs.push('--packs', 'none');
+        } else if (Array.isArray(parsedPacks)) {
+          const serverPack = MODULAR_SERVER_TO_PACK[serverName];
+          serverArgs.push(
+            '--packs',
+            serverPack && requestedPackSet.has(serverPack) ? serverPack : 'none'
+          );
+        }
+      }
       if (deferTools) {
         serverArgs.push('--defer-tools');
-      } else if (parsedPacks !== undefined) {
-        const serverAllowed = resolveAllowedComponentSet({
-          server: serverName,
-          includeExtended: true
-        });
-        const serverRawTools = resolveRawToolCatalog(serverAllowed, true);
-        const serverRegistry = createStackPackRegistry(serverRawTools, {
-          pinnedToolNames: resolveEffectivePinnedTools(serverName),
-          initialPacks: 'none'
-        });
-        if (serverRegistry.packs.length > 0) {
-          if (parsedPacks === 'all') {
-            serverArgs.push('--packs', 'all');
-          } else if (parsedPacks === 'none') {
-            serverArgs.push('--packs', 'none');
-          } else if (Array.isArray(parsedPacks)) {
-            const serverPack = MODULAR_SERVER_TO_PACK[serverName];
-            serverArgs.push(
-              '--packs',
-              serverPack && requestedPackSet.has(serverPack) ? serverPack : 'none'
-            );
-          }
-        }
       }
       mcpServers[serverName] = {
         command: 'npx',
         args: serverArgs,
-        env: {
-          KRUSCH_WORKSPACE_ROOT: resolvedRoot
-        }
+        env: serverEnv
       };
     }
   }
@@ -484,6 +540,7 @@ export function buildDefaultAgentsMd({
  * @param {boolean} [options.deferTools=false]
  * @param {string|string[]} [options.packs]
  * @param {boolean} [options.includeExtended=false]
+ * @param {boolean} [options.dryRun=false]
  */
 export function writeIdeConfigs({
   targetDir = process.cwd(),
@@ -492,7 +549,8 @@ export function writeIdeConfigs({
   profile = 'full',
   deferTools = false,
   packs,
-  includeExtended = false
+  includeExtended = false,
+  dryRun = false
 } = {}) {
   const resolvedDir = path.resolve(targetDir);
   const normalizedProfile = normalizeStackProfile(profile, 'full');
@@ -611,6 +669,21 @@ export function writeIdeConfigs({
         if (isKruschStackManagedServerEntry(srvName, srvConfig)) {
           continue;
         }
+        if (Object.hasOwn(generated.mcpServers, srvName)) {
+          const msg = `Existing unmanaged MCP server entry "${srvName}" in ${absPath} conflicts with generated KruschStack entry "${srvName}". Rename or remove it before running init.`;
+          return okEnvelope(
+            'krusch_ide_install',
+            msg,
+            {
+              error: 'IDE_CONFIG_SERVER_CONFLICT',
+              code: 'IDE_CONFIG_SERVER_CONFLICT',
+              file: absPath,
+              server: srvName,
+              message: msg
+            },
+            false
+          );
+        }
         Object.defineProperty(preservedServers, srvName, {
           value: srvConfig,
           enumerable: true,
@@ -634,51 +707,92 @@ export function writeIdeConfigs({
     });
   }
 
-  const filesWritten = [];
-  for (const item of preparedWrites) {
-    fs.mkdirSync(path.dirname(item.absPath), { recursive: true });
-    writeFileAtomically(item.absPath, item.content);
-    filesWritten.push(item.absPath);
-  }
-
   const agentsMdPath = path.join(resolvedDir, '.agent', 'AGENTS.md');
-  let agentsMdCreated = false;
-  if (!fs.existsSync(agentsMdPath)) {
-    fs.mkdirSync(path.dirname(agentsMdPath), { recursive: true });
-    fs.writeFileSync(
-      agentsMdPath,
-      buildDefaultAgentsMd({
+  const commit = () => {
+    const filesWritten = [];
+    for (const item of preparedWrites) {
+      fs.mkdirSync(path.dirname(item.absPath), { recursive: true });
+      writeFileAtomically(item.absPath, item.content);
+      filesWritten.push(item.absPath);
+    }
+
+    let agentsMdCreated = false;
+    if (!fs.existsSync(agentsMdPath)) {
+      fs.mkdirSync(path.dirname(agentsMdPath), { recursive: true });
+      fs.writeFileSync(
+        agentsMdPath,
+        buildDefaultAgentsMd({
+          mode: normalizedMode,
+          profile: normalizedProfile,
+          includeExtended
+        }),
+        'utf8'
+      );
+      agentsMdCreated = true;
+      filesWritten.push(agentsMdPath);
+    }
+
+    const envelope = okEnvelope(
+      'krusch_ide_install',
+      `Configured ${selectedIdes.length} IDE config file(s) (${normalizedMode} mode, ${normalizedProfile} profile) in ${resolvedDir}.`,
+      {
+        target_dir: resolvedDir,
+        ide,
         mode: normalizedMode,
         profile: normalizedProfile,
-        includeExtended
-      }),
-      'utf8'
+        files_written: filesWritten,
+        filesWritten,
+        agents_md_path: agentsMdPath,
+        agentsMdPath,
+        agents_md_created: agentsMdCreated,
+        mcpServers: generated.mcpServers
+      }
     );
-    agentsMdCreated = true;
-    filesWritten.push(agentsMdPath);
+
+    return {
+      ...envelope,
+      filesWritten,
+      agentsMdPath,
+      mcpServers: generated.mcpServers
+    };
+  };
+
+  if (dryRun) {
+    const agentsMdWillCreate = !fs.existsSync(agentsMdPath);
+    const plannedFiles = preparedWrites.map((item) => item.absPath);
+    if (agentsMdWillCreate) {
+      plannedFiles.push(agentsMdPath);
+    }
+    const envelope = okEnvelope(
+      'krusch_ide_install',
+      `Validated ${selectedIdes.length} IDE config file(s) (${normalizedMode} mode, ${normalizedProfile} profile) in ${resolvedDir} (dry run).`,
+      {
+        dry_run: true,
+        target_dir: resolvedDir,
+        ide,
+        mode: normalizedMode,
+        profile: normalizedProfile,
+        files_written: [],
+        filesWritten: [],
+        files_planned: plannedFiles,
+        agents_md_path: agentsMdPath,
+        agentsMdPath,
+        agents_md_created: agentsMdWillCreate,
+        mcpServers: generated.mcpServers
+      }
+    );
+    const result = {
+      ...envelope,
+      filesWritten: [],
+      agentsMdPath,
+      mcpServers: generated.mcpServers
+    };
+    Object.defineProperty(result, 'commit', {
+      value: commit,
+      enumerable: false
+    });
+    return result;
   }
 
-  const envelope = okEnvelope(
-    'krusch_ide_install',
-    `Configured ${selectedIdes.length} IDE config file(s) (${normalizedMode} mode, ${normalizedProfile} profile) in ${resolvedDir}.`,
-    {
-      target_dir: resolvedDir,
-      ide,
-      mode: normalizedMode,
-      profile: normalizedProfile,
-      files_written: filesWritten,
-      filesWritten,
-      agents_md_path: agentsMdPath,
-      agentsMdPath,
-      agents_md_created: agentsMdCreated,
-      mcpServers: generated.mcpServers
-    }
-  );
-
-  return {
-    ...envelope,
-    filesWritten,
-    agentsMdPath,
-    mcpServers: generated.mcpServers
-  };
+  return commit();
 }

@@ -812,4 +812,218 @@ describe('Dual-Audit Lens 1 Regression Suite (Transport, Persistence, CLI & Inst
       fs.rmSync(ws, { recursive: true, force: true });
     }
   });
+
+  test('R03-1: Unmanaged same-name IDE server entry causes IDE_CONFIG_SERVER_CONFLICT during preflight before any write', () => {
+    const ws = makeTempDir('krusch-l1-r03-conflict-');
+    try {
+      const cursorDir = path.join(ws, '.cursor');
+      fs.mkdirSync(cursorDir, { recursive: true });
+      const cursorPath = path.join(cursorDir, 'mcp.json');
+      const unmanagedEntry = {
+        mcpServers: {
+          'krusch-git': { command: 'node', args: ['standalone-git.js', '--repo', 'krusch-stack'] }
+        }
+      };
+      const originalCursorText = `${JSON.stringify(unmanagedEntry, null, 2)}\n`;
+      fs.writeFileSync(cursorPath, originalCursorText, 'utf8');
+
+      // Multi-IDE modular init must fail before touching .mcp.json (earlier in iteration order) or AGENTS.md
+      const conflictRes = writeIdeConfigs({
+        targetDir: ws,
+        ide: 'all',
+        mode: 'modular',
+        profile: 'coding-agent'
+      });
+      assert.equal(conflictRes.ok, false);
+      assert.equal(conflictRes.data.error, 'IDE_CONFIG_SERVER_CONFLICT');
+      assert.equal(conflictRes.data.code, 'IDE_CONFIG_SERVER_CONFLICT');
+      assert.equal(conflictRes.data.server, 'krusch-git');
+      assert.match(conflictRes.summary, /krusch-git/);
+      assert.equal(fs.readFileSync(cursorPath, 'utf8'), originalCursorText);
+      assert.equal(fs.existsSync(path.join(ws, '.mcp.json')), false);
+      assert.equal(fs.existsSync(path.join(ws, '.windsurf', 'mcp_config.json')), false);
+      assert.equal(fs.existsSync(path.join(ws, '.antigravity', 'mcp_config.json')), false);
+      assert.equal(fs.existsSync(path.join(ws, '.agent', 'AGENTS.md')), false);
+
+      // CLI init also aborts before creating .krusch-stack DB or writing any file
+      const cliRes = spawnSync(
+        process.execPath,
+        [CLI_PATH, 'init', '--ide', 'all', '--modular', '--profile', 'coding-agent', '--workspace', ws, '--json'],
+        { encoding: 'utf8' }
+      );
+      assert.equal(cliRes.status, 1);
+      const cliPayload = JSON.parse(cliRes.stdout);
+      assert.equal(cliPayload.ok, false);
+      assert.equal(cliPayload.data.error, 'IDE_CONFIG_SERVER_CONFLICT');
+      assert.equal(cliPayload.data.server, 'krusch-git');
+      assert.equal(fs.readFileSync(cursorPath, 'utf8'), originalCursorText);
+      assert.equal(fs.existsSync(path.join(ws, '.mcp.json')), false);
+      assert.equal(fs.existsSync(path.join(ws, '.krusch-stack')), false);
+      assert.equal(fs.existsSync(path.join(ws, '.agent', 'AGENTS.md')), false);
+    } finally {
+      fs.rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  test('R03-2: Implicit KruschStack MCP invocations are pruned on profile narrowing while unmanaged/non-MCP commands survive', () => {
+    const ws = makeTempDir('krusch-l1-r03-implicit-');
+    try {
+      const claudePath = path.join(ws, '.mcp.json');
+      const existing = {
+        mcpServers: {
+          // Implicit MCP invocations -> MUST be treated as managed
+          'krusch-git': { command: 'npx', args: ['-y', 'krusch-stack', '--server', 'krusch-git'] },
+          'krusch-fs': { command: 'node', args: ['/opt/tools/bin/krusch-stack.js', '--server', 'krusch-fs'] },
+          'krusch-harness': { command: 'krusch-stack', args: ['--server', 'krusch-harness', '--defer-tools'] },
+          'krusch-frontend-mcp': { command: 'npx', args: ['-y', '-p', 'krusch-stack', 'krusch-stack', '--server', 'krusch-frontend-mcp'] },
+          'krusch-workspace': { command: 'node', args: ['/opt/tools/bin/krusch-stack.js'] },
+          'krusch-stack': { command: 'npx', args: ['-y', 'krusch-stack@1.3.2', '--profile', 'core', '--db-path', 'custom.db'] },
+          // Unmanaged or non-MCP invocations -> MUST be preserved
+          hydrascope: { command: 'node', args: ['standalone-git.js', '--repo', 'krusch-stack'] },
+          'krusch-brick-exchange': { command: 'npx', args: ['-y', 'other-pkg', 'krusch-stack', 'mcp'] },
+          'krusch-cascade-router': { command: 'krusch-stack', args: ['route', 'hello'] },
+          'krusch-grounded-harness': { command: 'krusch-stack', args: ['--workspace', ws, 'route', 'hello'] },
+          'krusch-context-mcp': { command: 'krusch-stack', args: ['--help'] }
+        }
+      };
+      fs.writeFileSync(claudePath, JSON.stringify(existing, null, 2), 'utf8');
+
+      // Narrow to unified memory-only: managed modular entries pruned, krusch-stack replaced, unmanaged preserved
+      const res = writeIdeConfigs({
+        targetDir: ws,
+        ide: 'claude',
+        mode: 'unified',
+        profile: 'memory-only'
+      });
+      assert.equal(res.ok, true);
+
+      const parsed = JSON.parse(fs.readFileSync(claudePath, 'utf8'));
+      assert.equal(parsed.mcpServers['krusch-git'], undefined);
+      assert.equal(parsed.mcpServers['krusch-fs'], undefined);
+      assert.equal(parsed.mcpServers['krusch-harness'], undefined);
+      assert.equal(parsed.mcpServers['krusch-frontend-mcp'], undefined);
+      assert.equal(parsed.mcpServers['krusch-workspace'], undefined);
+      assert.deepEqual(parsed.mcpServers['krusch-stack'].args, ['-y', 'krusch-stack', 'mcp', '--profile', 'memory-only']);
+
+      assert.deepEqual(parsed.mcpServers.hydrascope, existing.mcpServers.hydrascope);
+      assert.deepEqual(parsed.mcpServers['krusch-brick-exchange'], existing.mcpServers['krusch-brick-exchange']);
+      assert.deepEqual(parsed.mcpServers['krusch-cascade-router'], existing.mcpServers['krusch-cascade-router']);
+      assert.deepEqual(parsed.mcpServers['krusch-grounded-harness'], existing.mcpServers['krusch-grounded-harness']);
+      assert.deepEqual(parsed.mcpServers['krusch-context-mcp'], existing.mcpServers['krusch-context-mcp']);
+
+      // Re-running modular coding-agent on a managed implicit krusch-git replaces it without conflict
+      fs.writeFileSync(
+        claudePath,
+        JSON.stringify({
+          mcpServers: {
+            'krusch-git': { command: 'npx', args: ['-y', 'krusch-stack', '--server', 'krusch-git'] }
+          }
+        }, null, 2),
+        'utf8'
+      );
+      const modRes = writeIdeConfigs({
+        targetDir: ws,
+        ide: 'claude',
+        mode: 'modular',
+        profile: 'coding-agent'
+      });
+      assert.equal(modRes.ok, true);
+      const modParsed = JSON.parse(fs.readFileSync(claudePath, 'utf8'));
+      assert.deepEqual(modParsed.mcpServers['krusch-git'].args, ['-y', 'krusch-stack', 'mcp', '--server', 'krusch-git']);
+    } finally {
+      fs.rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  test('R03-3: Fully pinned krusch-cascade-router sets env.KRUSCH_STACK_PACKS="none" to block inherited pack crashes', () => {
+    const defaultMod = generateIdeConfig({ mode: 'modular', profile: 'core' });
+    const gitPackMod = generateIdeConfig({ mode: 'modular', profile: 'core', packs: 'git' });
+    const routerPackMod = generateIdeConfig({ mode: 'modular', profile: 'core', packs: 'router' });
+    const deferredMod = generateIdeConfig({ mode: 'modular', profile: 'core', deferTools: true });
+
+    for (const cfg of [defaultMod, gitPackMod, routerPackMod, deferredMod]) {
+      const router = cfg.mcpServers['krusch-cascade-router'];
+      assert.equal(router.args.includes('--packs'), false);
+      assert.equal(router.env.KRUSCH_STACK_PACKS, 'none');
+    }
+    assert.equal(defaultMod.mcpServers['krusch-git'].env.KRUSCH_STACK_PACKS, undefined);
+
+    // End-to-end startup with inherited KRUSCH_STACK_PACKS=git overridden by generated router env
+    const routerEnv = defaultMod.mcpServers['krusch-cascade-router'].env;
+    const mcpMessages = [
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'test', version: '1.0.0' } }
+      }),
+      JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} })
+    ].join('\n') + '\n';
+
+    const proc = spawnSync(
+      process.execPath,
+      [CLI_PATH, 'mcp', '--server', 'krusch-cascade-router', '--ephemeral'],
+      {
+        encoding: 'utf8',
+        input: mcpMessages,
+        env: {
+          ...process.env,
+          KRUSCH_STACK_PACKS: 'git',
+          ...routerEnv
+        }
+      }
+    );
+    assert.equal(proc.status, 0, proc.stderr);
+    const lines = proc.stdout.trim().split('\n').filter(Boolean).map((line) => JSON.parse(line));
+    const listResp = lines.find((msg) => msg.id === 2);
+    assert.ok(listResp && listResp.result && Array.isArray(listResp.result.tools));
+    assert.deepEqual(
+      listResp.result.tools.map((t) => t.name).sort(),
+      ['krusch_route_task', 'krusch_stack_status']
+    );
+  });
+
+  test('R03-4: init leaves zero IDE/AGENTS writes when database initialization fails (e.g. .krusch-stack is a file)', () => {
+    const ws = makeTempDir('krusch-l1-r03-dbinit-');
+    try {
+      // Dry-run validates without mutating disk and exposes commit()
+      const dryRes = writeIdeConfigs({
+        targetDir: ws,
+        ide: 'claude',
+        profile: 'coding-agent',
+        dryRun: true
+      });
+      assert.equal(dryRes.ok, true);
+      assert.equal(dryRes.data.dry_run, true);
+      assert.deepEqual(dryRes.filesWritten, []);
+      assert.equal(fs.existsSync(path.join(ws, '.mcp.json')), false);
+      assert.equal(fs.existsSync(path.join(ws, '.agent', 'AGENTS.md')), false);
+      assert.equal(typeof dryRes.commit, 'function');
+      assert.equal(Object.hasOwn(JSON.parse(JSON.stringify(dryRes)), 'commit'), false);
+
+      // Block DB directory creation by placing a regular file at .krusch-stack
+      fs.writeFileSync(path.join(ws, '.krusch-stack'), 'not-a-directory\n', 'utf8');
+
+      const cliRes = spawnSync(
+        process.execPath,
+        [CLI_PATH, 'init', '--ide', 'all', '--profile', 'coding-agent', '--workspace', ws, '--json'],
+        { encoding: 'utf8' }
+      );
+      assert.equal(cliRes.status, 1);
+      assert.match(cliRes.stderr, /EEXIST|already exists|krusch-stack/i);
+      assert.equal(fs.existsSync(path.join(ws, '.mcp.json')), false);
+      assert.equal(fs.existsSync(path.join(ws, '.cursor', 'mcp.json')), false);
+      assert.equal(fs.existsSync(path.join(ws, '.windsurf', 'mcp_config.json')), false);
+      assert.equal(fs.existsSync(path.join(ws, '.antigravity', 'mcp_config.json')), false);
+      assert.equal(fs.existsSync(path.join(ws, '.agent', 'AGENTS.md')), false);
+
+      // Verify dryRes.commit() succeeds when called explicitly
+      const committed = dryRes.commit();
+      assert.equal(committed.ok, true);
+      assert.equal(fs.existsSync(path.join(ws, '.mcp.json')), true);
+      assert.equal(fs.existsSync(path.join(ws, '.agent', 'AGENTS.md')), true);
+    } finally {
+      fs.rmSync(ws, { recursive: true, force: true });
+    }
+  });
 });

@@ -1364,20 +1364,21 @@ async function main() {
   }
 
   if (command === 'init') {
-    const ideRes = writeIdeConfigs({
+    const preflightRes = writeIdeConfigs({
       targetDir: flags.workspaceRoot,
       ide: flags.ide,
       mode: flags.mode,
       profile: flags.profile,
       deferTools: flags.deferTools,
       packs: flags.packs,
-      includeExtended: flags.includeExtended
+      includeExtended: flags.includeExtended,
+      dryRun: true
     });
-    if (!ideRes.ok) {
+    if (!preflightRes.ok) {
       if (flags.json) {
-        console.log(JSON.stringify(ideRes, null, 2));
+        console.log(JSON.stringify(preflightRes, null, 2));
       } else {
-        console.error(`Error: ${ideRes.summary}`);
+        console.error(`Error: ${preflightRes.summary}`);
       }
       process.exitCode = 1;
       return;
@@ -1387,6 +1388,7 @@ async function main() {
       profile: flags.profile,
       ephemeral: flags.ephemeral
     });
+    const ideRes = preflightRes.commit();
     const docRes = stack.doctor();
     const activeToolCount = getStackTools({
       profile: flags.profile,
