@@ -1799,7 +1799,7 @@ export function scoreLegoBrickCoverage(files = [], options = {}) {
  * @param {string} source
  * @returns {string}
  */
-function stripCommentsPreservingLines(source = '') {
+function stripCommentsPreservingLines(source = '', { isRust = false } = {}) {
   const text = String(source || '');
   const len = text.length;
   let out = '';
@@ -1820,6 +1820,16 @@ function stripCommentsPreservingLines(source = '') {
         quote = null;
       }
       continue;
+    }
+
+    // In Rust, lifetimes ('static, 'a, '_) must not open single-quoted char-literal mode.
+    if (isRust && ch === "'") {
+      const lifetimeMatch = text.slice(i).match(/^'(?:_|[A-Za-z][A-Za-z0-9_]*)(?!')/);
+      if (lifetimeMatch) {
+        out += lifetimeMatch[0];
+        i += lifetimeMatch[0].length - 1;
+        continue;
+      }
     }
 
     if (ch === '"' || ch === "'" || ch === '`') {
@@ -2146,7 +2156,8 @@ export function auditPolyglotSource(source = '', filePath = '') {
     }));
   }
 
-  const cleaned = stripCommentsPreservingLines(boundedSource);
+  const isRust = ext === '.rs';
+  const cleaned = stripCommentsPreservingLines(boundedSource, { isRust });
   const findings = [];
 
   const pushFinding = (ruleId, brickId, importPath, message) => {

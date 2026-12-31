@@ -181,8 +181,20 @@ export function isLocalZeroCostModel(model = '') {
  */
 export function computeModelCostUsd(model = 'gemini-4-argon', promptTokens = 0, completionTokens = 0) {
   if (isLocalZeroCostModel(model)) return 0;
-  const key = String(model || '').trim().toLowerCase();
-  const rates = FRONTIER_MODEL_PRICING_PER_1M[key] || { inputUsd: 2.5, outputUsd: 10.0 };
+  const rawKey = String(model || '').trim().toLowerCase();
+  const withoutTag = rawKey.replace(/:latest$/i, '');
+  const baseName = withoutTag.includes('/') ? withoutTag.split('/').pop() : withoutTag;
+  const rates =
+    (Object.prototype.hasOwnProperty.call(FRONTIER_MODEL_PRICING_PER_1M, rawKey)
+      ? FRONTIER_MODEL_PRICING_PER_1M[rawKey]
+      : null) ||
+    (Object.prototype.hasOwnProperty.call(FRONTIER_MODEL_PRICING_PER_1M, withoutTag)
+      ? FRONTIER_MODEL_PRICING_PER_1M[withoutTag]
+      : null) ||
+    (Object.prototype.hasOwnProperty.call(FRONTIER_MODEL_PRICING_PER_1M, baseName)
+      ? FRONTIER_MODEL_PRICING_PER_1M[baseName]
+      : null) ||
+    { inputUsd: 2.5, outputUsd: 10.0 };
   const inTokens = Math.max(0, Number(promptTokens) || 0);
   const outTokens = Math.max(0, Number(completionTokens) || 0);
   const raw = (inTokens / 1_000_000) * rates.inputUsd + (outTokens / 1_000_000) * rates.outputUsd;
@@ -329,21 +341,25 @@ function truncateMessageToBudget(msg, maxTokens) {
     if (!truncated) return null;
     return { item: truncated, tokens: estimateTokenCount(truncated) };
   }
-  const role = msg?.role || 'user';
-  const prefix = `${role}: `;
-  if (estimateTokenCount(prefix) > cap) {
+  const emptyCloned = { ...msg, content: '' };
+  const emptyOverheadText = formatMessageForBudget(emptyCloned);
+  if (estimateTokenCount(emptyOverheadText) > cap) {
     return null;
   }
   const rawContent =
     typeof msg?.content === 'string' ? msg.content : JSON.stringify(msg?.content ?? '');
-  const maxContentBytes = Math.max(0, cap * 4 - Buffer.byteLength(prefix, 'utf8'));
+  const overheadBytes = Buffer.byteLength(emptyOverheadText, 'utf8');
+  const maxContentBytes = Math.max(0, cap * 4 - overheadBytes);
   const buf = Buffer.from(rawContent, 'utf8');
   let sliceEnd = Math.min(buf.length, maxContentBytes);
   while (sliceEnd > 0 && (buf[sliceEnd] & 0xc0) === 0x80) {
     sliceEnd -= 1;
   }
   let candidateContent = buf.subarray(0, sliceEnd).toString('utf8');
-  while (candidateContent.length > 0 && estimateTokenCount(`${prefix}${candidateContent}`) > cap) {
+  while (
+    candidateContent.length > 0 &&
+    estimateTokenCount(formatMessageForBudget({ ...msg, content: candidateContent })) > cap
+  ) {
     candidateContent = candidateContent.slice(0, -1);
   }
   const cloned = { ...msg, content: candidateContent };
@@ -1065,18 +1081,24 @@ export function createResilienceEngine({ db = null } = {}) {
         return { index, tool: step.trim(), passed: true, args: {} };
       }
       const tool = normalizeToolName(step);
-      let passed = true;
-      if (typeof step?.passed === 'boolean') {
+      const NON_PASSING_STATUS_RE =
+        /^(staged|held|pending|blocked|failed|failure|error|errored|aborted|rejected|cancelled|canceled|skipped|timeout|timed_out|running|in_progress|incomplete|queued|draft)$/i;
+      const PASSING_STATUS_RE =
+        /^(ok|pass|passed|success|succeeded|done|complete|completed|committed|applied|resolved)$/i;
+      let passed = false;
+      if (typeof step?.status === 'string' && NON_PASSING_STATUS_RE.test(step.status.trim())) {
+        passed = false;
+      } else if (step?.error) {
+        passed = false;
+      } else if (typeof step?.passed === 'boolean') {
         passed = step.passed;
       } else if (typeof step?.ok === 'boolean') {
         passed = step.ok;
       } else if (typeof step?.success === 'boolean') {
         passed = step.success;
       } else if (typeof step?.status === 'string') {
-        passed = /^(ok|pass|passed|success|succeeded|done|complete|completed|committed|applied|resolved)$/i.test(
-          step.status.trim()
-        );
-      } else if (step?.error) {
+        passed = PASSING_STATUS_RE.test(step.status.trim());
+      } else {
         passed = false;
       }
       let args = {};

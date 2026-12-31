@@ -189,7 +189,7 @@ function normalizeStagedEdits(edits = [], files = []) {
       } else if (item && typeof item === 'object') {
         const filePath = String(item.file_path || item.path || '').trim();
         const hasContent = typeof item.content === 'string';
-        if (filePath && !existingKeys.has(filePath)) {
+        if (filePath && (hasContent || !existingKeys.has(filePath))) {
           existingKeys.add(filePath);
           combined.push({
             file_path: filePath,
@@ -226,6 +226,7 @@ function bufferToLosslessUtf8(buf) {
 }
 
 const APPLY_LOCK_STALE_MS = 10 * 60 * 1000;
+const APPLY_LOCK_INIT_GRACE_MS = 5 * 1000;
 const inProcessApplyLocks = new Set();
 
 function isPidAlive(pid) {
@@ -289,13 +290,27 @@ function acquireWorkspaceApplyLock(rootDir) {
         owner = null;
       }
       const ownerPid = Number(owner?.pid);
-      const createdAt = Number(owner?.createdAt || 0);
-      const isFresh = createdAt > 0 && Date.now() - createdAt < APPLY_LOCK_STALE_MS;
       const alive = ownerPid > 0 && isPidAlive(ownerPid);
-      if (alive && isFresh) {
+      if (alive) {
+        // Never displace a live lock owner regardless of lockfile age.
         return { acquired: false, reason: 'LOCK_HELD', ownerPid, release: () => {} };
       }
-      // Lock is stale (dead PID, missing metadata, or expired lease) — unlink and retry once.
+      if (!owner || !Number.isInteger(ownerPid) || ownerPid <= 0) {
+        // Freshly-created empty/unparseable lockfiles may still be initializing; wait out grace window.
+        let lockMtimeMs = null;
+        try {
+          lockMtimeMs = fs.statSync(lockPath).mtimeMs;
+        } catch (statErr) {
+          if (statErr?.code === 'ENOENT' && attempt === 0) {
+            continue;
+          }
+          return { acquired: false, reason: 'LOCK_HELD', ownerPid: null, release: () => {} };
+        }
+        if (lockMtimeMs !== null && Date.now() - lockMtimeMs < APPLY_LOCK_INIT_GRACE_MS) {
+          return { acquired: false, reason: 'LOCK_HELD', ownerPid: null, release: () => {} };
+        }
+      }
+      // Lock is stale (dead PID or expired uninitialized lockfile) — unlink and retry once.
       if (attempt === 0) {
         try {
           fs.unlinkSync(lockPath);
@@ -821,46 +836,53 @@ export function createHarnessEngine({
         ? `Task blocked by ${findings.length} invariant violation(s) during pre-commit gate.`
         : `Task staged cleanly with ${stagedRecords.length} file(s) ready for atomic apply.`;
 
-    const existingJournal = db
-      .prepare('SELECT state FROM harness_apply_journal WHERE task_id = ?')
-      .get(taskId);
-    if (
-      existingJournal &&
-      (existingJournal.state === 'APPLYING' || existingJournal.state === 'RECOVERY_PENDING')
-    ) {
+    const stageOutcome = runInTransaction(db, () => {
+      const existingJournal = db
+        .prepare('SELECT state FROM harness_apply_journal WHERE task_id = ?')
+        .get(taskId);
+      if (
+        existingJournal &&
+        (existingJournal.state === 'APPLYING' || existingJournal.state === 'RECOVERY_PENDING')
+      ) {
+        return { ok: false, state: existingJournal.state };
+      }
+
+      db.prepare(`
+        INSERT INTO harness_tasks (
+          task_id, goal, status, unified_diff, files_json, invariant_findings_json, explanation, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))
+        ON CONFLICT(task_id) DO UPDATE SET
+          goal = excluded.goal,
+          status = excluded.status,
+          unified_diff = excluded.unified_diff,
+          files_json = excluded.files_json,
+          invariant_findings_json = excluded.invariant_findings_json,
+          explanation = excluded.explanation,
+          updated_at = datetime('now')
+      `).run(
+        taskId,
+        cleanGoal,
+        status,
+        unifiedDiff,
+        JSON.stringify(stagedRecords),
+        JSON.stringify(findings),
+        explanation
+      );
+      return { ok: true };
+    });
+
+    if (!stageOutcome.ok) {
       return okEnvelope(
         'krusch_run',
-        `Cannot restage task ${taskId} while its apply journal is ${existingJournal.state}.`,
+        `Cannot restage task ${taskId} while its apply journal is ${stageOutcome.state}.`,
         {
           task_id: taskId,
-          status: existingJournal.state,
+          status: stageOutcome.state,
           error: 'TASK_JOURNAL_IN_FLIGHT'
         },
         false
       );
     }
-
-    db.prepare(`
-      INSERT INTO harness_tasks (
-        task_id, goal, status, unified_diff, files_json, invariant_findings_json, explanation, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))
-      ON CONFLICT(task_id) DO UPDATE SET
-        goal = excluded.goal,
-        status = excluded.status,
-        unified_diff = excluded.unified_diff,
-        files_json = excluded.files_json,
-        invariant_findings_json = excluded.invariant_findings_json,
-        explanation = excluded.explanation,
-        updated_at = datetime('now')
-    `).run(
-      taskId,
-      cleanGoal,
-      status,
-      unifiedDiff,
-      JSON.stringify(stagedRecords),
-      JSON.stringify(findings),
-      explanation
-    );
 
     return okEnvelope(
       'krusch_run',
@@ -1084,44 +1106,86 @@ export function createHarnessEngine({
               restored_files: restoredFiles
             });
           } else if (anyDrift) {
-            // Case C: External working-tree drift with zero renamed files — never clobber drifted files on disk
-            runInTransaction(db, () => {
-              if (!revisionMismatch) {
+            const priorConflict =
+              typeof journalRow.last_error === 'string' &&
+              journalRow.last_error.startsWith('WORKING_TREE_DRIFT_CONFLICT:');
+            if (priorConflict) {
+              // Preserve persistent partial-drift conflict; never clear RECOVERY_PENDING on subsequent calls.
+              const driftedFiles = inspected.filter((i) => i.isDrift).map((i) => i.relPath);
+              pendingErrors.push({
+                task_id: journalRow.task_id,
+                error: journalRow.last_error,
+                drifted_files: driftedFiles,
+                restored_files: []
+              });
+              outcomes.push({
+                task_id: journalRow.task_id,
+                outcome: 'PARTIAL_DRIFT_CONFLICT',
+                files: allFiles,
+                drifted_files: driftedFiles,
+                restored_files: []
+              });
+            } else {
+              // Case C: External working-tree drift with zero renamed files — never clobber drifted files on disk
+              runInTransaction(db, () => {
+                if (!revisionMismatch) {
+                  db.prepare(`
+                    UPDATE harness_tasks
+                    SET status = 'REJECTED',
+                        explanation = 'Working tree drift detected during crash recovery',
+                        updated_at = datetime('now')
+                    WHERE task_id = ? AND status = 'STAGED'
+                  `).run(journalRow.task_id);
+                }
+
                 db.prepare(`
-                  UPDATE harness_tasks
-                  SET status = 'REJECTED',
-                      explanation = 'Working tree drift detected during crash recovery',
+                  UPDATE harness_apply_journal
+                  SET state = 'ROLLED_BACK',
+                      last_error = 'WORKING_TREE_DRIFT_DETECTED',
                       updated_at = datetime('now')
                   WHERE task_id = ?
                 `).run(journalRow.task_id);
-              }
-
-              db.prepare(`
-                UPDATE harness_apply_journal
-                SET state = 'ROLLED_BACK',
-                    last_error = 'WORKING_TREE_DRIFT_DETECTED',
-                    updated_at = datetime('now')
-                WHERE task_id = ?
-              `).run(journalRow.task_id);
-            });
-            outcomes.push({
-              task_id: journalRow.task_id,
-              outcome: 'DRIFT_REJECTED',
-              files: allFiles
-            });
+              });
+              outcomes.push({
+                task_id: journalRow.task_id,
+                outcome: 'DRIFT_REJECTED',
+                files: allFiles
+              });
+            }
           } else if (allRenamed && !revisionMismatch) {
-            // Case A: All content files match staged_sha256 on disk — promote DB state to APPLIED
-            runInTransaction(db, () => {
-              db.prepare(`
+            // Case A: All content files match staged_sha256 on disk — promote DB state to APPLIED iff revision matches
+            const promoted = runInTransaction(db, () => {
+              const freshTask = db
+                .prepare('SELECT task_id, status, files_json FROM harness_tasks WHERE task_id = ?')
+                .get(journalRow.task_id);
+              const freshRev = getTaskRevision(freshTask);
+              if (
+                !freshTask ||
+                freshTask.status !== 'STAGED' ||
+                (journalTxRevision && freshRev && journalTxRevision !== freshRev)
+              ) {
+                db.prepare(`
+                  UPDATE harness_apply_journal
+                  SET state = 'ROLLED_BACK',
+                      last_error = 'TASK_REVISION_MISMATCH_ON_PROMOTE',
+                      updated_at = datetime('now')
+                  WHERE task_id = ?
+                `).run(journalRow.task_id);
+                return false;
+              }
+              const updTask = db.prepare(`
                 UPDATE harness_tasks
                 SET status = 'APPLIED',
                     explanation = ?,
                     updated_at = datetime('now')
-                WHERE task_id = ?
+                WHERE task_id = ? AND status = 'STAGED'
               `).run(
                 `Recovered and finalized ${allFiles.length} applied file(s) atomically to workspace.`,
                 journalRow.task_id
               );
+              if (!updTask || Number(updTask.changes || 0) !== 1) {
+                return false;
+              }
 
               db.prepare(`
                 UPDATE harness_apply_journal
@@ -1130,10 +1194,11 @@ export function createHarnessEngine({
                     updated_at = datetime('now')
                 WHERE task_id = ?
               `).run(journalRow.task_id);
+              return true;
             });
             outcomes.push({
               task_id: journalRow.task_id,
-              outcome: 'PROMOTED_APPLIED',
+              outcome: promoted ? 'PROMOTED_APPLIED' : 'REVISION_MISMATCH_SKIPPED',
               files: allFiles,
               tx_revision: journalTxRevision
             });
@@ -1442,6 +1507,94 @@ export function createHarnessEngine({
       const contentTargets = resolvedTargets.filter((t) => t.has_content);
       const createdTempPaths = [];
 
+      const buildJournalEntries = () =>
+        resolvedTargets.map((t) => ({
+          file_path: t.relPath,
+          has_content: t.has_content,
+          existed_before: t.existed_before,
+          base_mode: t.base_mode,
+          base_content: t.base_buffer ? bufferToLosslessUtf8(t.base_buffer) : null,
+          base_content_base64: t.base_buffer ? t.base_buffer.toString('base64') : null,
+          base_sha256: t.base_sha256,
+          staged_sha256: t.staged_sha256,
+          temp_name: t.tempPath ? path.basename(t.tempPath) : null,
+          tx_pid: process.pid,
+          tx_revision: taskRevision
+        }));
+
+      // Phase 0: Atomically claim staged (task_id, tx_revision) in BEGIN IMMEDIATE BEFORE preparing temp files
+      let claimResult;
+      try {
+        claimResult = runInTransaction(db, () => {
+          const freshTask = db
+            .prepare('SELECT task_id, status, files_json FROM harness_tasks WHERE task_id = ?')
+            .get(row.task_id);
+          if (!freshTask || freshTask.status !== 'STAGED') {
+            return {
+              ok: false,
+              error: 'TASK_STATE_CONFLICT',
+              message: `Cannot apply task ${row.task_id} because status changed to ${freshTask?.status || 'MISSING'}`,
+              status: freshTask?.status || null
+            };
+          }
+          const freshRevision = getTaskRevision(freshTask);
+          if (taskRevision !== freshRevision) {
+            return {
+              ok: false,
+              error: 'TASK_REVISION_MISMATCH',
+              message: `Cannot apply task ${row.task_id} because its staged revision changed concurrently`,
+              status: freshTask.status
+            };
+          }
+          const freshJournal = db
+            .prepare('SELECT state FROM harness_apply_journal WHERE task_id = ?')
+            .get(row.task_id);
+          if (
+            freshJournal &&
+            (freshJournal.state === 'APPLYING' || freshJournal.state === 'RECOVERY_PENDING')
+          ) {
+            return {
+              ok: false,
+              error: 'TASK_JOURNAL_IN_FLIGHT',
+              message: `Cannot apply task ${row.task_id} while apply journal is ${freshJournal.state}`,
+              status: freshJournal.state
+            };
+          }
+          db.prepare(`
+            INSERT INTO harness_apply_journal (
+              task_id, state, entries_json, last_error, created_at, updated_at
+            ) VALUES (?, 'APPLYING', ?, NULL, datetime('now'), datetime('now'))
+            ON CONFLICT(task_id) DO UPDATE SET
+              state = 'APPLYING',
+              entries_json = excluded.entries_json,
+              last_error = NULL,
+              updated_at = datetime('now')
+          `).run(row.task_id, JSON.stringify(buildJournalEntries()));
+          return { ok: true };
+        });
+      } catch (claimErr) {
+        return okEnvelope(
+          'krusch_apply_diff',
+          `Failed to claim apply journal for ${row.task_id}: ${claimErr.message}`,
+          { task_id: row.task_id, status: row.status, error: claimErr.message, applied_files: [] },
+          false
+        );
+      }
+
+      if (!claimResult.ok) {
+        return okEnvelope(
+          'krusch_apply_diff',
+          claimResult.message,
+          {
+            task_id: row.task_id,
+            status: claimResult.status,
+            error: claimResult.error,
+            applied_files: []
+          },
+          false
+        );
+      }
+
       // Phase 1: Stage & fsync all sibling temporary files before any renameSync (INV-REC-03.2)
       try {
         for (const target of contentTargets) {
@@ -1457,6 +1610,17 @@ export function createHarnessEngine({
         for (const tmp of createdTempPaths) {
           unlinkBestEffort(tmp, fsImpl);
         }
+        try {
+          db.prepare(`
+            UPDATE harness_apply_journal
+            SET state = 'ROLLED_BACK',
+                last_error = ?,
+                updated_at = datetime('now')
+            WHERE task_id = ? AND state = 'APPLYING'
+          `).run(String(tempErr?.message || tempErr), row.task_id);
+        } catch {
+          /* recoverInFlight will cleanly revert APPLYING with zero renamed files */
+        }
         return okEnvelope(
           'krusch_apply_diff',
           `Failed to stage temporary files for ${row.task_id}: ${tempErr.message}`,
@@ -1465,35 +1629,32 @@ export function createHarnessEngine({
         );
       }
 
-      // Phase 2: Persist durable lossless preimage journal before mutating target paths (INV-REC-03.3)
-      const journalEntries = resolvedTargets.map((t) => ({
-        file_path: t.relPath,
-        has_content: t.has_content,
-        existed_before: t.existed_before,
-        base_mode: t.base_mode,
-        base_content: t.base_buffer ? bufferToLosslessUtf8(t.base_buffer) : null,
-        base_content_base64: t.base_buffer ? t.base_buffer.toString('base64') : null,
-        base_sha256: t.base_sha256,
-        staged_sha256: t.staged_sha256,
-        temp_name: t.tempPath ? path.basename(t.tempPath) : null,
-        tx_pid: process.pid,
-        tx_revision: taskRevision
-      }));
-
+      // Phase 2: Record exact staged temp filenames in the durable APPLYING journal before mutating target paths (INV-REC-03.3)
       try {
-        db.prepare(`
-          INSERT INTO harness_apply_journal (
-            task_id, state, entries_json, last_error, created_at, updated_at
-          ) VALUES (?, 'APPLYING', ?, NULL, datetime('now'), datetime('now'))
-          ON CONFLICT(task_id) DO UPDATE SET
-            state = 'APPLYING',
-            entries_json = excluded.entries_json,
-            last_error = NULL,
-            updated_at = datetime('now')
-        `).run(row.task_id, JSON.stringify(journalEntries));
+        const updateJournalRes = db.prepare(`
+          UPDATE harness_apply_journal
+          SET entries_json = ?,
+              last_error = NULL,
+              updated_at = datetime('now')
+          WHERE task_id = ? AND state = 'APPLYING'
+        `).run(JSON.stringify(buildJournalEntries()), row.task_id);
+        if (!updateJournalRes || Number(updateJournalRes.changes || 0) !== 1) {
+          throw new Error(`Apply journal claim lost before rename for task ${row.task_id}`);
+        }
       } catch (journalErr) {
         for (const tmp of createdTempPaths) {
           unlinkBestEffort(tmp, fsImpl);
+        }
+        try {
+          db.prepare(`
+            UPDATE harness_apply_journal
+            SET state = 'ROLLED_BACK',
+                last_error = ?,
+                updated_at = datetime('now')
+            WHERE task_id = ? AND state = 'APPLYING'
+          `).run(String(journalErr?.message || journalErr), row.task_id);
+        } catch {
+          /* leave for recoverInFlight */
         }
         return okEnvelope(
           'krusch_apply_diff',
@@ -1503,7 +1664,7 @@ export function createHarnessEngine({
         );
       }
 
-      // Phase 3: Atomic rename + parent-directory fsync across batch with drift-safe, lossless rollback
+      // Phase 3: Atomic rename + parent-directory fsync across batch with immediate preimage revalidation and drift-safe rollback
       const allowHooks =
         process.env.NODE_ENV === 'test' ||
         process.env.KRUSCH_ENABLE_TEST_HOOKS === '1' ||
@@ -1517,6 +1678,19 @@ export function createHarnessEngine({
             target.relPath,
             fsImpl
           );
+          const { exists: preRenameExists, buffer: preRenameBuf } = readBufferIfExists(
+            verifiedTargetAbs,
+            fsImpl
+          );
+          const preRenameHash = preRenameExists ? sha256Bytes(preRenameBuf) : null;
+          if (preRenameHash !== target.base_sha256) {
+            const driftErr = new Error(
+              `WORKING_TREE_DRIFT_DETECTED: intervening edit on ${target.relPath} before rename`
+            );
+            driftErr.code = 'WORKING_TREE_DRIFT_DETECTED';
+            driftErr.driftedFile = target.relPath;
+            throw driftErr;
+          }
           fsImpl.renameSync(target.tempPath, verifiedTargetAbs);
           target.tempPath = null;
           renamedSoFar.push(target);
@@ -1645,7 +1819,11 @@ export function createHarnessEngine({
             {
               task_id: row.task_id,
               status: row.status,
-              error: renameOrFsyncErr.message,
+              error:
+                renameOrFsyncErr?.code === 'WORKING_TREE_DRIFT_DETECTED'
+                  ? 'WORKING_TREE_DRIFT_DETECTED'
+                  : renameOrFsyncErr.message,
+              ...(renameOrFsyncErr?.driftedFile ? { drifted_file: renameOrFsyncErr.driftedFile } : {}),
               rolled_back: true
             },
             false
@@ -1682,25 +1860,65 @@ export function createHarnessEngine({
         );
       }
 
-      // Phase 4: Commit APPLIED state atomically in SQLite (INV-REC-03.5)
+      // Phase 4: Commit APPLIED state atomically in SQLite strictly matching tx_revision (INV-REC-03.5)
       const appliedFiles = resolvedTargets.map((t) => t.relPath);
       try {
         runInTransaction(db, () => {
-          db.prepare(`
+          const currentTask = db
+            .prepare('SELECT task_id, status, files_json FROM harness_tasks WHERE task_id = ?')
+            .get(row.task_id);
+          const currentRev = getTaskRevision(currentTask);
+          if (
+            !currentTask ||
+            currentTask.status !== 'STAGED' ||
+            currentRev !== taskRevision
+          ) {
+            throw new Error(
+              `TASK_REVISION_MISMATCH: expected staged revision ${taskRevision || 'null'}, found status=${currentTask?.status || 'MISSING'} revision=${currentRev || 'null'}`
+            );
+          }
+
+          const currentJournal = db
+            .prepare('SELECT state, entries_json FROM harness_apply_journal WHERE task_id = ?')
+            .get(row.task_id);
+          let journalRev = null;
+          try {
+            const jEntries = JSON.parse(currentJournal?.entries_json || '[]');
+            journalRev = jEntries.find((e) => typeof e?.tx_revision === 'string')?.tx_revision || null;
+          } catch {
+            journalRev = null;
+          }
+          if (
+            !currentJournal ||
+            currentJournal.state !== 'APPLYING' ||
+            (taskRevision && journalRev !== taskRevision)
+          ) {
+            throw new Error(
+              `TASK_JOURNAL_REVISION_MISMATCH: journal state=${currentJournal?.state || 'MISSING'} revision=${journalRev || 'null'}`
+            );
+          }
+
+          const taskUpd = db.prepare(`
             UPDATE harness_tasks
             SET status = 'APPLIED',
                 explanation = ?,
                 updated_at = datetime('now')
-            WHERE task_id = ?
+            WHERE task_id = ? AND status = 'STAGED'
           `).run(`Applied ${appliedFiles.length} file(s) atomically to workspace.`, row.task_id);
+          if (!taskUpd || Number(taskUpd.changes || 0) !== 1) {
+            throw new Error(`TASK_STATE_CONFLICT: could not promote task ${row.task_id} to APPLIED`);
+          }
 
-          db.prepare(`
+          const journalUpd = db.prepare(`
             UPDATE harness_apply_journal
             SET state = 'APPLIED',
                 last_error = NULL,
                 updated_at = datetime('now')
-            WHERE task_id = ?
+            WHERE task_id = ? AND state = 'APPLYING'
           `).run(row.task_id);
+          if (!journalUpd || Number(journalUpd.changes || 0) !== 1) {
+            throw new Error(`TASK_JOURNAL_CONFLICT: could not promote journal ${row.task_id} to APPLIED`);
+          }
         });
       } catch (dbErr) {
         try {
@@ -1766,55 +1984,86 @@ export function createHarnessEngine({
    * @param {string} [params.reason]
    */
   function reject({ task_id, reason = 'Rejected by operator' } = {}) {
-    const row = db.prepare('SELECT * FROM harness_tasks WHERE task_id = ?').get(String(task_id || ''));
-    if (!row) {
-      return okEnvelope('krusch_reject', `Task ${task_id} not found`, { task_id, found: false }, false);
-    }
-    if (row.status === 'APPLIED') {
-      return okEnvelope(
-        'krusch_reject',
-        `Cannot reject task ${row.task_id} because it is already APPLIED`,
-        { task_id: row.task_id, status: row.status, error: 'TASK_ALREADY_APPLIED' },
-        false
-      );
-    }
-    const journalRow = db
-      .prepare('SELECT state FROM harness_apply_journal WHERE task_id = ?')
-      .get(row.task_id);
-    if (
-      journalRow &&
-      (journalRow.state === 'APPLYING' || journalRow.state === 'RECOVERY_PENDING')
-    ) {
-      return okEnvelope(
-        'krusch_reject',
-        `Cannot reject task ${row.task_id} while apply journal is ${journalRow.state}`,
-        { task_id: row.task_id, status: journalRow.state, error: 'TASK_IN_FLIGHT_RECOVERY' },
-        false
-      );
-    }
+    const cleanTaskId = String(task_id || '');
     const cleanReason = String(reason || 'Rejected by operator').trim();
-    const res = runInTransaction(db, () =>
-      db
+    const txRes = runInTransaction(db, () => {
+      const row = db.prepare('SELECT * FROM harness_tasks WHERE task_id = ?').get(cleanTaskId);
+      if (!row) {
+        return { outcome: 'NOT_FOUND' };
+      }
+      if (row.status === 'APPLIED') {
+        return { outcome: 'ALREADY_APPLIED', task_id: row.task_id, status: row.status };
+      }
+      if (row.status === 'REJECTED' || row.status === 'ABORTED') {
+        return { outcome: 'ALREADY_TERMINAL', task_id: row.task_id, status: row.status };
+      }
+      const journalRow = db
+        .prepare('SELECT state FROM harness_apply_journal WHERE task_id = ?')
+        .get(row.task_id);
+      if (
+        journalRow &&
+        (journalRow.state === 'APPLYING' || journalRow.state === 'RECOVERY_PENDING')
+      ) {
+        return { outcome: 'IN_FLIGHT', task_id: row.task_id, status: journalRow.state };
+      }
+      const res = db
         .prepare(`
           UPDATE harness_tasks
           SET status = 'REJECTED',
               explanation = ?,
               updated_at = datetime('now')
-          WHERE task_id = ? AND status != 'APPLIED'
+          WHERE task_id = ?
+            AND status NOT IN ('APPLIED', 'REJECTED', 'ABORTED')
+            AND NOT EXISTS (
+              SELECT 1 FROM harness_apply_journal
+              WHERE task_id = ? AND state IN ('APPLYING', 'RECOVERY_PENDING')
+            )
         `)
-        .run(cleanReason, row.task_id)
-    );
-    if (!res || Number(res.changes || 0) !== 1) {
+        .run(cleanReason, row.task_id, row.task_id);
+      if (!res || Number(res.changes || 0) !== 1) {
+        return { outcome: 'CONFLICT', task_id: row.task_id };
+      }
+      return { outcome: 'OK', task_id: row.task_id };
+    });
+
+    if (txRes.outcome === 'NOT_FOUND') {
+      return okEnvelope('krusch_reject', `Task ${task_id} not found`, { task_id, found: false }, false);
+    }
+    if (txRes.outcome === 'ALREADY_APPLIED') {
       return okEnvelope(
         'krusch_reject',
-        `Cannot reject task ${row.task_id} because its state changed concurrently`,
-        { task_id: row.task_id, error: 'TASK_STATE_CONFLICT' },
+        `Cannot reject task ${txRes.task_id} because it is already APPLIED`,
+        { task_id: txRes.task_id, status: txRes.status, error: 'TASK_ALREADY_APPLIED' },
+        false
+      );
+    }
+    if (txRes.outcome === 'ALREADY_TERMINAL') {
+      return okEnvelope(
+        'krusch_reject',
+        `Cannot reject task ${txRes.task_id} because it is already ${txRes.status}`,
+        { task_id: txRes.task_id, status: txRes.status, error: 'TASK_STATE_CONFLICT' },
+        false
+      );
+    }
+    if (txRes.outcome === 'IN_FLIGHT') {
+      return okEnvelope(
+        'krusch_reject',
+        `Cannot reject task ${txRes.task_id} while apply journal is ${txRes.status}`,
+        { task_id: txRes.task_id, status: txRes.status, error: 'TASK_IN_FLIGHT_RECOVERY' },
+        false
+      );
+    }
+    if (txRes.outcome === 'CONFLICT') {
+      return okEnvelope(
+        'krusch_reject',
+        `Cannot reject task ${txRes.task_id} because its state changed concurrently`,
+        { task_id: txRes.task_id, error: 'TASK_STATE_CONFLICT' },
         false
       );
     }
 
-    return okEnvelope('krusch_reject', `Rejected task ${row.task_id}: ${cleanReason}`, {
-      task_id: row.task_id,
+    return okEnvelope('krusch_reject', `Rejected task ${txRes.task_id}: ${cleanReason}`, {
+      task_id: txRes.task_id,
       status: 'REJECTED',
       reason: cleanReason
     });
@@ -1826,54 +2075,85 @@ export function createHarnessEngine({
    * @param {string} params.task_id
    */
   function abort({ task_id } = {}) {
-    const row = db.prepare('SELECT * FROM harness_tasks WHERE task_id = ?').get(String(task_id || ''));
-    if (!row) {
-      return okEnvelope('krusch_abort', `Task ${task_id} not found`, { task_id, found: false }, false);
-    }
-    if (row.status === 'APPLIED') {
-      return okEnvelope(
-        'krusch_abort',
-        `Cannot abort task ${row.task_id} because it is already APPLIED`,
-        { task_id: row.task_id, status: row.status, error: 'TASK_ALREADY_APPLIED' },
-        false
-      );
-    }
-    const journalRow = db
-      .prepare('SELECT state FROM harness_apply_journal WHERE task_id = ?')
-      .get(row.task_id);
-    if (
-      journalRow &&
-      (journalRow.state === 'APPLYING' || journalRow.state === 'RECOVERY_PENDING')
-    ) {
-      return okEnvelope(
-        'krusch_abort',
-        `Cannot abort task ${row.task_id} while apply journal is ${journalRow.state}`,
-        { task_id: row.task_id, status: journalRow.state, error: 'TASK_IN_FLIGHT_RECOVERY' },
-        false
-      );
-    }
-    const res = runInTransaction(db, () =>
-      db
+    const cleanTaskId = String(task_id || '');
+    const txRes = runInTransaction(db, () => {
+      const row = db.prepare('SELECT * FROM harness_tasks WHERE task_id = ?').get(cleanTaskId);
+      if (!row) {
+        return { outcome: 'NOT_FOUND' };
+      }
+      if (row.status === 'APPLIED') {
+        return { outcome: 'ALREADY_APPLIED', task_id: row.task_id, status: row.status };
+      }
+      if (row.status === 'REJECTED' || row.status === 'ABORTED') {
+        return { outcome: 'ALREADY_TERMINAL', task_id: row.task_id, status: row.status };
+      }
+      const journalRow = db
+        .prepare('SELECT state FROM harness_apply_journal WHERE task_id = ?')
+        .get(row.task_id);
+      if (
+        journalRow &&
+        (journalRow.state === 'APPLYING' || journalRow.state === 'RECOVERY_PENDING')
+      ) {
+        return { outcome: 'IN_FLIGHT', task_id: row.task_id, status: journalRow.state };
+      }
+      const res = db
         .prepare(`
           UPDATE harness_tasks
           SET status = 'ABORTED',
               explanation = 'Aborted by operator',
               updated_at = datetime('now')
-          WHERE task_id = ? AND status != 'APPLIED'
+          WHERE task_id = ?
+            AND status NOT IN ('APPLIED', 'REJECTED', 'ABORTED')
+            AND NOT EXISTS (
+              SELECT 1 FROM harness_apply_journal
+              WHERE task_id = ? AND state IN ('APPLYING', 'RECOVERY_PENDING')
+            )
         `)
-        .run(row.task_id)
-    );
-    if (!res || Number(res.changes || 0) !== 1) {
+        .run(row.task_id, row.task_id);
+      if (!res || Number(res.changes || 0) !== 1) {
+        return { outcome: 'CONFLICT', task_id: row.task_id };
+      }
+      return { outcome: 'OK', task_id: row.task_id };
+    });
+
+    if (txRes.outcome === 'NOT_FOUND') {
+      return okEnvelope('krusch_abort', `Task ${task_id} not found`, { task_id, found: false }, false);
+    }
+    if (txRes.outcome === 'ALREADY_APPLIED') {
       return okEnvelope(
         'krusch_abort',
-        `Cannot abort task ${row.task_id} because its state changed concurrently`,
-        { task_id: row.task_id, error: 'TASK_STATE_CONFLICT' },
+        `Cannot abort task ${txRes.task_id} because it is already APPLIED`,
+        { task_id: txRes.task_id, status: txRes.status, error: 'TASK_ALREADY_APPLIED' },
+        false
+      );
+    }
+    if (txRes.outcome === 'ALREADY_TERMINAL') {
+      return okEnvelope(
+        'krusch_abort',
+        `Cannot abort task ${txRes.task_id} because it is already ${txRes.status}`,
+        { task_id: txRes.task_id, status: txRes.status, error: 'TASK_STATE_CONFLICT' },
+        false
+      );
+    }
+    if (txRes.outcome === 'IN_FLIGHT') {
+      return okEnvelope(
+        'krusch_abort',
+        `Cannot abort task ${txRes.task_id} while apply journal is ${txRes.status}`,
+        { task_id: txRes.task_id, status: txRes.status, error: 'TASK_IN_FLIGHT_RECOVERY' },
+        false
+      );
+    }
+    if (txRes.outcome === 'CONFLICT') {
+      return okEnvelope(
+        'krusch_abort',
+        `Cannot abort task ${txRes.task_id} because its state changed concurrently`,
+        { task_id: txRes.task_id, error: 'TASK_STATE_CONFLICT' },
         false
       );
     }
 
-    return okEnvelope('krusch_abort', `Aborted task ${row.task_id}`, {
-      task_id: row.task_id,
+    return okEnvelope('krusch_abort', `Aborted task ${txRes.task_id}`, {
+      task_id: txRes.task_id,
       status: 'ABORTED'
     });
   }

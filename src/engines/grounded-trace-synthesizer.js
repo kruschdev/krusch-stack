@@ -248,6 +248,89 @@ export const DEFAULT_EVOLVED_HARNESS_RULES = Object.freeze([
   })
 ]);
 
+const INLINE_VERIFY_SCRIPT_RE =
+  /^\s*(?:cd\s+\S+\s*&&\s*)?(?:node|python3?)\s+-[ec]\s+/i;
+
+const INLINE_VERIFY_ASSERTION_EVIDENCE_RE =
+  /\b(?:assert|strictEqual|deepStrictEqual|deepEqual|ok\s*\(|console\.assert|sys\.exit|raise\s+|unittest|pytest|node:assert|node:test|test\s*\()/i;
+
+/**
+ * Extract the code body of an inline `node -e` / `python -c` command and strip quoted
+ * string literals and comments so diagnostic text like `console.log("assert")` never
+ * masquerades as executable verification evidence.
+ * @param {string} [commandText='']
+ * @returns {string}
+ */
+export function stripInlineScriptStringLiterals(commandText = '') {
+  const raw = String(commandText ?? '');
+  const m = raw.match(/^\s*(?:cd\s+\S+\s*&&\s*)?(?:node|python3?)\s+-[ec]\s+([\s\S]*)$/i);
+  if (!m) return raw;
+  let script = m[1].trim();
+  const isPython = /^\s*(?:cd\s+\S+\s*&&\s*)?python3?\s+-c\s+/i.test(raw);
+  // Peel one outer shell quoting layer when the entire inline script is wrapped in '...' or "..."
+  if (script.length >= 2) {
+    const first = script[0];
+    const last = script[script.length - 1];
+    if (first === "'" && last === "'") {
+      script = script.slice(1, -1).replace(/'\\''/g, "'");
+    } else if (first === '"' && last === '"') {
+      script = script.slice(1, -1).replace(/\\(["\\$`])/g, '$1');
+    }
+  }
+  // Strip inner string literals ('...', "...", `...`) and comments
+  let out = '';
+  for (let i = 0; i < script.length; i += 1) {
+    const ch = script[i];
+    const next = script[i + 1] || '';
+    if (ch === "'" || ch === '"' || (!isPython && ch === '`')) {
+      const q = ch;
+      i += 1;
+      while (i < script.length) {
+        if (script[i] === '\\' && i + 1 < script.length) {
+          i += 2;
+          continue;
+        }
+        if (script[i] === q) break;
+        i += 1;
+      }
+      out += ' ';
+      continue;
+    }
+    if (!isPython && ch === '/' && next === '/') {
+      while (i < script.length && script[i] !== '\n') i += 1;
+      out += ' ';
+      continue;
+    }
+    if (!isPython && ch === '/' && next === '*') {
+      i += 2;
+      while (i < script.length && !(script[i] === '*' && script[i + 1] === '/')) i += 1;
+      i += 1;
+      out += ' ';
+      continue;
+    }
+    if (isPython && ch === '#') {
+      while (i < script.length && script[i] !== '\n') i += 1;
+      out += ' ';
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+/**
+ * Return true iff a command is either not an inline `-e`/`-c` script OR its unquoted code
+ * body contains genuine assertion/test evidence.
+ * @param {string} [commandText='']
+ * @returns {boolean}
+ */
+export function hasInlineVerifyAssertionEvidence(commandText = '') {
+  const raw = String(commandText ?? '');
+  if (!INLINE_VERIFY_SCRIPT_RE.test(raw)) return true;
+  const stripped = stripInlineScriptStringLiterals(raw);
+  return INLINE_VERIFY_ASSERTION_EVIDENCE_RE.test(stripped);
+}
+
 /**
  * Safely validate and compile a candidate regular expression, rejecting overly broad catch-alls,
  * excessive length, nested-quantifier ReDoS risks, and invalid syntax.
@@ -403,7 +486,10 @@ export function extractShellCommandsFromTrajectory(trajData) {
         break;
       }
       obsMessages.push(candidate);
-      if (obsMessages.length >= actionEntries.length && !candidate.tool_call_id) {
+      const candidateId = String(
+        candidate?.tool_call_id ?? candidate?.call_id ?? candidate?.id ?? ''
+      ).trim();
+      if (obsMessages.length >= actionEntries.length && !candidateId) {
         break;
       }
     }
@@ -416,10 +502,24 @@ export function extractShellCommandsFromTrajectory(trajData) {
 
     for (let k = 0; k < actionEntries.length; k += 1) {
       const { command, actionId } = actionEntries[k];
-      const matchedObs =
-        (actionId && obsById.has(actionId) ? obsById.get(actionId) : null) ||
-        obsMessages[k] ||
-        null;
+      let matchedObs = null;
+      if (actionId && obsById.has(actionId)) {
+        matchedObs = obsById.get(actionId);
+      } else {
+        const positionalCandidate = obsMessages[k] || null;
+        if (positionalCandidate) {
+          const posObsId = String(
+            positionalCandidate?.tool_call_id ??
+              positionalCandidate?.call_id ??
+              positionalCandidate?.id ??
+              ''
+          ).trim();
+          // Never let positional fallback steal an observation with a conflicting explicit ID.
+          if (!posObsId || (actionId && posObsId === actionId)) {
+            matchedObs = positionalCandidate;
+          }
+        }
+      }
       const obsContent = matchedObs ? String(matchedObs.content ?? '') : '';
       const returncode = parseObservationReturnCode(obsContent);
       const outputPreview = parseObservationOutput(obsContent).slice(0, 400);
@@ -805,6 +905,12 @@ export function verifyCandidateRulesOnTraces(
       if (!toolComp.regex.test(String(toolName || ''))) return false;
       if (!cmdComp.regex.test(String(cmd || ''))) return false;
       if (excludeComp.regex && excludeComp.regex.test(String(cmd || ''))) return false;
+      if (
+        action === SYNTHESIZED_RULE_ACTIONS.CREDIT_INLINE_VERIFY &&
+        !hasInlineVerifyAssertionEvidence(String(cmd || ''))
+      ) {
+        return false;
+      }
       return true;
     };
 
@@ -876,7 +982,7 @@ export function verifyCandidateRulesOnTraces(
           if (falsePositiveExamples.length >= 3) break;
         }
       }
-      if (falsePositiveExamples.length < 3) {
+      if (minConsecutiveMatches === 1 && falsePositiveExamples.length < 3) {
         for (const cleanStep of cleanSet) {
           if (matchesCommand(cleanStep.command, cleanStep.toolName)) {
             falsePositiveExamples.push(cleanStep.command.slice(0, 140));
@@ -928,9 +1034,11 @@ export function verifyCandidateRulesOnTraces(
         truePositiveHits += replayEpisode(ep).triggers;
       }
     }
-    for (const failStep of failSet) {
-      if (matchesCommand(failStep.command, failStep.toolName)) {
-        truePositiveHits += 1;
+    if (minConsecutiveMatches === 1) {
+      for (const failStep of failSet) {
+        if (matchesCommand(failStep.command, failStep.toolName)) {
+          truePositiveHits += 1;
+        }
       }
     }
     const targetMode = String(raw.targetFailureMode || '');

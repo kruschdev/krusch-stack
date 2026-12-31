@@ -214,8 +214,10 @@ const NATIVE_MUTATING_TOOLS = new Set([
   'krusch_harness_recover',
   'krusch_action_outcome',
   'krusch_action_session_start',
+  'krusch_grounded_intercept',
   'krusch_grounded_outcome',
-  'krusch_grounded_session_start'
+  'krusch_grounded_session_start',
+  'krusch_grounded_verify_stop'
 ]);
 
 const NATIVE_MUTATING_TOOL_RE =
@@ -236,8 +238,18 @@ const SOFT_HOLD_TARGET_KEYS = [
   'user_id',
   'resource_id',
   'recipient',
+  'recipients',
+  'recipient_email',
+  'recipient_id',
   'to',
+  'to_email',
+  'to_address',
+  'email',
+  'cc',
+  'bcc',
   'channel',
+  'destination',
+  'url',
   'path',
   'file_path',
   'filePath',
@@ -249,13 +261,18 @@ const SOFT_HOLD_TARGET_KEYS = [
 
 function computeSoftHoldTargetKey(canonicalArgs) {
   if (!canonicalArgs || typeof canonicalArgs !== 'object' || Array.isArray(canonicalArgs)) {
-    return '';
+    const serialized = JSON.stringify(canonicalArgs ?? null);
+    return `hash:${crypto.createHash('sha256').update(serialized).digest('hex').slice(0, 16)}`;
   }
   const parts = [];
   for (const key of SOFT_HOLD_TARGET_KEYS) {
     if (Object.prototype.hasOwnProperty.call(canonicalArgs, key) && canonicalArgs[key] !== undefined) {
       parts.push(`${key}=${JSON.stringify(canonicalArgs[key])}`);
     }
+  }
+  if (parts.length === 0) {
+    const serialized = JSON.stringify(canonicalArgs);
+    return `hash:${crypto.createHash('sha256').update(serialized).digest('hex').slice(0, 16)}`;
   }
   return parts.join('&');
 }
@@ -736,6 +753,7 @@ export function createActionHarnessEngine({ db, contextEngine = null } = {}) {
         updated_at_ms = ?
     WHERE event_id = ?
       AND session_id = ?
+      AND status = 'STAGED'
   `);
 
   const countCommittedTotalsStmt = db.prepare(`
@@ -1365,51 +1383,7 @@ export function createActionHarnessEngine({ db, contextEngine = null } = {}) {
     result_preview = ''
   } = {}) {
     const trimmedSessionId = typeof session_id === 'string' ? session_id.trim() : '';
-    const session = trimmedSessionId ? selectSessionStmt.get(trimmedSessionId) : null;
-    if (!session) {
-      return okEnvelope(
-        'krusch_action_outcome',
-        `Action harness session "${trimmedSessionId}" not found.`,
-        { status: 'SESSION_NOT_FOUND', session_id: trimmedSessionId },
-        false
-      );
-    }
-
     const trimmedEventId = typeof event_id === 'string' ? event_id.trim() : '';
-    const event = trimmedEventId
-      ? selectEventBySessionStmt.get(trimmedEventId, session.session_id)
-      : null;
-    if (!event) {
-      return okEnvelope(
-        'krusch_action_outcome',
-        `Action harness event "${trimmedEventId}" not found in session "${session.session_id}".`,
-        {
-          status: 'EVENT_NOT_FOUND',
-          session_id: session.session_id,
-          event_id: trimmedEventId
-        },
-        false
-      );
-    }
-
-    if (
-      event.status === 'BLOCKED' ||
-      event.status === 'HELD' ||
-      event.tool_name === '__verify_stop__'
-    ) {
-      return okEnvelope(
-        'krusch_action_outcome',
-        `Cannot finalize event "${event.event_id}" (${event.tool_name}) with status "${event.status}".`,
-        {
-          status: 'INVALID_EVENT_STATE',
-          session_id: session.session_id,
-          event_id: event.event_id,
-          current_status: event.status
-        },
-        false
-      );
-    }
-
     const normalizedStatus = normalizeOutcomeStatus(status);
     if (!normalizedStatus) {
       return okEnvelope(
@@ -1417,34 +1391,129 @@ export function createActionHarnessEngine({ db, contextEngine = null } = {}) {
         `Unsupported outcome status "${String(status)}"; expected COMMITTED, ERROR, or ABORTED.`,
         {
           status: 'INVALID_OUTCOME_STATUS',
-          session_id: session.session_id,
-          event_id: event.event_id
+          session_id: trimmedSessionId,
+          event_id: trimmedEventId
         },
         false
       );
     }
 
-    let nextCanonicalJson = event.canonical_args_json;
-    let nextCallSignature = event.call_signature;
-    let preOutcomeSignatureToPersist = null;
-    if (canonical_args && typeof canonical_args === 'object') {
-      const recomputed = canonicalizeToolCallKey(event.tool_name, canonical_args);
-      if (recomputed.callSignature !== event.call_signature) {
-        preOutcomeSignatureToPersist = event.call_signature;
-      }
-      nextCanonicalJson = recomputed.canonicalArgsJson;
-      nextCallSignature = recomputed.callSignature;
-    }
-
     const boundedPreview = String(result_preview ?? '').slice(0, MAX_RESULT_PREVIEW_CHARS);
     const now = Date.now();
 
-    let committedMutations = Number(session.committed_mutations || 0);
-    let committedReads = Number(session.committed_reads || 0);
-
+    let txOutcome;
     db.exec('BEGIN IMMEDIATE');
     try {
-      updateEventOutcomeStmt.run(
+      const session = trimmedSessionId ? selectSessionStmt.get(trimmedSessionId) : null;
+      if (!session) {
+        db.exec('COMMIT');
+        return okEnvelope(
+          'krusch_action_outcome',
+          `Action harness session "${trimmedSessionId}" not found.`,
+          { status: 'SESSION_NOT_FOUND', session_id: trimmedSessionId },
+          false
+        );
+      }
+
+      const event = trimmedEventId
+        ? selectEventBySessionStmt.get(trimmedEventId, session.session_id)
+        : null;
+      if (!event) {
+        db.exec('COMMIT');
+        return okEnvelope(
+          'krusch_action_outcome',
+          `Action harness event "${trimmedEventId}" not found in session "${session.session_id}".`,
+          {
+            status: 'EVENT_NOT_FOUND',
+            session_id: session.session_id,
+            event_id: trimmedEventId
+          },
+          false
+        );
+      }
+
+      if (
+        event.status === 'BLOCKED' ||
+        event.status === 'HELD' ||
+        event.tool_name === '__verify_stop__'
+      ) {
+        db.exec('COMMIT');
+        return okEnvelope(
+          'krusch_action_outcome',
+          `Cannot finalize event "${event.event_id}" (${event.tool_name}) with status "${event.status}".`,
+          {
+            status: 'INVALID_EVENT_STATE',
+            session_id: session.session_id,
+            event_id: event.event_id,
+            current_status: event.status
+          },
+          false
+        );
+      }
+
+      // Preserve exact same-state idempotent replays even after session completion.
+      if (event.status === normalizedStatus) {
+        const totals = countCommittedTotalsStmt.get(session.session_id);
+        db.exec('COMMIT');
+        return okEnvelope(
+          'krusch_action_outcome',
+          `Event "${event.event_id}" already recorded as ${normalizedStatus} (idempotent replay).`,
+          {
+            session_id: session.session_id,
+            event_id: event.event_id,
+            status: normalizedStatus,
+            idempotent: true,
+            call_signature: event.call_signature,
+            committed_mutations: Number(totals?.committed_mutations || 0),
+            committed_reads: Number(totals?.committed_reads || 0)
+          },
+          true
+        );
+      }
+
+      if (session.status === 'COMPLETED') {
+        db.exec('COMMIT');
+        return okEnvelope(
+          'krusch_action_outcome',
+          `Action harness session "${session.session_id}" is COMPLETED and cannot accept new outcome transitions.`,
+          {
+            status: 'SESSION_COMPLETED',
+            session_id: session.session_id,
+            event_id: event.event_id,
+            current_status: event.status
+          },
+          false
+        );
+      }
+
+      if (event.status !== 'STAGED') {
+        db.exec('COMMIT');
+        return okEnvelope(
+          'krusch_action_outcome',
+          `Cannot transition event "${event.event_id}" from "${event.status}" to "${normalizedStatus}".`,
+          {
+            status: 'INVALID_EVENT_STATE',
+            session_id: session.session_id,
+            event_id: event.event_id,
+            current_status: event.status
+          },
+          false
+        );
+      }
+
+      let nextCanonicalJson = event.canonical_args_json;
+      let nextCallSignature = event.call_signature;
+      let preOutcomeSignatureToPersist = null;
+      if (canonical_args && typeof canonical_args === 'object') {
+        const recomputed = canonicalizeToolCallKey(event.tool_name, canonical_args);
+        if (recomputed.callSignature !== event.call_signature) {
+          preOutcomeSignatureToPersist = event.call_signature;
+        }
+        nextCanonicalJson = recomputed.canonicalArgsJson;
+        nextCallSignature = recomputed.callSignature;
+      }
+
+      const updRes = updateEventOutcomeStmt.run(
         nextCanonicalJson,
         nextCallSignature,
         preOutcomeSignatureToPersist,
@@ -1455,9 +1524,42 @@ export function createActionHarnessEngine({ db, contextEngine = null } = {}) {
         session.session_id
       );
 
+      if (!updRes || Number(updRes.changes || 0) !== 1) {
+        const latestEvent = selectEventBySessionStmt.get(event.event_id, session.session_id);
+        const totals = countCommittedTotalsStmt.get(session.session_id);
+        db.exec('COMMIT');
+        if (latestEvent && latestEvent.status === normalizedStatus) {
+          return okEnvelope(
+            'krusch_action_outcome',
+            `Event "${event.event_id}" already recorded as ${normalizedStatus} (idempotent replay).`,
+            {
+              session_id: session.session_id,
+              event_id: event.event_id,
+              status: normalizedStatus,
+              idempotent: true,
+              call_signature: latestEvent.call_signature,
+              committed_mutations: Number(totals?.committed_mutations || 0),
+              committed_reads: Number(totals?.committed_reads || 0)
+            },
+            true
+          );
+        }
+        return okEnvelope(
+          'krusch_action_outcome',
+          `Cannot transition event "${event.event_id}" because its state changed concurrently.`,
+          {
+            status: 'INVALID_EVENT_STATE',
+            session_id: session.session_id,
+            event_id: event.event_id,
+            current_status: latestEvent?.status || null
+          },
+          false
+        );
+      }
+
       const totals = countCommittedTotalsStmt.get(session.session_id);
-      committedMutations = Number(totals?.committed_mutations || 0);
-      committedReads = Number(totals?.committed_reads || 0);
+      const committedMutations = Number(totals?.committed_mutations || 0);
+      const committedReads = Number(totals?.committed_reads || 0);
 
       updateSessionCommittedTotalsStmt.run(
         committedMutations,
@@ -1466,6 +1568,14 @@ export function createActionHarnessEngine({ db, contextEngine = null } = {}) {
         session.session_id
       );
       db.exec('COMMIT');
+      txOutcome = {
+        session_id: session.session_id,
+        event_id: event.event_id,
+        tool_name: event.tool_name,
+        call_signature: nextCallSignature,
+        committed_mutations: committedMutations,
+        committed_reads: committedReads
+      };
     } catch (err) {
       try {
         db.exec('ROLLBACK');
@@ -1477,14 +1587,14 @@ export function createActionHarnessEngine({ db, contextEngine = null } = {}) {
 
     return okEnvelope(
       'krusch_action_outcome',
-      `Recorded ${normalizedStatus} outcome for ${event.tool_name} (${event.event_id}).`,
+      `Recorded ${normalizedStatus} outcome for ${txOutcome.tool_name} (${txOutcome.event_id}).`,
       {
-        session_id: session.session_id,
-        event_id: event.event_id,
+        session_id: txOutcome.session_id,
+        event_id: txOutcome.event_id,
         status: normalizedStatus,
-        call_signature: nextCallSignature,
-        committed_mutations: committedMutations,
-        committed_reads: committedReads
+        call_signature: txOutcome.call_signature,
+        committed_mutations: txOutcome.committed_mutations,
+        committed_reads: txOutcome.committed_reads
       },
       true
     );

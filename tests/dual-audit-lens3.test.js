@@ -32,6 +32,7 @@ import {
 } from '../src/engines/grounded-trace-synthesizer.js';
 import {
   isLocalZeroCostModel,
+  computeModelCostUsd,
   createResilienceEngine
 } from '../src/engines/resilience-engine.js';
 import { auditPolyglotSource } from '../src/engines/polyglot-audit-engine.js';
@@ -248,6 +249,15 @@ describe('Dual-Audit Lens 3 Remediation (40 P0/P1 Findings)', () => {
         .prepare("SELECT state FROM harness_apply_journal WHERE task_id = 'partial-drift-tx'")
         .get();
       assert.equal(pdJournal.state, 'RECOVERY_PENDING');
+
+      // R02 #4: Second recoverInFlight() call MUST preserve RECOVERY_PENDING (never clear to ROLLED_BACK/REJECTED)
+      const pdRec2 = harness.recoverInFlight();
+      assert.equal(pdRec2.ok, false);
+      assert.equal(pdRec2.data.outcomes[0].outcome, 'PARTIAL_DRIFT_CONFLICT');
+      const pdJournal2 = db
+        .prepare("SELECT state FROM harness_apply_journal WHERE task_id = 'partial-drift-tx'")
+        .get();
+      assert.equal(pdJournal2.state, 'RECOVERY_PENDING');
 
       // #6 Reused task ID with mismatched tx_revision never inherits old journal promotion
       const reused = harness.run({
@@ -818,6 +828,533 @@ describe('Dual-Audit Lens 3 Remediation (40 P0/P1 Findings)', () => {
       );
     } finally {
       db.close();
+    }
+  });
+
+  test('R02 P0/P1 Remediation (#1-#22): pre-rename drift check, atomic task claim & rev check, live/uninitialized lock grace, partial-drift persistence, terminal abort/reject guards, duplicate files[], native grounded mutators, to_email/fallback target keys, COMPLETED outcome guard, grounded outcome tx race, canonical mutated paths, SQL syntax prose, quoted inline assert, failing case counts, quoted empty CSV, maxGroundingTokens 0, obs stealing, streak flat corpus, :latest pricing, metadata-overhead objective truncation, DAG status precedence, Rust lifetimes', () => {
+    const ws = makeTempDir('krusch-l3-r02-');
+    const db = makeDb();
+    try {
+      // --- R02 #1: Intervening edit between temp staging and renameSync triggers drift rollback ---
+      const d1 = path.join(ws, 'd1.txt');
+      const d2 = path.join(ws, 'd2.txt');
+      fs.writeFileSync(d1, 'orig-d1\n');
+      fs.writeFileSync(d2, 'orig-d2\n');
+      let driftInjected = false;
+      const preRenameDriftFs = {
+        ...fs,
+        fsyncSync: (fd) => {
+          if (!driftInjected && fs.existsSync(d2)) {
+            driftInjected = true;
+            // Mutate d2.txt after pre-flight SHA check & temp write, before renameSync
+            fs.writeFileSync(d2, 'external-intervening-edit\n');
+          }
+          fs.fsyncSync(fd);
+        }
+      };
+      const driftHarness = createHarnessEngine({ db, workspaceRoot: ws, fsOps: preRenameDriftFs });
+      const dTask = driftHarness.run({
+        goal: 'Detect pre-rename intervening edit',
+        edits: [
+          { file_path: 'd1.txt', content: 'staged-d1\n' },
+          { file_path: 'd2.txt', content: 'staged-d2\n' }
+        ]
+      });
+      const dApply = driftHarness.applyDiff({ task_id: dTask.data.task_id });
+      assert.equal(dApply.ok, false);
+      assert.equal(dApply.data.error, 'WORKING_TREE_DRIFT_DETECTED');
+      assert.equal(dApply.data.drifted_file, 'd2.txt');
+      assert.equal(fs.readFileSync(d1, 'utf8'), 'orig-d1\n');
+      assert.equal(fs.readFileSync(d2, 'utf8'), 'external-intervening-edit\n');
+
+      // --- R02 #2: Reused task ID claimed before temp staging & APPLIED promotion checks tx_revision ---
+      const harness = createHarnessEngine({ db, workspaceRoot: ws });
+      const revTarget = path.join(ws, 'rev.txt');
+      fs.writeFileSync(revTarget, 'rev-orig\n');
+      const restageDuringClaimFs = {
+        ...fs,
+        openSync: (p, flags, mode) => {
+          if (String(p).includes('.rev.txt.krusch-tmp-')) {
+            // During Phase 1 temp staging, journal must ALREADY be APPLYING so restage is rejected!
+            const blocked = harness.run({
+              goal: 'Attempt restage during Phase 1 temp staging',
+              task_id: 'claim-before-temp-tx',
+              edits: [{ file_path: 'rev.txt', content: 'hijacked\n' }]
+            });
+            assert.equal(blocked.ok, false);
+            assert.equal(blocked.data.error, 'TASK_JOURNAL_IN_FLIGHT');
+          }
+          return fs.openSync(p, flags, mode);
+        }
+      };
+      const claimHarness = createHarnessEngine({ db, workspaceRoot: ws, fsOps: restageDuringClaimFs });
+      const claimTask = claimHarness.run({
+        goal: 'Claim before temp staging',
+        task_id: 'claim-before-temp-tx',
+        edits: [{ file_path: 'rev.txt', content: 'rev-new\n' }]
+      });
+      assert.equal(claimTask.ok, true);
+      const claimApply = claimHarness.applyDiff({ task_id: 'claim-before-temp-tx' });
+      assert.equal(claimApply.ok, true);
+      assert.equal(fs.readFileSync(revTarget, 'utf8'), 'rev-new\n');
+
+      // --- R02 #2b: If task row's tx_revision changes before Phase 4 commit, APPLIED promotion is rejected ---
+      const revMismatchFile = path.join(ws, 'revm.txt');
+      fs.writeFileSync(revMismatchFile, 'v0\n');
+      let mutatedDbRev = false;
+      const revMismatchFs = {
+        ...fs,
+        renameSync: (oldP, newP) => {
+          fs.renameSync(oldP, newP);
+          if (!mutatedDbRev && path.basename(newP) === 'revm.txt') {
+            mutatedDbRev = true;
+            // Simulate stale/overwritten task revision right before Phase 4
+            db.prepare('UPDATE harness_tasks SET files_json = ? WHERE task_id = ?').run(
+              JSON.stringify([{ file_path: 'revm.txt', content: 'other\n', tx_revision: 'other-rev-999' }]),
+              'rev-phase4-tx'
+            );
+          }
+        }
+      };
+      const revMismatchHarness = createHarnessEngine({ db, workspaceRoot: ws, fsOps: revMismatchFs });
+      revMismatchHarness.run({
+        goal: 'Phase 4 revision check',
+        task_id: 'rev-phase4-tx',
+        edits: [{ file_path: 'revm.txt', content: 'v1\n' }]
+      });
+      const revMismatchApply = revMismatchHarness.applyDiff({ task_id: 'rev-phase4-tx' });
+      assert.equal(revMismatchApply.ok, false);
+      assert.equal(revMismatchApply.data.recovery_pending, true);
+      assert.equal(harness.taskStatus({ task_id: 'rev-phase4-tx' }).data.status, 'STAGED');
+      db.prepare("DELETE FROM harness_apply_journal WHERE task_id = 'rev-phase4-tx'").run();
+
+      // --- R02 #3: Live PID lock preserved regardless of age; freshly-created empty lock respected ---
+      const lockDir = path.join(ws, '.krusch-stack');
+      fs.mkdirSync(lockDir, { recursive: true });
+      const lockPath = path.join(lockDir, '.harness-apply.lock');
+      const oldCreatedAt = Date.now() - 60 * 60 * 1000; // 1 hour old, but LIVE PID!
+      fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, token: 'live-old', createdAt: oldCreatedAt }));
+      const liveOldRes = harness.applyDiff({ task_id: 'claim-before-temp-tx' });
+      assert.equal(liveOldRes.ok, false);
+      assert.equal(liveOldRes.data.error, 'WORKSPACE_APPLY_LOCKED');
+      assert.equal(fs.existsSync(lockPath), true);
+      // Fresh empty lockfile (initializing) must NOT be reclaimed within grace window
+      fs.writeFileSync(lockPath, '');
+      const emptyFreshRes = harness.applyDiff({ task_id: 'claim-before-temp-tx' });
+      assert.equal(emptyFreshRes.ok, false);
+      assert.equal(emptyFreshRes.data.error, 'WORKSPACE_APPLY_LOCKED');
+      assert.equal(fs.existsSync(lockPath), true);
+      // Aged empty lockfile past grace window IS reclaimed cleanly
+      const pastDate = new Date(Date.now() - 10_000);
+      fs.utimesSync(lockPath, pastDate, pastDate);
+      const staleEmptyTask = harness.run({
+        goal: 'Apply after aged empty lock reclaimed',
+        edits: [{ file_path: 'rev.txt', content: 'rev-after-stale-lock\n' }]
+      });
+      const reclaimedApply = harness.applyDiff({ task_id: staleEmptyTask.data.task_id });
+      assert.equal(reclaimedApply.ok, true);
+
+      // --- R02 #4: Partial-drift recovery keeps RECOVERY_PENDING on 2nd call (also covered above) ---
+      const pA = path.join(ws, 'r02_pa.txt');
+      const pB = path.join(ws, 'r02_pb.txt');
+      fs.writeFileSync(pA, 'pa-staged\n');
+      fs.writeFileSync(pB, 'pa-external-drift\n');
+      const paBase = crypto.createHash('sha256').update(Buffer.from('pa-orig\n')).digest('hex');
+      const paStaged = crypto.createHash('sha256').update(Buffer.from('pa-staged\n')).digest('hex');
+      harness.run({
+        goal: 'Partial drift task',
+        task_id: 'r02-pd-task',
+        edits: [{ file_path: 'r02_pa.txt', content: 'pa-staged\n' }]
+      });
+      db.prepare(`
+        INSERT OR REPLACE INTO harness_apply_journal (task_id, state, entries_json)
+        VALUES ('r02-pd-task', 'APPLYING', ?)
+      `).run(
+        JSON.stringify([
+          {
+            file_path: 'r02_pa.txt',
+            has_content: true,
+            existed_before: true,
+            base_content_base64: Buffer.from('pa-orig\n').toString('base64'),
+            base_sha256: paBase,
+            staged_sha256: paStaged
+          },
+          {
+            file_path: 'r02_pb.txt',
+            has_content: true,
+            existed_before: true,
+            base_content_base64: Buffer.from('pb-orig\n').toString('base64'),
+            base_sha256: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+            staged_sha256: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+          }
+        ])
+      );
+      assert.equal(harness.recoverInFlight().ok, false);
+      assert.equal(harness.recoverInFlight().ok, false);
+      assert.equal(
+        db.prepare("SELECT state FROM harness_apply_journal WHERE task_id = 'r02-pd-task'").get().state,
+        'RECOVERY_PENDING'
+      );
+      assert.equal(harness.taskStatus({ task_id: 'r02-pd-task' }).data.status, 'STAGED');
+      db.prepare("DELETE FROM harness_apply_journal WHERE task_id = 'r02-pd-task'").run();
+
+      // --- R02 #5: ABORTED <-> REJECTED cross-transitions rejected atomically ---
+      const tTermA = harness.run({
+        goal: 'Abort then try reject',
+        edits: [{ file_path: 'term_a.txt', content: 'a\n' }]
+      });
+      assert.equal(harness.abort({ task_id: tTermA.data.task_id }).ok, true);
+      const rejAfterAbort = harness.reject({ task_id: tTermA.data.task_id, reason: 'cross' });
+      assert.equal(rejAfterAbort.ok, false);
+      assert.equal(rejAfterAbort.data.error, 'TASK_STATE_CONFLICT');
+      assert.equal(harness.taskStatus({ task_id: tTermA.data.task_id }).data.status, 'ABORTED');
+
+      const tTermR = harness.run({
+        goal: 'Reject then try abort',
+        edits: [{ file_path: 'term_r.txt', content: 'r\n' }]
+      });
+      assert.equal(harness.reject({ task_id: tTermR.data.task_id, reason: 'no' }).ok, true);
+      const abortAfterRej = harness.abort({ task_id: tTermR.data.task_id });
+      assert.equal(abortAfterRej.ok, false);
+      assert.equal(abortAfterRej.data.error, 'TASK_STATE_CONFLICT');
+      assert.equal(harness.taskStatus({ task_id: tTermR.data.task_id }).data.status, 'REJECTED');
+
+      // --- R02 #6: Duplicate content edits via `files` return DUPLICATE_EDIT_TARGET ---
+      const dupFilesRes = harness.run({
+        goal: 'Duplicate content edit in files array',
+        edits: [{ file_path: 'dup.txt', content: 'first\n' }],
+        files: [{ file_path: './dup.txt', content: 'second\n' }]
+      });
+      assert.equal(dupFilesRes.ok, false);
+      assert.equal(dupFilesRes.data.error, 'DUPLICATE_EDIT_TARGET');
+
+      // --- R02 #7: Native mutators include krusch_grounded_intercept & krusch_grounded_verify_stop ---
+      assert.equal(classifyToolMutability('krusch_grounded_intercept'), true);
+      assert.equal(classifyToolMutability('krusch_grounded_verify_stop'), true);
+
+      // --- R02 #8: to_email and unrecognized target keys do NOT share empty retry allowance ---
+      const act = createActionHarnessEngine({ db });
+      act.startSession({ session_id: 'r02-act-1', goal: 'Email recipients' });
+      const holdTo1 = act.interceptToolCall({
+        session_id: 'r02-act-1',
+        step: 1,
+        tool_name: 'send_email',
+        args: { to_email: 'one@example.com', body: 'Hello <insert name>' }
+      });
+      const holdTo2 = act.interceptToolCall({
+        session_id: 'r02-act-1',
+        step: 2,
+        tool_name: 'send_email',
+        args: { to_email: 'two@example.com', body: 'Hello <insert name>' }
+      });
+      assert.equal(holdTo1.data.decision, 'HOLD_FOR_REVISION');
+      assert.equal(holdTo2.data.decision, 'HOLD_FOR_REVISION');
+
+      const holdUnk1 = act.interceptToolCall({
+        session_id: 'r02-act-1',
+        step: 3,
+        tool_name: 'send_email',
+        args: { custom_dest: 'alpha', body: 'Hello <insert name>' }
+      });
+      const holdUnk2 = act.interceptToolCall({
+        session_id: 'r02-act-1',
+        step: 4,
+        tool_name: 'send_email',
+        args: { custom_dest: 'beta', body: 'Hello <insert name>' }
+      });
+      assert.equal(holdUnk1.data.decision, 'HOLD_FOR_REVISION');
+      assert.equal(holdUnk2.data.decision, 'HOLD_FOR_REVISION');
+
+      // --- R02 #9: COMPLETED sessions reject outstanding staged outcomes, allow exact same-state replay ---
+      const stagedAct = act.interceptToolCall({
+        session_id: 'r02-act-1',
+        step: 5,
+        tool_name: 'send_email',
+        args: { to_email: 'ok@example.com', body: 'Clean note' }
+      });
+      const stagedAct2 = act.interceptToolCall({
+        session_id: 'r02-act-1',
+        step: 6,
+        tool_name: 'send_email',
+        args: { to_email: 'pending@example.com', body: 'Still staged' }
+      });
+      assert.equal(
+        act.recordToolOutcome({
+          session_id: 'r02-act-1',
+          event_id: stagedAct.data.event_id,
+          status: 'COMMITTED'
+        }).ok,
+        true
+      );
+      assert.equal(act.verifyStop({ session_id: 'r02-act-1', final_text: 'Done' }).data.allow_stop, true);
+      // Exact same-state replay remains allowed
+      const replayAct = act.recordToolOutcome({
+        session_id: 'r02-act-1',
+        event_id: stagedAct.data.event_id,
+        status: 'COMMITTED'
+      });
+      assert.equal(replayAct.ok, true);
+      assert.equal(replayAct.data.idempotent, true);
+      // New state transition on outstanding staged event MUST fail
+      const lateOutcome = act.recordToolOutcome({
+        session_id: 'r02-act-1',
+        event_id: stagedAct2.data.event_id,
+        status: 'COMMITTED'
+      });
+      assert.equal(lateOutcome.ok, false);
+      assert.equal(lateOutcome.data.status, 'SESSION_COMPLETED');
+
+      // Grounded COMPLETED session outcome guard + R02 #10 atomic outcome read
+      const gh = createGroundedHarnessEngine({ db, workspaceRoot: ws });
+      gh.startSession({ session_id: 'r02-gh-done', goal: 'Run check', model: 'gemini-4-argon' });
+      const ghEvt = gh.interceptToolCall({
+        session_id: 'r02-gh-done',
+        step: 1,
+        tool_name: 'read_file',
+        args: { path: 'd1.txt' }
+      });
+      const ghPending = gh.interceptToolCall({
+        session_id: 'r02-gh-done',
+        step: 2,
+        tool_name: 'read_file',
+        args: { path: 'd2.txt' }
+      });
+      assert.equal(gh.recordToolOutcome({ session_id: 'r02-gh-done', event_id: ghEvt.data.event_id, ok: true }).ok, true);
+      assert.equal(gh.verifyStop({ session_id: 'r02-gh-done', assistant_text: 'done' }).data.allowStop, true);
+      const ghReplay = gh.recordToolOutcome({ session_id: 'r02-gh-done', event_id: ghEvt.data.event_id, ok: true });
+      assert.equal(ghReplay.ok, true);
+      assert.equal(ghReplay.data.idempotent, true);
+      const ghLate = gh.recordToolOutcome({ session_id: 'r02-gh-done', event_id: ghPending.data.event_id, ok: true });
+      assert.equal(ghLate.ok, false);
+      assert.equal(ghLate.data.status, 'SESSION_COMPLETED');
+
+      // --- R02 #11: Equivalent mutation paths (src/./a.js vs src/a.js) invalidate Turn-0 memoization ---
+      fs.mkdirSync(path.join(ws, 'src'), { recursive: true });
+      fs.writeFileSync(path.join(ws, 'src/a.js'), 'export const a = 1;\n');
+      const gMemo = gh.groundAndStartSession({
+        session_id: 'r02-gh-memo',
+        goal: 'Edit src/a.js',
+        model: 'gemini-4-argon',
+        workspaceDir: ws
+      });
+      const srcADigest = gMemo.data.grounding.fileDigests['src/a.js'];
+      assert.ok(srcADigest);
+      const mEvt = gh.interceptToolCall({
+        session_id: 'r02-gh-memo',
+        step: 1,
+        tool_name: 'write_file',
+        args: { path: 'src/./a.js', content: 'export const a = 2;\n' },
+        mutating: true
+      });
+      gh.recordToolOutcome({
+        session_id: 'r02-gh-memo',
+        event_id: mEvt.data.event_id,
+        ok: true,
+        pending_diffs_delta: 1
+      });
+      const reReadCanon = gh.interceptToolCall({
+        session_id: 'r02-gh-memo',
+        step: 2,
+        tool_name: 'read_file',
+        args: { path: 'src/a.js', fileDigest: srcADigest }
+      });
+      assert.equal(reReadCanon.data.decision, 'ALLOW');
+
+      // --- R02 #12: Prose beginning with SQL keyword ("Update issue #1" vs "Update issue #2") does NOT collide ---
+      gh.startSession({ session_id: 'r02-gh-prose', goal: 'Search tickets', model: 'gemini-4-argon' });
+      const u1 = gh.interceptToolCall({
+        session_id: 'r02-gh-prose',
+        step: 1,
+        tool_name: 'search_tickets',
+        args: { query: 'Update issue #1' }
+      });
+      gh.recordToolOutcome({ session_id: 'r02-gh-prose', event_id: u1.data.event_id, ok: true });
+      const u2 = gh.interceptToolCall({
+        session_id: 'r02-gh-prose',
+        step: 2,
+        tool_name: 'search_tickets',
+        args: { query: 'Update issue #2' }
+      });
+      assert.equal(u2.data.decision, 'ALLOW');
+
+      // --- R02 #13: Quoted diagnostic text node -e 'console.log("assert")' gets NO verification credit ---
+      const qAssert = gh.interceptToolCall({
+        session_id: 'r02-gh-memo',
+        step: 3,
+        tool_name: 'run_command',
+        args: { command: 'node -e \'console.log("assert")\'' }
+      });
+      const qAssertOut = gh.recordToolOutcome({
+        session_id: 'r02-gh-memo',
+        event_id: qAssert.data.event_id,
+        ok: true
+      });
+      assert.equal(qAssertOut.data.pending_diffs_count, 1);
+      assert.equal(qAssertOut.data.latest_verification_passed, 0);
+
+      // Verify trace synthesizer also rejects quoted-only inline verify credit
+      const quotedSynth = verifyCandidateRulesOnTraces(
+        [
+          {
+            id: 'GH-EVO-03-TEST',
+            action: SYNTHESIZED_RULE_ACTIONS.CREDIT_INLINE_VERIFY,
+            toolPattern: '^(?:bash|run_command)$',
+            commandRegex: 'node\\s+-e\\s+.*assert'
+          }
+        ],
+        {
+          failingCommands: ['node -e \'console.log("assert")\'']
+        }
+      );
+      assert.equal(quotedSynth.acceptedRules[0].truePositiveHits, 0);
+
+      // --- R02 #14: Explicit failing case counts (passed_cases: 1, total_cases: 3) override inline verify credit ---
+      const failCaseCmd = gh.interceptToolCall({
+        session_id: 'r02-gh-memo',
+        step: 4,
+        tool_name: 'run_command',
+        args: { command: 'npm test' }
+      });
+      const failCaseOut = gh.recordToolOutcome({
+        session_id: 'r02-gh-memo',
+        event_id: failCaseCmd.data.event_id,
+        ok: true,
+        passed_cases: 1,
+        total_cases: 3
+      });
+      assert.equal(failCaseOut.data.pending_diffs_count, 1);
+      assert.equal(failCaseOut.data.latest_verification_passed, 0);
+      const stopBlocked = gh.verifyStop({ session_id: 'r02-gh-memo', assistant_text: 'done' });
+      assert.equal(stopBlocked.data.allowStop, false);
+      assert.equal(stopBlocked.data.action, 'FORCE_VERIFY');
+
+      // --- R02 #15: Quoted empty CSV record ("") preserved including at EOF ---
+      const csvDir = makeTempDir('krusch-l3-csv-');
+      try {
+        fs.writeFileSync(path.join(csvDir, 'empty_quoted.csv'), 'note\n""', 'utf8');
+        const csvG = compileTurnZeroGrounding({ workspaceDir: csvDir, goal: 'csv' });
+        const eqFile = csvG.data.workspace.files.find((f) => f.relPath === 'empty_quoted.csv');
+        assert.equal(eqFile.rowCountEstimate, 1);
+      } finally {
+        fs.rmSync(csvDir, { recursive: true, force: true });
+      }
+
+      // --- R02 #16: Explicit maxGroundingTokens: 0 returns 0-token empty grounding ---
+      const zeroG = compileTurnZeroGrounding({
+        workspaceDir: ws,
+        goal: 'anything',
+        maxGroundingTokens: 0
+      });
+      assert.equal(zeroG.data.tokenStats.maxGroundingTokens, 0);
+      assert.equal(zeroG.data.tokenStats.totalGroundingTokens, 0);
+      assert.equal(zeroG.data.retrievedChunks.length, 0);
+      assert.equal(zeroG.data.workspace.schemaSummaryText, '');
+
+      // --- R02 #17: Trace synthesizer does NOT steal observation carrying conflicting call_id/id ---
+      const noSteal = extractShellCommandsFromTrajectory({
+        messages: [
+          {
+            role: 'assistant',
+            content: '',
+            extra: {
+              actions: [
+                { command: 'cmd_missing', tool_call_id: 'missing_id' },
+                { command: 'cmd_second', call_id: 'c2' }
+              ]
+            }
+          },
+          { role: 'tool', call_id: 'c2', content: '<returncode>7</returncode><output>second</output>' }
+        ]
+      });
+      assert.equal(noSteal[0].returncode, null);
+      assert.equal(noSteal[1].returncode, 7);
+
+      // --- R02 #18: verifyCandidateRulesOnTraces ignores minConsecutiveMatches > 1 on flat command corpora ---
+      const streakFlat = verifyCandidateRulesOnTraces(
+        [
+          {
+            id: 'STREAK-2',
+            action: SYNTHESIZED_RULE_ACTIONS.HOLD_PSEUDO_COMPLETION_LOOP,
+            toolPattern: '^run_command$',
+            commandRegex: '^echo\\s+done$',
+            minConsecutiveMatches: 2
+          }
+        ],
+        {
+          passingCommands: ['echo done'],
+          failingCommands: ['echo done']
+        }
+      );
+      assert.equal(streakFlat.acceptedRules.length, 1);
+      assert.equal(streakFlat.acceptedRules[0].truePositiveHits, 0);
+      assert.equal(streakFlat.rejectedRules.length, 0);
+
+      // --- R02 #19: Paid :latest models use real pricing, NOT fallback $0.25/$2.50 ---
+      assert.equal(computeModelCostUsd('claude-4-opus:latest', 100_000, 0), 1.5);
+      assert.equal(computeModelCostUsd('anthropic/claude-4-opus:latest', 100_000, 0), 1.5);
+      assert.equal(computeModelCostUsd('gemini-3.8-flash:latest', 1_000_000, 0), 0.15);
+
+      // --- R02 #20: Latest user objective with metadata overhead truncated cleanly instead of evicted ---
+      const res = createResilienceEngine({ db });
+      const metaBudget = res.assembleContextBudget({
+        systemPrompt: 'sys',
+        query: '',
+        messages: [
+          {
+            role: 'user',
+            name: 'operator_with_long_name',
+            tool_calls: [{ id: 'tc1', type: 'function', function: { name: 'noop', arguments: '{}' } }],
+            content: 'MUST_KEEP_START ' + 'x'.repeat(800)
+          }
+        ],
+        maxContextTokens: 200,
+        outputReserveTokens: 50
+      });
+      assert.equal(metaBudget.ok, true);
+      assert.equal(
+        metaBudget.data.selectedMessages.some((m) => String(m.content || '').startsWith('MUST_KEEP_START')),
+        true
+      );
+
+      // --- R02 #21: DAG prerequisites fail on { ok: true, status: 'STAGED' } and statusless { tool: 'check' } ---
+      const dagStagedOk = res.verifyTrajectoryDag({
+        steps: [
+          { tool: 'check', ok: true, status: 'STAGED' },
+          { tool: 'deploy', status: 'COMMITTED' }
+        ],
+        goldenDag: {
+          precedenceEdges: [['check', 'deploy']],
+          requirePassingPrerequisite: true
+        }
+      });
+      assert.equal(dagStagedOk.ok, false);
+      assert.equal(dagStagedOk.data.violations.some((v) => v.type === 'FAILED_PREREQUISITE'), true);
+
+      const dagStatusless = res.verifyTrajectoryDag({
+        steps: [
+          { tool: 'check' },
+          { tool: 'deploy', status: 'COMMITTED' }
+        ],
+        goldenDag: {
+          precedenceEdges: [['check', 'deploy']],
+          requirePassingPrerequisite: true
+        }
+      });
+      assert.equal(dagStatusless.ok, false);
+      assert.equal(dagStatusless.data.violations.some((v) => v.type === 'FAILED_PREREQUISITE'), true);
+
+      // --- R02 #22: Rust lifetimes ('static, 'a, '_) are not mistaken for single-quoted strings ---
+      const rustFindings = auditPolyglotSource(
+        "fn label(x: &'static str) -> &'static str { x } // price.round(2)\n",
+        'pricing.rs'
+      );
+      assert.equal(
+        rustFindings.some((f) => /round/i.test(f.message || '') || /float/i.test(f.ruleId || '')),
+        false
+      );
+    } finally {
+      db.close();
+      fs.rmSync(ws, { recursive: true, force: true });
     }
   });
 });

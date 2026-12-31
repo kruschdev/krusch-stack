@@ -45,6 +45,7 @@ import {
   DEFAULT_EVOLVED_HARNESS_RULES,
   compileSafeRuleRegex,
   compileExecutableRules,
+  hasInlineVerifyAssertionEvidence,
   extractShellCommandsFromTrajectory,
   mineFailureTrajectories,
   verifyCandidateRulesOnTraces,
@@ -152,13 +153,8 @@ const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})/;
 const CODE_LIKE_KEY_RE =
   /(?:^|_)(?:code|script|sql|command|cmd|python|py|bash|sh)$/i;
 
-const SQL_PREFIX_RE = /^\s*(?:select|with|insert|update|delete|pragma)\b/i;
-
-const INLINE_VERIFY_SCRIPT_RE =
-  /^\s*(?:cd\s+\S+\s*&&\s*)?(?:node|python3?)\s+-[ec]\s+/i;
-
-const INLINE_VERIFY_ASSERTION_EVIDENCE_RE =
-  /\b(?:assert|strictEqual|deepStrictEqual|deepEqual|ok\s*\(|console\.assert|sys\.exit|raise\s+|unittest|pytest|node:assert|node:test|test\s*\()/i;
+const SQL_SYNTAX_RE =
+  /^\s*(?:SELECT\s+[\s\S]+?\s+FROM\b|WITH\s+[a-zA-Z_][\w]*\s+AS\s*\(|INSERT\s+(?:OR\s+\w+\s+)?INTO\b|UPDATE\s+["'`\[]?[a-zA-Z_][\w.-]*["'`\]]?\s+SET\b|DELETE\s+FROM\b|PRAGMA\s+[a-zA-Z_][\w]*\s*[=(])/i;
 
 const EMPTY_SCALAR_BAILOUT_SET = new Set(['', 'none', 'null', 'nan', 'undefined', '[]', '{}']);
 
@@ -372,7 +368,7 @@ export function normalizeCodeSnippetForHash(source = '', keyHint = '') {
   const raw = String(source ?? '');
   if (!raw) return '';
   const hint = String(keyHint || '').toLowerCase();
-  const isSql = hint.includes('sql') || SQL_PREFIX_RE.test(raw);
+  const isSql = hint.includes('sql') || SQL_SYNTAX_RE.test(raw);
   const isExplicitPython =
     hint === 'python' || hint === 'py' || hint.endsWith('.py');
   const isJsLike =
@@ -450,7 +446,7 @@ function canonicalizeValue(value, keyHint = '', seen = new WeakSet()) {
     }
     if (
       String(keyHint || '').toLowerCase() === 'query' &&
-      SQL_PREFIX_RE.test(value)
+      SQL_SYNTAX_RE.test(value)
     ) {
       return normalizeCodeSnippetForHash(value, 'sql');
     }
@@ -731,10 +727,11 @@ function parseDelimitedRecords(text, delimiter = ',', maxSampleRecords = 201) {
   let row = [];
   let cur = '';
   let inQuotes = false;
+  let rowSawQuotes = false;
   let totalRecords = 0;
 
   const pushRow = () => {
-    const isBlankSingleCell = row.length === 1 && row[0] === '';
+    const isBlankSingleCell = row.length === 1 && row[0] === '' && !rowSawQuotes;
     if (!isBlankSingleCell) {
       totalRecords += 1;
       if (sample.length < maxSampleRecords) {
@@ -743,6 +740,7 @@ function parseDelimitedRecords(text, delimiter = ',', maxSampleRecords = 201) {
     }
     row = [];
     cur = '';
+    rowSawQuotes = false;
   };
 
   for (let i = 0; i < input.length; i += 1) {
@@ -760,6 +758,7 @@ function parseDelimitedRecords(text, delimiter = ',', maxSampleRecords = 201) {
     }
     if (ch === '"') {
       inQuotes = true;
+      rowSawQuotes = true;
     } else if (ch === delimiter) {
       row.push(cur);
       cur = '';
@@ -774,7 +773,7 @@ function parseDelimitedRecords(text, delimiter = ',', maxSampleRecords = 201) {
       cur += ch;
     }
   }
-  if (cur.length > 0 || row.length > 0) {
+  if (cur.length > 0 || row.length > 0 || rowSawQuotes) {
     row.push(cur);
     pushRow();
   }
@@ -1125,7 +1124,11 @@ function deferToolsForTurnZero(tools = [], pinnedToolNames = [], deferThreshold 
 export function compileTurnZeroGrounding(options = {}) {
   const goal = String(options.goal || '').trim();
   const workspaceDir = options.workspaceDir || process.cwd();
-  const maxGroundingTokens = Math.max(1, Number(options.maxGroundingTokens || 3200));
+  const rawMaxGrounding = options.maxGroundingTokens ?? 3200;
+  const parsedMaxGrounding = Number(rawMaxGrounding);
+  const maxGroundingTokens = Number.isFinite(parsedMaxGrounding)
+    ? Math.max(0, Math.floor(parsedMaxGrounding))
+    : 3200;
   const standingInvariants = Array.isArray(options.standingInvariants)
     ? options.standingInvariants.map((s) => String(s).trim()).filter(Boolean)
     : [];
@@ -1151,16 +1154,15 @@ export function compileTurnZeroGrounding(options = {}) {
   const workspace = introspectWorkspaceSchemas(workspaceDir, { maxFiles: options.maxFiles });
   const toolGate = deferToolsForTurnZero(tools, options.pinnedToolNames || [], deferThreshold);
 
-  const boundedMaxGroundingTokens = Math.max(
-    1,
-    Math.floor(Number(maxGroundingTokens) || 0) || 1200
-  );
+  const boundedMaxGroundingTokens = maxGroundingTokens;
   const rawSchemaSummaryText = String(workspace.schemaSummaryText || '');
   const rawChunks = chunkAndRankRawDocs(workspace.docFiles, goal, 6);
   const schemaBudgetCap =
-    rawChunks.length > 0 && estimateTokens(rawSchemaSummaryText) > boundedMaxGroundingTokens
-      ? Math.max(1, Math.floor(boundedMaxGroundingTokens * 0.7))
-      : boundedMaxGroundingTokens;
+    boundedMaxGroundingTokens === 0
+      ? 0
+      : rawChunks.length > 0 && estimateTokens(rawSchemaSummaryText) > boundedMaxGroundingTokens
+        ? Math.max(1, Math.floor(boundedMaxGroundingTokens * 0.7))
+        : boundedMaxGroundingTokens;
   const boundedSchemaText =
     estimateTokens(rawSchemaSummaryText) > schemaBudgetCap
       ? rawSchemaSummaryText.slice(0, schemaBudgetCap * 4)
@@ -1334,10 +1336,10 @@ function normalizeDigestRelPath(rawPath, resolvedRoot = null) {
   if (resolvedRoot && path.isAbsolute(raw)) {
     const rel = path.relative(resolvedRoot, path.resolve(raw));
     if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
-      return rel.replace(/\\/g, '/').replace(/^\.\//, '').trim();
+      return path.posix.normalize(rel.replace(/\\/g, '/')).replace(/^\.\//, '').trim();
     }
   }
-  return raw.replace(/\\/g, '/').replace(/^\.\//, '').trim();
+  return path.posix.normalize(raw.replace(/\\/g, '/')).replace(/^\.\//, '').trim();
 }
 
 function extractMutatedPathsFromArgs(args, extraPaths = [], resolvedRoot = null) {
@@ -2948,18 +2950,20 @@ export function createGroundedHarnessEngine({
     // 3. Read-only path: Turn-0 digest suppression + post-mutation re-read allowance + MEMOIZED -> BLOCK_SPIN_LOOP
     if (!isMutating) {
       if (suppress_turn0_reads && effectiveArgs && typeof effectiveArgs === 'object') {
-        const relPath = String(effectiveArgs.relPath || effectiveArgs.path || '').replace(/\\/g, '/').replace(/^\.\//, '');
+        const readRoot = storedDriftState.workspaceDir || workspaceRoot;
+        const relPath = normalizeDigestRelPath(
+          effectiveArgs.relPath || effectiveArgs.path || '',
+          readRoot
+        );
         const reqDigest = String(effectiveArgs.fileDigest || '');
         const digests = safeParseJsonObject(session.file_digests_json);
         const mutatedPaths = new Set(
           (Array.isArray(storedDriftState.sessionMutatedPaths)
             ? storedDriftState.sessionMutatedPaths
             : []
-          ).map((p) => normalizeDigestRelPath(p, storedDriftState.workspaceDir || workspaceRoot))
+          ).map((p) => normalizeDigestRelPath(p, readRoot))
         );
-        const isMutatedInSession = Boolean(
-          relPath && mutatedPaths.has(normalizeDigestRelPath(relPath, storedDriftState.workspaceDir || workspaceRoot))
-        );
+        const isMutatedInSession = Boolean(relPath && mutatedPaths.has(relPath));
         if (
           relPath &&
           reqDigest &&
@@ -3314,77 +3318,9 @@ export function createGroundedHarnessEngine({
     } = params || {};
 
     const sessionId = String(session_id ?? altSessionId ?? '').trim();
-    const session = sessionId ? selectSessionStmt.get(sessionId) : null;
-    if (!session) {
-      return okEnvelope(
-        'krusch_grounded_outcome',
-        `Grounded session "${sessionId}" not found.`,
-        { status: 'SESSION_NOT_FOUND' },
-        false
-      );
-    }
     const resolvedEventId = String(event_id ?? altEventId ?? '').trim();
-    const event = resolvedEventId ? selectEventStmt.get(resolvedEventId, sessionId) : null;
-    if (!event) {
-      return okEnvelope(
-        'krusch_grounded_outcome',
-        `Event "${resolvedEventId}" not found.`,
-        { status: 'EVENT_NOT_FOUND' },
-        false
-      );
-    }
-
     const isTimeout = Boolean(timed_out ?? timedOut ?? false);
     const finalStatus = !isTimeout && ok !== false ? 'COMMITTED' : 'FAILED';
-
-    if (
-      event.status === 'BLOCKED' ||
-      event.status === 'HELD' ||
-      event.status === 'MEMOIZED'
-    ) {
-      return okEnvelope(
-        'krusch_grounded_outcome',
-        `Cannot finalize event "${event.event_id}" (${event.tool_name}) from status "${event.status}".`,
-        {
-          status: 'INVALID_EVENT_STATE',
-          session_id: sessionId,
-          event_id: event.event_id,
-          current_status: event.status
-        },
-        false
-      );
-    }
-
-    if (event.status === finalStatus) {
-      return okEnvelope(
-        'krusch_grounded_outcome',
-        `Event ${event.event_id} already recorded as ${finalStatus} (idempotent replay).`,
-        {
-          session_id: sessionId,
-          event_id: event.event_id,
-          status: finalStatus,
-          idempotent: true,
-          pending_diffs_count: Number(session.pending_diffs_count || 0),
-          latest_verification_passed: Boolean(session.latest_verification_passed),
-          committed_reads: Number(session.committed_reads || 0),
-          committed_mutations: Number(session.committed_mutations || 0)
-        }
-      );
-    }
-
-    if (event.status !== 'STAGED') {
-      return okEnvelope(
-        'krusch_grounded_outcome',
-        `Cannot transition event "${event.event_id}" from "${event.status}" to "${finalStatus}".`,
-        {
-          status: 'INVALID_EVENT_STATE',
-          session_id: sessionId,
-          event_id: event.event_id,
-          current_status: event.status
-        },
-        false
-      );
-    }
     const rawPreview = result_preview ?? resultPreview ?? '';
     const rawPartial = partial_stdout ?? partialStdout ?? '';
     const preview = isTimeout
@@ -3398,161 +3334,14 @@ export function createGroundedHarnessEngine({
       clear_pending_diffs !== undefined ? clear_pending_diffs : clearPendingDiffs;
     const effectivePassedCases = passed_cases !== undefined ? passed_cases : passedCases;
     const effectiveTotalCases = total_cases !== undefined ? total_cases : totalCases;
-
-    const eventArgs = safeParseJsonObject(event.canonical_args_json);
-    const eventCommandText = extractCommandTextFromArgs(eventArgs);
-    const eventToolName = String(event.tool_name || '');
-
-    let nextDiffs = Number(session.pending_diffs_count || 0);
-    let nextVerifyPassed = Number(session.latest_verification_passed ?? 1);
-    let exemptCleanupDiff = false;
-    let creditedInlineVerify = false;
-
-    if (finalStatus === 'COMMITTED') {
-      exemptCleanupDiff =
-        Boolean(event.is_mutating) &&
-        nextDiffs === 0 &&
-        nextVerifyPassed === 1 &&
-        activeEvolvedRules.some(
-          (rule) =>
-            rule.action === SYNTHESIZED_RULE_ACTIONS.EXEMPT_CLEANUP_DIFF &&
-            matchesEvolvedRule(rule, eventToolName, eventCommandText)
-        );
-
-      if (!exemptCleanupDiff) {
-        nextDiffs = Math.max(0, nextDiffs + deltaNum);
-        if (deltaNum > 0 && effectiveVerificationPassed === undefined) {
-          nextVerifyPassed = 0;
-        }
-      }
-
-      if (effectiveVerificationPassed === undefined && deltaNum <= 0) {
-        const isInlineScript = INLINE_VERIFY_SCRIPT_RE.test(eventCommandText);
-        const hasInlineAssertion =
-          !isInlineScript || INLINE_VERIFY_ASSERTION_EVIDENCE_RE.test(eventCommandText);
-        const creditInlineVerify =
-          hasInlineAssertion &&
-          activeEvolvedRules.some(
-            (rule) =>
-              rule.action === SYNTHESIZED_RULE_ACTIONS.CREDIT_INLINE_VERIFY &&
-              matchesEvolvedRule(rule, eventToolName, eventCommandText)
-          );
-        if (creditInlineVerify) {
-          creditedInlineVerify = true;
-          nextVerifyPassed = 1;
-          if (effectiveClearPendingDiffs !== false) {
-            nextDiffs = 0;
-          }
-        }
-      }
-    }
-
-    if (finalStatus === 'COMMITTED') {
-      if (effectiveVerificationPassed === true) {
-        nextVerifyPassed = 1;
-        if (effectiveClearPendingDiffs !== false) {
-          nextDiffs = 0;
-        }
-      } else if (effectiveVerificationPassed === false) {
-        nextVerifyPassed = 0;
-      } else if (
-        effectivePassedCases !== undefined &&
-        effectivePassedCases !== null &&
-        effectiveTotalCases !== undefined &&
-        effectiveTotalCases !== null &&
-        Number.isFinite(Number(effectivePassedCases)) &&
-        Number.isFinite(Number(effectiveTotalCases)) &&
-        Number(effectiveTotalCases) > 0
-      ) {
-        if (Number(effectivePassedCases) >= Number(effectiveTotalCases)) {
-          nextVerifyPassed = 1;
-          if (effectiveClearPendingDiffs !== false) {
-            nextDiffs = 0;
-          }
-        } else {
-          nextVerifyPassed = 0;
-        }
-      }
-    } else if (effectiveVerificationPassed === false) {
-      nextVerifyPassed = 0;
-    }
-
-    // Hydrate & evolve drift_state_json (sessionMutatedPaths + mutationStall)
-    const storedDriftState = safeParseJsonObject(session.drift_state_json);
-    const resolvedSessionRoot =
-      typeof storedDriftState.workspaceDir === 'string' && storedDriftState.workspaceDir.trim()
-        ? path.resolve(storedDriftState.workspaceDir.trim())
-        : null;
-    const existingMutatedPaths = Array.isArray(storedDriftState.sessionMutatedPaths)
-      ? storedDriftState.sessionMutatedPaths.map((p) => String(p))
-      : [];
-    const mutatedSet = new Set(existingMutatedPaths);
-    if (finalStatus === 'COMMITTED' && Boolean(event.is_mutating) && !exemptCleanupDiff) {
-      const newlyMutated = extractMutatedPathsFromArgs(
-        eventArgs,
-        mutated_paths ?? mutatedPaths ?? [],
-        resolvedSessionRoot
-      );
-      for (const mp of newlyMutated) mutatedSet.add(mp);
-    } else if (Array.isArray(mutated_paths ?? mutatedPaths)) {
-      const extraMutated = extractMutatedPathsFromArgs(
-        null,
-        mutated_paths ?? mutatedPaths,
-        resolvedSessionRoot
-      );
-      for (const mp of extraMutated) mutatedSet.add(mp);
-    }
-    const nextMutatedPaths = [...mutatedSet];
-
-    const priorStall =
-      storedDriftState.mutationStall && typeof storedDriftState.mutationStall === 'object'
-        ? storedDriftState.mutationStall
-        : {
-            stalledStreak: 0,
-            bestPassedCases: null,
-            mutationsSinceLastEval: 0,
-            stalledHolds: 0
-          };
-    const shouldResetStall =
-      reset_mutation_stall === true || resetMutationStall === true;
-    const effectiveMaxStall =
-      max_stalled_mutations ??
-      maxStalledMutations ??
-      storedDriftState.maxStalledMutations ??
-      3;
-
-    let nextMutationStall;
-    if (shouldResetStall) {
-      nextMutationStall = {
-        stalledStreak: 0,
-        bestPassedCases: null,
-        mutationsSinceLastEval: 0,
-        stalledHolds: Number(priorStall.stalledHolds || 0)
-      };
-    } else {
-      const evalVerifSignal =
-        typeof effectiveVerificationPassed === 'boolean'
-          ? effectiveVerificationPassed
-          : creditedInlineVerify
-            ? true
-            : undefined;
-      const stallEval = evaluateMutationStallGuard({
-        priorState: priorStall,
-        isMutating: Boolean(event.is_mutating) && finalStatus === 'COMMITTED' && !exemptCleanupDiff,
-        passedCases: effectivePassedCases,
-        totalCases: effectiveTotalCases,
-        verificationPassed: evalVerifSignal,
-        maxStalledMutations: effectiveMaxStall
-      });
-      nextMutationStall = stallEval.nextState;
-    }
-
-    const nextDriftStateJson = JSON.stringify({
-      ...storedDriftState,
-      sessionMutatedPaths: nextMutatedPaths,
-      mutationStall: nextMutationStall
-    });
-
+    const hasExplicitCaseCounts =
+      effectivePassedCases !== undefined &&
+      effectivePassedCases !== null &&
+      effectiveTotalCases !== undefined &&
+      effectiveTotalCases !== null &&
+      Number.isFinite(Number(effectivePassedCases)) &&
+      Number.isFinite(Number(effectiveTotalCases)) &&
+      Number(effectiveTotalCases) > 0;
     const rawUpdatedDigests = updated_file_digests ?? updatedFileDigests;
     const nextFileDigestsJson =
       rawUpdatedDigests && typeof rawUpdatedDigests === 'object' && !Array.isArray(rawUpdatedDigests)
@@ -3561,44 +3350,325 @@ export function createGroundedHarnessEngine({
 
     db.exec('BEGIN IMMEDIATE');
     try {
+      const session = sessionId ? selectSessionStmt.get(sessionId) : null;
+      if (!session) {
+        db.exec('COMMIT');
+        return okEnvelope(
+          'krusch_grounded_outcome',
+          `Grounded session "${sessionId}" not found.`,
+          { status: 'SESSION_NOT_FOUND' },
+          false
+        );
+      }
+      const event = resolvedEventId ? selectEventStmt.get(resolvedEventId, sessionId) : null;
+      if (!event) {
+        db.exec('COMMIT');
+        return okEnvelope(
+          'krusch_grounded_outcome',
+          `Event "${resolvedEventId}" not found.`,
+          { status: 'EVENT_NOT_FOUND' },
+          false
+        );
+      }
+
+      if (
+        event.status === 'BLOCKED' ||
+        event.status === 'HELD' ||
+        event.status === 'MEMOIZED'
+      ) {
+        db.exec('COMMIT');
+        return okEnvelope(
+          'krusch_grounded_outcome',
+          `Cannot finalize event "${event.event_id}" (${event.tool_name}) from status "${event.status}".`,
+          {
+            status: 'INVALID_EVENT_STATE',
+            session_id: sessionId,
+            event_id: event.event_id,
+            current_status: event.status
+          },
+          false
+        );
+      }
+
+      // Preserve exact same-state idempotent replays even on COMPLETED sessions.
+      if (event.status === finalStatus) {
+        db.exec('COMMIT');
+        return okEnvelope(
+          'krusch_grounded_outcome',
+          `Event ${event.event_id} already recorded as ${finalStatus} (idempotent replay).`,
+          {
+            session_id: sessionId,
+            event_id: event.event_id,
+            status: finalStatus,
+            idempotent: true,
+            pending_diffs_count: Number(session.pending_diffs_count || 0),
+            latest_verification_passed: Boolean(session.latest_verification_passed),
+            committed_reads: Number(session.committed_reads || 0),
+            committed_mutations: Number(session.committed_mutations || 0)
+          }
+        );
+      }
+
+      if (session.status === 'COMPLETED') {
+        db.exec('COMMIT');
+        return okEnvelope(
+          'krusch_grounded_outcome',
+          `Grounded session "${sessionId}" is COMPLETED and cannot accept new outcome transitions.`,
+          {
+            status: 'SESSION_COMPLETED',
+            session_id: sessionId,
+            event_id: event.event_id,
+            current_status: event.status
+          },
+          false
+        );
+      }
+
+      if (event.status !== 'STAGED') {
+        db.exec('COMMIT');
+        return okEnvelope(
+          'krusch_grounded_outcome',
+          `Cannot transition event "${event.event_id}" from "${event.status}" to "${finalStatus}".`,
+          {
+            status: 'INVALID_EVENT_STATE',
+            session_id: sessionId,
+            event_id: event.event_id,
+            current_status: event.status
+          },
+          false
+        );
+      }
+
+      const eventArgs = safeParseJsonObject(event.canonical_args_json);
+      const eventCommandText = extractCommandTextFromArgs(eventArgs);
+      const eventToolName = String(event.tool_name || '');
+
+      let nextDiffs = Number(session.pending_diffs_count || 0);
+      let nextVerifyPassed = Number(session.latest_verification_passed ?? 1);
+      let exemptCleanupDiff = false;
+      let creditedInlineVerify = false;
+
+      if (finalStatus === 'COMMITTED') {
+        exemptCleanupDiff =
+          Boolean(event.is_mutating) &&
+          nextDiffs === 0 &&
+          nextVerifyPassed === 1 &&
+          activeEvolvedRules.some(
+            (rule) =>
+              rule.action === SYNTHESIZED_RULE_ACTIONS.EXEMPT_CLEANUP_DIFF &&
+              matchesEvolvedRule(rule, eventToolName, eventCommandText)
+          );
+
+        if (!exemptCleanupDiff) {
+          nextDiffs = Math.max(0, nextDiffs + deltaNum);
+          if (deltaNum > 0 && effectiveVerificationPassed === undefined) {
+            nextVerifyPassed = 0;
+          }
+        }
+
+        // Explicit verification booleans or case counts ALWAYS take precedence over inferred inline verify credit.
+        if (effectiveVerificationPassed === undefined && !hasExplicitCaseCounts && deltaNum <= 0) {
+          const hasInlineAssertion = hasInlineVerifyAssertionEvidence(eventCommandText);
+          const creditInlineVerify =
+            hasInlineAssertion &&
+            activeEvolvedRules.some(
+              (rule) =>
+                rule.action === SYNTHESIZED_RULE_ACTIONS.CREDIT_INLINE_VERIFY &&
+                matchesEvolvedRule(rule, eventToolName, eventCommandText)
+            );
+          if (creditInlineVerify) {
+            creditedInlineVerify = true;
+            nextVerifyPassed = 1;
+            if (effectiveClearPendingDiffs !== false) {
+              nextDiffs = 0;
+            }
+          }
+        }
+      }
+
+      if (finalStatus === 'COMMITTED') {
+        if (effectiveVerificationPassed === true) {
+          nextVerifyPassed = 1;
+          if (effectiveClearPendingDiffs !== false) {
+            nextDiffs = 0;
+          }
+        } else if (effectiveVerificationPassed === false) {
+          nextVerifyPassed = 0;
+        } else if (hasExplicitCaseCounts) {
+          if (Number(effectivePassedCases) >= Number(effectiveTotalCases)) {
+            nextVerifyPassed = 1;
+            if (effectiveClearPendingDiffs !== false) {
+              nextDiffs = 0;
+            }
+          } else {
+            nextVerifyPassed = 0;
+          }
+        }
+      } else if (effectiveVerificationPassed === false) {
+        nextVerifyPassed = 0;
+      }
+
+      // Hydrate & evolve drift_state_json (canonical sessionMutatedPaths + mutationStall)
+      const storedDriftState = safeParseJsonObject(session.drift_state_json);
+      const resolvedSessionRoot =
+        typeof storedDriftState.workspaceDir === 'string' && storedDriftState.workspaceDir.trim()
+          ? path.resolve(storedDriftState.workspaceDir.trim())
+          : null;
+      const existingMutatedPaths = Array.isArray(storedDriftState.sessionMutatedPaths)
+        ? storedDriftState.sessionMutatedPaths
+            .map((p) => normalizeDigestRelPath(p, resolvedSessionRoot))
+            .filter(Boolean)
+        : [];
+      const mutatedSet = new Set(existingMutatedPaths);
+      if (finalStatus === 'COMMITTED' && Boolean(event.is_mutating) && !exemptCleanupDiff) {
+        const newlyMutated = extractMutatedPathsFromArgs(
+          eventArgs,
+          mutated_paths ?? mutatedPaths ?? [],
+          resolvedSessionRoot
+        );
+        for (const mp of newlyMutated) mutatedSet.add(mp);
+      } else if (Array.isArray(mutated_paths ?? mutatedPaths)) {
+        const extraMutated = extractMutatedPathsFromArgs(
+          null,
+          mutated_paths ?? mutatedPaths,
+          resolvedSessionRoot
+        );
+        for (const mp of extraMutated) mutatedSet.add(mp);
+      }
+      const nextMutatedPaths = [...mutatedSet];
+
+      const priorStall =
+        storedDriftState.mutationStall && typeof storedDriftState.mutationStall === 'object'
+          ? storedDriftState.mutationStall
+          : {
+              stalledStreak: 0,
+              bestPassedCases: null,
+              mutationsSinceLastEval: 0,
+              stalledHolds: 0
+            };
+      const shouldResetStall =
+        reset_mutation_stall === true || resetMutationStall === true;
+      const effectiveMaxStall =
+        max_stalled_mutations ??
+        maxStalledMutations ??
+        storedDriftState.maxStalledMutations ??
+        3;
+
+      let nextMutationStall;
+      if (shouldResetStall) {
+        nextMutationStall = {
+          stalledStreak: 0,
+          bestPassedCases: null,
+          mutationsSinceLastEval: 0,
+          stalledHolds: Number(priorStall.stalledHolds || 0)
+        };
+      } else {
+        const evalVerifSignal =
+          typeof effectiveVerificationPassed === 'boolean'
+            ? effectiveVerificationPassed
+            : creditedInlineVerify
+              ? true
+              : undefined;
+        const stallEval = evaluateMutationStallGuard({
+          priorState: priorStall,
+          isMutating: Boolean(event.is_mutating) && finalStatus === 'COMMITTED' && !exemptCleanupDiff,
+          passedCases: effectivePassedCases,
+          totalCases: effectiveTotalCases,
+          verificationPassed: evalVerifSignal,
+          maxStalledMutations: effectiveMaxStall
+        });
+        nextMutationStall = stallEval.nextState;
+      }
+
+      const nextDriftStateJson = JSON.stringify({
+        ...storedDriftState,
+        sessionMutatedPaths: nextMutatedPaths,
+        mutationStall: nextMutationStall
+      });
+
       const updateRes = db.prepare(
         "UPDATE grounded_events SET status = ?, result_preview = ?, updated_at_ms = ? WHERE event_id = ? AND session_id = ? AND status = 'STAGED'"
       ).run(finalStatus, preview, now, event.event_id, sessionId);
 
-      if (Number(updateRes?.changes || 0) === 1) {
-        const totalsRow = db.prepare(`
-          SELECT
-            COALESCE(SUM(CASE WHEN status = 'COMMITTED' AND is_mutating = 0 THEN 1 ELSE 0 END), 0) AS committed_reads,
-            COALESCE(SUM(CASE WHEN status = 'COMMITTED' AND is_mutating = 1 THEN 1 ELSE 0 END), 0) AS committed_mutations
-          FROM grounded_events
-          WHERE session_id = ?
-        `).get(sessionId);
-        const addTimeout = isTimeout ? 1 : 0;
-
-        db.prepare(`
-          UPDATE grounded_sessions
-          SET committed_reads = ?,
-              committed_mutations = ?,
-              timeouts_with_partial_stdout = timeouts_with_partial_stdout + ?,
-              pending_diffs_count = ?,
-              latest_verification_passed = ?,
-              drift_state_json = ?,
-              file_digests_json = COALESCE(?, file_digests_json),
-              updated_at_ms = ?
-          WHERE session_id = ?
-        `).run(
-          Number(totalsRow?.committed_reads || 0),
-          Number(totalsRow?.committed_mutations || 0),
-          addTimeout,
-          nextDiffs,
-          nextVerifyPassed,
-          nextDriftStateJson,
-          nextFileDigestsJson,
-          now,
-          sessionId
+      if (Number(updateRes?.changes || 0) !== 1) {
+        const persistedEvent = selectEventStmt.get(event.event_id, sessionId);
+        const persistedSession = selectSessionStmt.get(sessionId);
+        db.exec('COMMIT');
+        if (persistedEvent && persistedEvent.status === finalStatus) {
+          return okEnvelope(
+            'krusch_grounded_outcome',
+            `Event ${event.event_id} already recorded as ${finalStatus} (idempotent replay).`,
+            {
+              session_id: sessionId,
+              event_id: event.event_id,
+              status: finalStatus,
+              idempotent: true,
+              pending_diffs_count: Number(persistedSession?.pending_diffs_count || 0),
+              latest_verification_passed: Boolean(persistedSession?.latest_verification_passed),
+              committed_reads: Number(persistedSession?.committed_reads || 0),
+              committed_mutations: Number(persistedSession?.committed_mutations || 0)
+            }
+          );
+        }
+        return okEnvelope(
+          'krusch_grounded_outcome',
+          `Cannot transition event "${event.event_id}" because its state changed concurrently.`,
+          {
+            status: 'INVALID_EVENT_STATE',
+            session_id: sessionId,
+            event_id: event.event_id,
+            current_status: persistedEvent?.status || null
+          },
+          false
         );
       }
+
+      const totalsRow = db.prepare(`
+        SELECT
+          COALESCE(SUM(CASE WHEN status = 'COMMITTED' AND is_mutating = 0 THEN 1 ELSE 0 END), 0) AS committed_reads,
+          COALESCE(SUM(CASE WHEN status = 'COMMITTED' AND is_mutating = 1 THEN 1 ELSE 0 END), 0) AS committed_mutations
+        FROM grounded_events
+        WHERE session_id = ?
+      `).get(sessionId);
+      const addTimeout = isTimeout ? 1 : 0;
+
+      db.prepare(`
+        UPDATE grounded_sessions
+        SET committed_reads = ?,
+            committed_mutations = ?,
+            timeouts_with_partial_stdout = timeouts_with_partial_stdout + ?,
+            pending_diffs_count = ?,
+            latest_verification_passed = ?,
+            drift_state_json = ?,
+            file_digests_json = COALESCE(?, file_digests_json),
+            updated_at_ms = ?
+        WHERE session_id = ?
+      `).run(
+        Number(totalsRow?.committed_reads || 0),
+        Number(totalsRow?.committed_mutations || 0),
+        addTimeout,
+        nextDiffs,
+        nextVerifyPassed,
+        nextDriftStateJson,
+        nextFileDigestsJson,
+        now,
+        sessionId
+      );
       db.exec('COMMIT');
+
+      return okEnvelope('krusch_grounded_outcome', `Recorded ${finalStatus} for ${event.tool_name}.`, {
+        session_id: sessionId,
+        event_id: event.event_id,
+        status: finalStatus,
+        pending_diffs_count: nextDiffs,
+        latest_verification_passed: nextVerifyPassed,
+        mutation_stall: nextMutationStall,
+        session_mutated_paths: nextMutatedPaths,
+        timed_out: isTimeout,
+        preserved_stdout: isTimeout ? preview : undefined,
+        has_final_answer: false,
+        final_answer: null
+      });
     } catch (err) {
       try {
         db.exec('ROLLBACK');
@@ -3607,20 +3677,6 @@ export function createGroundedHarnessEngine({
       }
       throw err;
     }
-
-    return okEnvelope('krusch_grounded_outcome', `Recorded ${finalStatus} for ${event.tool_name}.`, {
-      session_id: sessionId,
-      event_id: event.event_id,
-      status: finalStatus,
-      pending_diffs_count: nextDiffs,
-      latest_verification_passed: nextVerifyPassed,
-      mutation_stall: nextMutationStall,
-      session_mutated_paths: nextMutatedPaths,
-      timed_out: isTimeout,
-      preserved_stdout: isTimeout ? preview : undefined,
-      has_final_answer: false,
-      final_answer: null
-    });
   }
 
   function verifyStop(params = {}) {
@@ -4116,6 +4172,7 @@ export {
   DEFAULT_EVOLVED_HARNESS_RULES,
   compileSafeRuleRegex,
   compileExecutableRules,
+  hasInlineVerifyAssertionEvidence,
   extractShellCommandsFromTrajectory,
   mineFailureTrajectories,
   verifyCandidateRulesOnTraces,
