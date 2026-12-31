@@ -2472,3 +2472,195 @@ test('Lens 4 R05 [Astra #1-#8, Carbon #1-#3]: line terminators, function/async A
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Lens 4 R06 [Astra #1-#6, Carbon #1-#3]: class field named class, async generic arrow guard, ternary return-type lookahead & O(N) perf, multiline as/satisfies, brick CJS ASI guard', async () => {
+  // Astra #1: class field named `class` followed by `static { ... }` and nested class decl + regex
+  const classFieldSrc = `class C { class\nstatic { 1\nclass X {} /'/.test(0); } }\nexport const ok = 1;`;
+  const classFieldImpure = classFieldSrc.replace('export const ok = 1;', 'export const env = process.env;');
+  assert.match(
+    maskStringAndTemplateBodies(stripJsCommentsPreservingLiterals(classFieldSrc)),
+    /\bexport const ok = 1/,
+    'class field named class must preserve following export in masking'
+  );
+  assert.equal(isWebStandardPureBrickSource(classFieldSrc), true);
+  assert.equal(isWebStandardPureBrickSource(classFieldImpure), false);
+  // Class expression inside class field initializer still enters class-expr frame
+  const classFieldExprSrc = `class C { x = class { static { 1\nclass X {} /'/.test(0); } } }\nexport const ok = 1;`;
+  assert.match(
+    maskStringAndTemplateBodies(stripJsCommentsPreservingLiterals(classFieldExprSrc)),
+    /\bexport const ok = 1/
+  );
+  assert.equal(isWebStandardPureBrickSource(classFieldExprSrc), true);
+  assert.equal(
+    isWebStandardPureBrickSource(classFieldExprSrc.replace('export const ok = 1;', 'export const env = process.env;')),
+    false
+  );
+  assert.deepEqual(
+    extractExportedDeclaratorNames(
+      `C = class { class\nstatic { 1\nclass X {} /[,;]/.test(0); } }, ok = 1;`,
+      0
+    ),
+    ['C', 'ok']
+  );
+
+  // Astra #2: async generic arrow detection requires confirmed (params)[: RT] =>
+  assert.deepEqual(
+    extractExportedDeclaratorNames(`cmp = async < 3, second = 5 > (4);`, 0),
+    ['cmp', 'second']
+  );
+  assert.deepEqual(
+    extractExportedDeclaratorNames(`f = async<string, number>, ok = 1;`, 0),
+    ['f', 'ok']
+  );
+  assert.deepEqual(
+    extractExportedDeclaratorNames(
+      `f = async <T, U = string>(a: T, b: U): Promise<Record<string, U>> => ({ x: b }), SECOND = 2;`,
+      0
+    ),
+    ['f', 'SECOND']
+  );
+
+  // Astra #3 & #4 / Carbon #1 & #2: ternary return-type lookahead & own-depth colon tracking
+  const ternaryCases = [
+    [`x = flag ? foo() : 1 < 2, second = 3 > 2 ? f => 1 : 0;`, ['x', 'second']],
+    [`x = flag ? foo({k:1}) : v => v\nconst y=2, hidden=3;`, ['x']],
+    [`x = cond ? ({ a: 1 }) : () => {}\nconst hidden = 1, leak = 2;`, ['x']],
+    [`x = cond ? ({ a: 1 }) : (b) => b\nconst hidden = 1, leak = 2;`, ['x']],
+    [`x = cond ? foo() : <T>(a: T) => a\nconst hidden = 1, leak = 2;`, ['x']],
+    [`x = cond ? (a) : async <T = number>(b: T) => b\nconst hidden = 1, leak = 2;`, ['x']],
+    [`x = cond ? (a) : (b: Array<number>) => b\nconst hidden = 1, leak = 2;`, ['x']],
+    [`x = cond ? (function(a: number) { return a; }) : (b: Array<string>) => b\nconst hidden = 1, leak = 2;`, ['x']],
+    [`x = cond ? ((a: number) => a) : (b: Array<string>) => b\nconst hidden = 1, leak = 2;`, ['x']],
+    [`pick = true\n  ? <T, U = string>(a:T,b:U): Record<string, U> => ({x:b})\n  : null, ok = 1;`, ['pick', 'ok']]
+  ];
+  for (const [src, expected] of ternaryCases) {
+    assert.deepEqual(extractExportedDeclaratorNames(src, 0), expected, `Failed ternary case: ${src}`);
+  }
+
+  // Astra #5: multiline TS `as`/`satisfies` assertion suppresses ASI stop on its type operand
+  assert.deepEqual(
+    extractExportedDeclaratorNames(`x = {a:1} as\nconst, y=2;`, 0),
+    ['x', 'y']
+  );
+  assert.deepEqual(
+    extractExportedDeclaratorNames(`x = {a:1} satisfies\nRecord<string, number>, y=2;`, 0),
+    ['x', 'y']
+  );
+  assert.deepEqual(
+    extractExportedDeclaratorNames(`x = {a:1}.as\nconst y=2, hidden=3;`, 0),
+    ['x']
+  );
+  assert.deepEqual(
+    extractExportedDeclaratorNames(`x = {a:1} as\nconst\nconst y=2, hidden=3;`, 0),
+    ['x']
+  );
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kruschstack-r06-lens4-'));
+  try {
+    const stack = createKruschStack({ workspaceRoot: tmpDir, ephemeral: true });
+
+    // Astra #1: Brick CJS transpilation with class field named `class` + static {} + nested class + regex
+    const classFieldSeal = await stack.brickExchange.sealBrick({
+      orgId: 'org-alpha',
+      authorId: 'alice',
+      blueprint: {
+        id: 'r06-class-field-class',
+        exportName: 'run',
+        inputSchema: { type: 'integer' },
+        outputSchema: { type: 'integer' }
+      },
+      source: `class C { class\nstatic { 1\nclass X {} /'/.test(0); } }\nexport const ok = 1;\nexport function run(n) { if (n === null) throw new Error('bad'); return ok + n + (C ? 0 : 1); }`,
+      positiveChecks: [{ name: 'ok', input: 41, expectedOutput: 42 }],
+      faultChecks: [{ name: 'flt', input: null, expectThrow: true }]
+    });
+    assert.equal(classFieldSeal.ok, true, JSON.stringify(classFieldSeal));
+
+    // Astra #6 & Carbon #3: Brick CJS initializer ASI guard (LF, U+2028, U+2029)
+    for (const [label, lt] of [['LF', '\n'], ['U+2028', '\u2028'], ['U+2029', '\u2029']]) {
+      const src = `export const v = 1${lt}const x = 2, hidden = 3;`;
+      const sealHidden = await stack.brickExchange.sealBrick({
+        orgId: 'org-alpha',
+        authorId: 'alice',
+        blueprint: {
+          id: `r06-asi-hidden-${label.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
+          exportName: 'hidden',
+          inputSchema: { type: 'object' },
+          outputSchema: { type: 'integer' }
+        },
+        source: src,
+        positiveChecks: [{ name: 'pos', input: {}, expectedOutput: 3 }],
+        faultChecks: [{ name: 'flt', input: null, expectThrow: true }]
+      });
+      assert.equal(sealHidden.ok, false, `hidden must NOT be exported across ${label}: ${JSON.stringify(sealHidden)}`);
+
+      const sealV = await stack.brickExchange.sealBrick({
+        orgId: 'org-alpha',
+        authorId: 'alice',
+        blueprint: {
+          id: `r06-asi-v-${label.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
+          exportName: 'check',
+          inputSchema: { type: 'integer' },
+          outputSchema: { type: 'integer' }
+        },
+        source: `${src}${lt}export function check(n) { if (n === null) throw new Error('bad'); return v + x + hidden + n; }`,
+        positiveChecks: [{ name: 'pos', input: 0, expectedOutput: 6 }],
+        faultChecks: [{ name: 'flt', input: null, expectThrow: true }]
+      });
+      assert.equal(sealV.ok, true, `v should remain exported with ${label}: ${JSON.stringify(sealV)}`);
+    }
+
+    // Multiline expressions with contextual identifier names must NOT truncate early
+    const sealTernaryCtx = await stack.brickExchange.sealBrick({
+      orgId: 'org-alpha',
+      authorId: 'alice',
+      blueprint: {
+        id: 'r06-ctx-ternary',
+        exportName: 'ok',
+        inputSchema: { type: 'integer' },
+        outputSchema: { type: 'integer' }
+      },
+      source: `const type = 10, other = 20;\nexport const x = true ?\ntype : other, ok = (n) => { if (n === null) throw new Error('bad'); return x + n; };`,
+      positiveChecks: [{ name: 'pos', input: 5, expectedOutput: 15 }],
+      faultChecks: [{ name: 'flt', input: null, expectThrow: true }]
+    });
+    assert.equal(sealTernaryCtx.ok, true, JSON.stringify(sealTernaryCtx));
+
+    const sealPlusCtx = await stack.brickExchange.sealBrick({
+      orgId: 'org-alpha',
+      authorId: 'alice',
+      blueprint: {
+        id: 'r06-ctx-plus',
+        exportName: 'ok',
+        inputSchema: { type: 'integer' },
+        outputSchema: { type: 'integer' }
+      },
+      source: `const type = 10;\nexport const x = 1 +\ntype, ok = (n) => { if (n === null) throw new Error('bad'); return x + n; };`,
+      positiveChecks: [{ name: 'pos', input: 5, expectedOutput: 16 }],
+      faultChecks: [{ name: 'flt', input: null, expectThrow: true }]
+    });
+    assert.equal(sealPlusCtx.ok, true, JSON.stringify(sealPlusCtx));
+
+    // Astra #4 & Carbon #2: 2,000 ternary lines MUST run in O(N) (<200ms)
+    const perfDir = path.join(tmpDir, 'many-ternaries');
+    fs.mkdirSync(perfDir, { recursive: true });
+    const ternaryPerfSrc = Array.from(
+      { length: 2000 },
+      (_, i) => `export const c${i} = flag ? foo() : 0`
+    ).join('\n');
+    fs.writeFileSync(path.join(perfDir, 'ternaries.js'), ternaryPerfSrc, 'utf8');
+
+    const t0 = performance.now();
+    const ternaryGraph = compileDirectoryToHydraGraph(perfDir);
+    const ternaryMs = performance.now() - t0;
+    assert.equal(ternaryGraph.ok, true);
+    const ternaryNode = ternaryGraph.data.nodes.find((n) => n.id === 'file:ternaries.js');
+    assert.equal(ternaryNode.symbols.length, 2000);
+    console.log(`[R06 perf] 2,000 ternary exports: HydraScope=${ternaryMs.toFixed(1)}ms`);
+    assert.ok(
+      ternaryMs < 200,
+      `HydraScope 2,000 ternary exports took ${ternaryMs.toFixed(1)}ms (expected O(N) < 200ms)`
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

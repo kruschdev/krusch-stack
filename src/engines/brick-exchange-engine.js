@@ -115,6 +115,26 @@ const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$/;
 
 const CONTROL_HEADER_KEYWORDS = new Set(['if', 'while', 'for', 'with', 'switch', 'catch']);
 const BLOCK_BODY_KEYWORDS = new Set(['try', 'finally', 'else', 'do', 'catch']);
+const TOP_LEVEL_ASI_STOP_KEYWORDS = new Set([
+  'export',
+  'import',
+  'const',
+  'let',
+  'var',
+  'function',
+  'class',
+  'return',
+  'if',
+  'for',
+  'while',
+  'switch',
+  'try',
+  'throw',
+  'type',
+  'interface',
+  'enum',
+  'declare'
+]);
 
 const REGEX_PRECEDING_KEYWORDS = new Set([
   'return',
@@ -722,61 +742,205 @@ function extractDeclaredBindingNames(code, startIdx) {
     return idx + 1;
   };
 
+  const skipWhitespaceAndCommentsWithNewline = (start) => {
+    let idx = start;
+    let sawNewline = false;
+    while (idx < len) {
+      const ch = code[idx];
+      if (ch === ' ' || ch === '\t' || ch === '\f' || ch === '\v' || isJsLineTerminator(ch)) {
+        if (isJsLineTerminator(ch)) sawNewline = true;
+        idx += 1;
+        continue;
+      }
+      if (ch === '/' && code[idx + 1] === '/') {
+        idx += 2;
+        while (idx < len && !isJsLineTerminator(code[idx])) idx += 1;
+        continue;
+      }
+      if (ch === '/' && code[idx + 1] === '*') {
+        idx += 2;
+        while (idx < len && !(code[idx] === '*' && code[idx + 1] === '/')) {
+          if (isJsLineTerminator(code[idx])) sawNewline = true;
+          idx += 1;
+        }
+        idx = Math.min(len, idx + 2);
+        continue;
+      }
+      break;
+    }
+    return { index: idx, sawNewline };
+  };
+
+  const startsAsyncFunctionOnSameLine = (afterIdx) => {
+    let q = afterIdx;
+    while (q < len) {
+      const ch = code[q];
+      if (isJsLineTerminator(ch)) return false;
+      if (ch === ' ' || ch === '\t' || ch === '\f' || ch === '\v') {
+        q += 1;
+        continue;
+      }
+      if (ch === '/' && code[q + 1] === '*') {
+        q += 2;
+        while (q < len && !(code[q] === '*' && code[q + 1] === '/')) {
+          if (isJsLineTerminator(code[q])) return false;
+          q += 1;
+        }
+        q = Math.min(len, q + 2);
+        continue;
+      }
+      break;
+    }
+    const nextId = readIdentifierAt(code, q);
+    return Boolean(nextId && nextId.name === 'function');
+  };
+
   const skipInitializer = (fromIdx, insidePattern) => {
     let p = fromIdx;
     let depth = 0;
+    let ternaryDepth = 0;
+    let prevTokenCanEndStmt = false;
+    let pendingTypeAssertion = false;
+    let afterDot = false;
     while (p < len) {
-      p = skipWhitespaceAndComments(code, p);
+      const ws = skipWhitespaceAndCommentsWithNewline(p);
+      p = ws.index;
+      const sawNewline = ws.sawNewline;
       if (p >= len) break;
       const ch = code[p];
+      const nx = p + 1 < len ? code[p + 1] : '';
       if (ch === "'" || ch === '"' || ch === '`') {
         p = skipLiteral(p);
+        prevTokenCanEndStmt = true;
+        pendingTypeAssertion = false;
+        afterDot = false;
         continue;
       }
       if (ch === '(' || ch === '{' || ch === '[') {
         depth += 1;
+        prevTokenCanEndStmt = false;
+        pendingTypeAssertion = false;
+        afterDot = false;
         p += 1;
         continue;
       }
       if (ch === ')' || ch === '}' || ch === ']') {
         if (depth === 0) return p;
         depth -= 1;
+        prevTokenCanEndStmt = true;
+        pendingTypeAssertion = false;
+        afterDot = false;
         p += 1;
         continue;
       }
       if (depth === 0 && (ch === ',' || (!insidePattern && ch === ';'))) {
         return p;
       }
-      if (depth === 0 && !insidePattern && isJsLineTerminator(ch)) {
-        const nextTok = skipWhitespaceAndComments(code, p + 1);
-        const nextWord = readIdentifierAt(code, nextTok);
+      if (isIdentStart(ch.charCodeAt(0))) {
+        const word = readIdentifierAt(code, p);
         if (
-          nextWord &&
-          [
-            'export',
-            'import',
-            'const',
-            'let',
-            'var',
-            'function',
-            'async',
-            'class',
-            'return',
-            'if',
-            'for',
-            'while',
-            'switch',
-            'try',
-            'throw',
-            'type',
-            'interface',
-            'enum',
-            'declare'
-          ].includes(nextWord.name)
+          depth === 0 &&
+          !insidePattern &&
+          ternaryDepth === 0 &&
+          !pendingTypeAssertion &&
+          !afterDot &&
+          prevTokenCanEndStmt &&
+          sawNewline &&
+          word &&
+          (TOP_LEVEL_ASI_STOP_KEYWORDS.has(word.name) ||
+            (word.name === 'async' && startsAsyncFunctionOnSameLine(word.end)))
         ) {
           return p;
         }
+        p = word ? word.end : p + 1;
+        if (word) {
+          if (!afterDot && prevTokenCanEndStmt && (word.name === 'as' || word.name === 'satisfies')) {
+            pendingTypeAssertion = true;
+            prevTokenCanEndStmt = false;
+          } else {
+            pendingTypeAssertion = false;
+            prevTokenCanEndStmt =
+              afterDot ||
+              !REGEX_PRECEDING_KEYWORDS.has(word.name) ||
+              word.name === 'return' ||
+              word.name === 'yield';
+          }
+        } else {
+          pendingTypeAssertion = false;
+          prevTokenCanEndStmt = true;
+        }
+        afterDot = false;
+        continue;
       }
+      if (ch >= '0' && ch <= '9') {
+        while (p < len && (isIdentPart(code.charCodeAt(p)) || code[p] === '.')) p += 1;
+        prevTokenCanEndStmt = true;
+        pendingTypeAssertion = false;
+        afterDot = false;
+        continue;
+      }
+      if ((ch === '+' && nx === '+') || (ch === '-' && nx === '-')) {
+        p += 2;
+        prevTokenCanEndStmt = true;
+        pendingTypeAssertion = false;
+        afterDot = false;
+        continue;
+      }
+      if (ch === '?' && nx === '.' && !(code[p + 2] >= '0' && code[p + 2] <= '9')) {
+        p += 2;
+        afterDot = true;
+        prevTokenCanEndStmt = false;
+        pendingTypeAssertion = false;
+        continue;
+      }
+      if (ch === '.') {
+        if (nx === '.' && code[p + 2] === '.') {
+          p += 3;
+          afterDot = false;
+          prevTokenCanEndStmt = false;
+          pendingTypeAssertion = false;
+          continue;
+        }
+        if (nx >= '0' && nx <= '9') {
+          p += 1;
+          while (p < len && (isIdentPart(code.charCodeAt(p)) || code[p] === '.')) p += 1;
+          afterDot = false;
+          prevTokenCanEndStmt = true;
+          pendingTypeAssertion = false;
+          continue;
+        }
+        p += 1;
+        afterDot = true;
+        prevTokenCanEndStmt = false;
+        pendingTypeAssertion = false;
+        continue;
+      }
+      if (ch === '?' && nx === '?') {
+        p += 2;
+        prevTokenCanEndStmt = false;
+        pendingTypeAssertion = false;
+        afterDot = false;
+        continue;
+      }
+      if (ch === '?' && depth === 0) {
+        ternaryDepth += 1;
+        prevTokenCanEndStmt = false;
+        pendingTypeAssertion = false;
+        afterDot = false;
+        p += 1;
+        continue;
+      }
+      if (ch === ':' && depth === 0) {
+        if (ternaryDepth > 0) ternaryDepth -= 1;
+        prevTokenCanEndStmt = false;
+        pendingTypeAssertion = false;
+        afterDot = false;
+        p += 1;
+        continue;
+      }
+      prevTokenCanEndStmt = false;
+      pendingTypeAssertion = false;
+      afterDot = false;
       p += 1;
     }
     return p;
@@ -1285,22 +1449,33 @@ function transpileBrickSourceToCjs(source) {
         canStartRegex = false;
         prevTokenCanEndStmt = false;
       } else if (word === 'class') {
-        const isDecl = stmtBoundary || (hadNewline && isInStmtFrame() && prevTokenCanEndStmt);
-        pendingControlKeyword = null;
-        pendingBlockBrace = false;
-        pendingDeclHeader = false;
-        pendingFuncExprHeader = false;
-        pendingFuncExprBrace = false;
-        classDeclStack.push({
-          braceDepth: braceStack.length,
-          parenDepth: parenStack.length,
-          bracketDepth,
-          templateDepth: templateBraceStack.length,
-          isDecl
-        });
-        stmtBoundary = false;
-        canStartRegex = false;
-        prevTokenCanEndStmt = false;
+        if (isInClassBody() && (stmtBoundary || (hadNewline && prevTokenCanEndStmt))) {
+          pendingControlKeyword = null;
+          pendingBlockBrace = false;
+          pendingDeclHeader = false;
+          pendingFuncExprHeader = false;
+          pendingFuncExprBrace = false;
+          stmtBoundary = false;
+          canStartRegex = false;
+          prevTokenCanEndStmt = true;
+        } else {
+          const isDecl = stmtBoundary || (hadNewline && isInStmtFrame() && prevTokenCanEndStmt);
+          pendingControlKeyword = null;
+          pendingBlockBrace = false;
+          pendingDeclHeader = false;
+          pendingFuncExprHeader = false;
+          pendingFuncExprBrace = false;
+          classDeclStack.push({
+            braceDepth: braceStack.length,
+            parenDepth: parenStack.length,
+            bracketDepth,
+            templateDepth: templateBraceStack.length,
+            isDecl
+          });
+          stmtBoundary = false;
+          canStartRegex = false;
+          prevTokenCanEndStmt = false;
+        }
       } else if (word === 'export' || word === 'default') {
         pendingControlKeyword = null;
         pendingBlockBrace = false;
