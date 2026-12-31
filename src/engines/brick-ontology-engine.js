@@ -1227,7 +1227,14 @@ export function normalizeBrickOntology(rawOntology = {}, options = {}) {
     });
   }
 
+  const rawOntologyVersion = rawOntology.version ?? blueprint.version;
+  const ontologyVersion =
+    typeof rawOntologyVersion === 'string' && rawOntologyVersion.trim()
+      ? rawOntologyVersion.trim()
+      : null;
+
   const ontology = deepFreezePlain({
+    ...(ontologyVersion ? { version: ontologyVersion } : {}),
     stacks: normalizedStacks,
     consumesPorts: consumesRes.ports,
     producesPorts: producesRes.ports,
@@ -1542,7 +1549,15 @@ export function inspectBrickOntology(options = {}) {
  * @param {unknown} rows
  * @returns {boolean}
  */
-function detectObjectHeaderUnitRow(rows) {
+function detectObjectHeaderUnitRow(
+  rows,
+  {
+    stringAllowedFields = [],
+    strictNumericFields = [],
+    hasTimeseriesPort = false,
+    hasExplicitHeaderMeta = false
+  } = {}
+) {
   if (!Array.isArray(rows) || rows.length < 2) {
     return false;
   }
@@ -1551,11 +1566,20 @@ function detectObjectHeaderUnitRow(rows) {
   if (!isPlainObject(row0) || !isPlainObject(row1)) {
     return false;
   }
-  let sawHeaderStringVsNumber = false;
+  const stringAllowedSet = new Set(stringAllowedFields);
+  const strictNumericSet = new Set(strictNumericFields);
+
+  let evidenceCount = 0;
+  let sawStrictNumericEvidence = false;
   for (const key of Object.keys(row0)) {
     if (FORBIDDEN_KEYS.has(key)) continue;
     const v0 = row0[key];
+    // Any numeric or boolean value in row0 proves it is a data row, not a header/units row
+    if ((typeof v0 === 'number' && Number.isFinite(v0)) || typeof v0 === 'boolean') {
+      return false;
+    }
     const v1 = row1[key];
+    if (stringAllowedSet.has(key)) continue;
     if (
       typeof v0 === 'string' &&
       v0.trim().length > 0 &&
@@ -1563,10 +1587,17 @@ function detectObjectHeaderUnitRow(rows) {
       typeof v1 === 'number' &&
       Number.isFinite(v1)
     ) {
-      sawHeaderStringVsNumber = true;
+      evidenceCount += 1;
+      if (strictNumericSet.has(key)) {
+        sawStrictNumericEvidence = true;
+      }
     }
   }
-  return sawHeaderStringVsNumber;
+  if (evidenceCount === 0) return false;
+  if (hasExplicitHeaderMeta || sawStrictNumericEvidence || hasTimeseriesPort) {
+    return true;
+  }
+  return evidenceCount >= 2;
 }
 
 function hasNonFiniteDeep(value, seen = new WeakSet()) {
@@ -2250,9 +2281,20 @@ export function composeCrossStackBricks(options = {}) {
     }
   }
 
-  // Determine temporal visibility and retirement status
+  // Determine temporal visibility and retirement status deterministically (date then ID)
+  const orderedSupersedesPairs = [...supersedesPairs].sort((a, b) => {
+    const aMs = parseTemporalMs(a.newer.validFrom) ?? parseTemporalMs(a.older.retiredAt) ?? 0;
+    const bMs = parseTemporalMs(b.newer.validFrom) ?? parseTemporalMs(b.older.retiredAt) ?? 0;
+    if (aMs !== bMs) return aMs - bMs;
+    const newerCmp =
+      a.newer.logicalId < b.newer.logicalId ? -1 : a.newer.logicalId > b.newer.logicalId ? 1 : 0;
+    if (newerCmp !== 0) return newerCmp;
+    return a.older.logicalId < b.older.logicalId ? -1 : a.older.logicalId > b.older.logicalId ? 1 : 0;
+  });
+
   const supersededByMap = new Map();
   const effectiveRetiredAtMap = new Map();
+  const activeSupersedesPairs = [];
 
   for (const b of parsedBricks) {
     if (b.retiredAt) {
@@ -2260,7 +2302,8 @@ export function composeCrossStackBricks(options = {}) {
     }
   }
 
-  for (const { newer, older } of supersedesPairs) {
+  for (const pair of orderedSupersedesPairs) {
+    const { newer, older } = pair;
     const newerValidFromMs = parseTemporalMs(newer.validFrom);
     const olderRetiredMs = parseTemporalMs(older.retiredAt);
     const effectiveSupersedeMs = newerValidFromMs ?? olderRetiredMs;
@@ -2269,6 +2312,7 @@ export function composeCrossStackBricks(options = {}) {
       continue;
     }
 
+    activeSupersedesPairs.push(pair);
     supersededByMap.set(older.logicalId, newer);
     if (!effectiveRetiredAtMap.has(older.logicalId) && newer.validFrom) {
       effectiveRetiredAtMap.set(older.logicalId, newer.validFrom);
@@ -2363,7 +2407,7 @@ export function composeCrossStackBricks(options = {}) {
     }
   }
 
-  for (const { newer, older } of supersedesPairs) {
+  for (const { newer, older } of activeSupersedesPairs) {
     addEdge('SUPERSEDES', newer.logicalId, older.logicalId, {
       retiredAt: effectiveRetiredAtMap.get(older.logicalId) || ''
     });
@@ -2435,10 +2479,10 @@ export function composeCrossStackBricks(options = {}) {
     });
   }
 
-  // 2-Hop Cross-Stack / Cross-Org Compositions
+  // 2-Hop Cross-Stack / Cross-Org Compositions (explicitly bounded to 2 hops)
   const compositions = [];
   const namespaceCollisions = [];
-  const boundedHops = Number.isInteger(maxHops) ? Math.max(1, Math.min(maxHops, 3)) : 2;
+  const boundedHops = Number.isInteger(maxHops) ? Math.max(1, Math.min(maxHops, 2)) : 2;
 
   if (boundedHops >= 2) {
     for (const brickA of stackEligible) {
@@ -2473,6 +2517,13 @@ export function composeCrossStackBricks(options = {}) {
         }
 
         if (sharedPorts.length === 0) continue;
+
+        // Every downstream input port must be satisfied by upstream outputs or available seed ports
+        const availableForB = [...brickA.producesPorts, ...effectiveSeedPorts];
+        const allDownstreamSatisfied = brickB.consumesPorts.every((consP) =>
+          availableForB.some((availP) => areOntologyPortsCompatible(availP, consP))
+        );
+        if (!allDownstreamSatisfied) continue;
 
         if (reqPorts.length > 0) {
           const combinedOutputs = [...brickA.producesPorts, ...brickB.producesPorts];
@@ -2554,12 +2605,30 @@ export function composeCrossStackBricks(options = {}) {
   );
 }
 
+function schemaAllowsString(desc) {
+  if (!isPlainObject(desc)) return false;
+  if (desc.type !== undefined) {
+    const types = Array.isArray(desc.type) ? desc.type : [desc.type];
+    if (types.includes('string')) return true;
+  }
+  for (const kw of ['anyOf', 'oneOf']) {
+    if (Array.isArray(desc[kw]) && desc[kw].some((sub) => schemaAllowsString(sub))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function classifySchemaNumericProps(props, consumesPorts = []) {
   const integerSet = new Set();
   const floatSet = new Set();
+  const stringAllowedSet = new Set();
 
   for (const [k, desc] of Object.entries(props)) {
     if (FORBIDDEN_KEYS.has(k) || !isPlainObject(desc)) continue;
+    if (schemaAllowsString(desc)) {
+      stringAllowedSet.add(k);
+    }
     const types = Array.isArray(desc.type) ? desc.type : [desc.type];
     if (types.includes('integer') && !types.includes('number')) {
       integerSet.add(k);
@@ -2574,7 +2643,12 @@ function classifySchemaNumericProps(props, consumesPorts = []) {
     const portDef = STACK_ONTOLOGY_PORTS[portKey];
     if (!portDef) continue;
     for (const [canonKey, fieldSpec] of Object.entries(portDef.canonicalFields)) {
-      if (FORBIDDEN_KEYS.has(canonKey) || integerSet.has(canonKey) || floatSet.has(canonKey)) {
+      if (
+        FORBIDDEN_KEYS.has(canonKey) ||
+        integerSet.has(canonKey) ||
+        floatSet.has(canonKey) ||
+        stringAllowedSet.has(canonKey)
+      ) {
         continue;
       }
       if (fieldSpec.type === 'integer') {
@@ -2587,10 +2661,15 @@ function classifySchemaNumericProps(props, consumesPorts = []) {
 
   const integerFields = [...integerSet];
   const floatFields = [...floatSet];
+  const stringAllowedFields = [...stringAllowedSet];
+  const numericFields = [...integerFields, ...floatFields];
+  const strictNumericFields = numericFields.filter((f) => !stringAllowedSet.has(f));
   return {
     integerFields,
     floatFields,
-    numericFields: [...integerFields, ...floatFields]
+    numericFields,
+    stringAllowedFields,
+    strictNumericFields
   };
 }
 
@@ -2764,13 +2843,14 @@ function inferFieldMappingForKeys(rawKeys, parsedBrick, explicitFieldMap = {}) {
       continue;
     }
 
+    // Preserve exact declared schema/expected properties before applying inferred aliases
+    if (expectedSet.has(key)) {
+      continue;
+    }
+
     const mapped = aliasMap.get(key.toLowerCase());
     if (mapped && mapped !== key) {
-      if (
-        expectedSet.size === 0 ||
-        expectedSet.has(mapped) ||
-        GLOBAL_FIELD_ALIAS_MAP.has(key.toLowerCase())
-      ) {
+      if (expectedSet.size === 0 || expectedSet.has(mapped)) {
         defineSafeProp(resolved, key, mapped);
       }
     }
@@ -2805,13 +2885,24 @@ function adaptRecordObject(
   const allowedSet = new Set(allowedKeys);
   const numericSet = new Set(numericFields);
 
-  // First pass: map aliased local keys to canonical keys (consuming raw alias keys)
+  // First pass: preserve exact declared schema properties before applying inferred aliases
+  for (const key of allowedKeys) {
+    if (Object.hasOwn(rawObj, key)) {
+      let val = rawObj[key];
+      if (coerceHeaderNumericRow && numericSet.has(key) && typeof val === 'string') {
+        const parsedNum = Number(val);
+        val = Number.isFinite(parsedNum) ? parsedNum : 0;
+      }
+      defineSafeProp(out, key, val);
+    }
+  }
+
+  // Second pass: map aliased local keys to canonical keys (never overwriting existing exact properties)
   for (const [localKey, canonicalKey] of Object.entries(fieldMap)) {
     if (FORBIDDEN_KEYS.has(localKey) || FORBIDDEN_KEYS.has(canonicalKey)) continue;
+    if (Object.hasOwn(out, canonicalKey)) continue;
     if (Object.hasOwn(rawObj, localKey)) {
-      // Direct canonical field on rawObj takes precedence over alias if both exist
-      const rawVal = Object.hasOwn(rawObj, canonicalKey) ? rawObj[canonicalKey] : rawObj[localKey];
-      let finalVal = rawVal;
+      let finalVal = rawObj[localKey];
       if (coerceHeaderNumericRow && numericSet.has(canonicalKey) && typeof finalVal === 'string') {
         const parsedNum = Number(finalVal);
         finalVal = Number.isFinite(parsedNum) ? parsedNum : 0;
@@ -2820,7 +2911,7 @@ function adaptRecordObject(
     }
   }
 
-  // Second pass: copy unmapped non-consumed keys (honoring additionalProperties: false)
+  // Third pass: copy unmapped non-consumed keys (honoring additionalProperties: false)
   for (const key of Object.keys(rawObj)) {
     if (FORBIDDEN_KEYS.has(key)) continue;
     if (Object.hasOwn(fieldMap, key)) continue; // Consumed raw alias key stripped!
@@ -2925,7 +3016,18 @@ function adaptSampleWithInferredRules(localSample, explicitFieldMap, parsedBrick
       parsedBrick,
       explicitFieldMap
     );
-    const hasObjectHeader = detectObjectHeaderUnitRow(localSample);
+    const headerDetectOpts = {
+      stringAllowedFields: schemaInfo.stringAllowedFields || [],
+      strictNumericFields: schemaInfo.strictNumericFields || [],
+      hasTimeseriesPort: parsedBrick.consumesPorts.some((p) => {
+        const parsedP = parsePortReference(p);
+        return (parsedP?.bareName || p) === 'timeseries_window';
+      }),
+      hasExplicitHeaderMeta:
+        Boolean(parsedBrick.timeSeriesContract?.hasHeaderRow) ||
+        Boolean(bindingOverrides?.skipHeaderRow)
+    };
+    const hasObjectHeader = detectObjectHeaderUnitRow(localSample, headerDetectOpts);
     const dropObjectHeaderRow = hasObjectHeader && !nativeSkipHeader;
     const sourceRows = dropObjectHeaderRow ? localSample.slice(1) : localSample;
 
@@ -2956,6 +3058,22 @@ function adaptSampleWithInferredRules(localSample, explicitFieldMap, parsedBrick
 
   // Case 3: Plain object (including nested `{ rows/points: [...] }` with 2D or 1D object header rows)
   if (isPlainObject(localSample)) {
+    const nestedHeaderDetectOpts = {
+      stringAllowedFields: schemaInfo.stringAllowedFields || [],
+      strictNumericFields: schemaInfo.strictNumericFields || [],
+      hasTimeseriesPort: parsedBrick.consumesPorts.some((p) => {
+        const parsedP = parsePortReference(p);
+        return (parsedP?.bareName || p) === 'timeseries_window';
+      }),
+      hasExplicitHeaderMeta:
+        Boolean(parsedBrick.timeSeriesContract?.hasHeaderRow) ||
+        Boolean(bindingOverrides?.skipHeaderRow)
+    };
+    const adaptedSeriesEntries = [];
+    let mergedSubFieldMap = {};
+    let anyDropObjectHeaderRow = false;
+    let firstHeaderColumns = [];
+
     for (const seriesKey of ['points', 'samples', 'window', 'rows']) {
       const nested = localSample[seriesKey];
       const is2dHeader =
@@ -2964,38 +3082,49 @@ function adaptSampleWithInferredRules(localSample, explicitFieldMap, parsedBrick
         Array.isArray(nested[0]) &&
         nested[0].length > 0 &&
         nested[0].every((cell) => typeof cell === 'string');
-      const is1dObjectHeader = detectObjectHeaderUnitRow(nested);
+      const is1dObjectHeader = detectObjectHeaderUnitRow(nested, nestedHeaderDetectOpts);
 
       if (is2dHeader || is1dObjectHeader) {
         const sub = adaptSampleWithInferredRules(nested, explicitFieldMap, parsedBrick, bindingOverrides);
-        const topFieldMap = {
-          ...sub.fieldMap,
-          ...inferFieldMappingForKeys(Object.keys(localSample), parsedBrick, explicitFieldMap)
-        };
-        const baseAdapted = adaptRecordObject(localSample, topFieldMap, {
-          schemaProperties: schemaInfo.properties,
-          additionalProperties: schemaInfo.additionalProperties,
-          numericFields: schemaInfo.numericFields
-        });
+        mergedSubFieldMap = { ...mergedSubFieldMap, ...sub.fieldMap };
+        anyDropObjectHeaderRow = anyDropObjectHeaderRow || Boolean(sub.dropObjectHeaderRow);
+        if (firstHeaderColumns.length === 0 && sub.headerColumns.length > 0) {
+          firstHeaderColumns = sub.headerColumns;
+        }
         const rowsArray = Array.isArray(sub.adaptedSample)
           ? sub.adaptedSample
           : sub.adaptedSample.points;
-        defineSafeProp(baseAdapted, seriesKey, rowsArray);
-        if (
-          !Object.hasOwn(baseAdapted, 'points') &&
-          (schemaInfo.additionalProperties !== false || Object.hasOwn(schemaInfo.properties, 'points'))
-        ) {
-          defineSafeProp(baseAdapted, 'points', rowsArray);
-        }
-        return {
-          fieldMap: topFieldMap,
-          hasHeaderRow: true,
-          dropObjectHeaderRow: sub.dropObjectHeaderRow,
-          headerColumns: sub.headerColumns,
-          adaptedSample: baseAdapted,
-          schemaInfo
-        };
+        adaptedSeriesEntries.push({ seriesKey, rowsArray });
       }
+    }
+
+    if (adaptedSeriesEntries.length > 0) {
+      const topFieldMap = {
+        ...mergedSubFieldMap,
+        ...inferFieldMappingForKeys(Object.keys(localSample), parsedBrick, explicitFieldMap)
+      };
+      const baseAdapted = adaptRecordObject(localSample, topFieldMap, {
+        schemaProperties: schemaInfo.properties,
+        additionalProperties: schemaInfo.additionalProperties,
+        numericFields: schemaInfo.numericFields
+      });
+      for (const { seriesKey, rowsArray } of adaptedSeriesEntries) {
+        defineSafeProp(baseAdapted, seriesKey, rowsArray);
+      }
+      if (
+        !Object.hasOwn(baseAdapted, 'points') &&
+        (schemaInfo.additionalProperties !== false || Object.hasOwn(schemaInfo.properties, 'points'))
+      ) {
+        defineSafeProp(baseAdapted, 'points', adaptedSeriesEntries[0].rowsArray);
+      }
+      return {
+        fieldMap: topFieldMap,
+        hasHeaderRow: true,
+        dropObjectHeaderRow: anyDropObjectHeaderRow,
+        headerColumns: firstHeaderColumns,
+        adaptedSample: baseAdapted,
+        schemaInfo
+      };
     }
 
     const resolvedFieldMap = inferFieldMappingForKeys(
@@ -3122,10 +3251,27 @@ function renderJsOrTsBindingSource({
     typeBlock.trimEnd(),
     `const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);`,
     `const ALLOWED_SCHEMA_KEYS = new Set(${JSON.stringify(allowedKeys)});`,
+    `const STRING_ALLOWED_KEYS = new Set(${JSON.stringify(schemaInfo.stringAllowedFields || [])});`,
+    `const STRICT_NUMERIC_KEYS = new Set(${JSON.stringify(schemaInfo.strictNumericFields || [])});`,
     `const INTEGER_HEADER_FIELDS = new Set(${JSON.stringify(schemaInfo.integerFields || [])});`,
     `const NUMERIC_HEADER_FIELDS = new Set(${JSON.stringify(schemaInfo.numericFields)});`,
+    `const HAS_TIMESERIES_PORT = ${
+      parsedBrick.consumesPorts.some((p) => {
+        const parsedP = parsePortReference(p);
+        return (parsedP?.bareName || p) === 'timeseries_window';
+      })
+        ? 'true'
+        : 'false'
+    };`,
+    `const HAS_EXPLICIT_HEADER_META = ${
+      parsedBrick.timeSeriesContract?.hasHeaderRow ||
+      (isPlainObject(resolvedBinding) && resolvedBinding.skipHeaderRow)
+        ? 'true'
+        : 'false'
+    };`,
     `const STRIP_UNKNOWN_KEYS = ${stripUnknown ? 'true' : 'false'};`,
     `const DROP_OBJECT_HEADER_ROW = ${dropObjectHeaderRow ? 'true' : 'false'};`,
+    `const SERIES_CONTAINER_KEYS = ['points', 'samples', 'window', 'rows'];`,
     `export const binding = Object.freeze(${JSON.stringify(resolvedBinding, null, 2)});`,
     `export const fieldMap = Object.freeze(${JSON.stringify(fieldMap, null, 2)});`,
     `export const FIELD_MAP = Object.freeze(${JSON.stringify(resolvedFieldMap, null, 2)});`,
@@ -3142,23 +3288,39 @@ function renderJsOrTsBindingSource({
     `  const r0 = rows[0];`,
     `  const r1 = rows[1];`,
     `  if (!r0 || typeof r0 !== 'object' || Array.isArray(r0) || !r1 || typeof r1 !== 'object' || Array.isArray(r1)) return false;`,
+    `  let evidenceCount = 0;`,
+    `  let sawStrictNumeric = false;`,
     `  for (const k of Object.keys(r0)) {`,
     `    if (FORBIDDEN_KEYS.has(k)) continue;`,
     `    const v0 = (r0${isTs ? ' as AnyRecord' : ''})[k];`,
+    `    if ((typeof v0 === 'number' && Number.isFinite(v0)) || typeof v0 === 'boolean') return false;`,
+    `    if (STRING_ALLOWED_KEYS.has(k)) continue;`,
     `    const v1 = (r1${isTs ? ' as AnyRecord' : ''})[k];`,
     `    if (typeof v0 === 'string' && v0.trim().length > 0 && !Number.isFinite(Number(v0)) && typeof v1 === 'number' && Number.isFinite(v1)) {`,
-    `      return true;`,
+    `      evidenceCount += 1;`,
+    `      if (STRICT_NUMERIC_KEYS.has(k)) sawStrictNumeric = true;`,
     `    }`,
     `  }`,
-    `  return false;`,
+    `  if (evidenceCount === 0) return false;`,
+    `  if (HAS_EXPLICIT_HEADER_META || sawStrictNumeric || HAS_TIMESERIES_PORT) return true;`,
+    `  return evidenceCount >= 2;`,
     `}`,
     ``,
     `function mapObjectFields(${isTs ? 'obj: AnyRecord, coerceHeaderNumeric = false' : 'obj, coerceHeaderNumeric = false'}) {`,
     `  const out${isTs ? ': AnyRecord' : ''} = {};`,
+    `  for (const key of ALLOWED_SCHEMA_KEYS) {`,
+    `    if (FORBIDDEN_KEYS.has(key) || !Object.hasOwn(obj, key)) continue;`,
+    `    let val = obj[key];`,
+    `    if (coerceHeaderNumeric && NUMERIC_HEADER_FIELDS.has(key) && typeof val === 'string') {`,
+    `      val = coerceNumericHeaderString(val, key);`,
+    `    }`,
+    `    Object.defineProperty(out, key, { value: val, enumerable: true, writable: true, configurable: true });`,
+    `  }`,
     `  for (const [localKey, canonical] of Object.entries(fieldMap)) {`,
     `    if (FORBIDDEN_KEYS.has(localKey) || FORBIDDEN_KEYS.has(canonical)) continue;`,
+    `    if (Object.hasOwn(out, canonical)) continue;`,
     `    if (Object.hasOwn(obj, localKey)) {`,
-    `      let val = Object.hasOwn(obj, canonical) ? obj[canonical] : obj[localKey];`,
+    `      let val = obj[localKey];`,
     `      if (coerceHeaderNumeric && NUMERIC_HEADER_FIELDS.has(canonical) && typeof val === 'string') {`,
     `        val = coerceNumericHeaderString(val, canonical);`,
     `      }`,
@@ -3177,12 +3339,12 @@ function renderJsOrTsBindingSource({
     `  return out;`,
     `}`,
     ``,
-    `export function adaptInput(${rawParamSig})${returnObjSig} {`,
-    `  if (Array.isArray(raw) && raw.length > 0 && Array.isArray(raw[0]) && raw[0].every((c) => typeof c === 'string')) {`,
-    `    const headers = raw[0].map((h) => h.trim());`,
+    `function adaptArrayRows(${isTs ? 'arr: unknown[]' : 'arr'}) {`,
+    `  if (arr.length > 0 && Array.isArray(arr[0]) && arr[0].length > 0 && arr[0].every((c) => typeof c === 'string')) {`,
+    `    const headers = arr[0].map((h) => h.trim());`,
     `    const mappedRows = [];`,
-    `    for (let r = 1; r < raw.length; r += 1) {`,
-    `      const row = raw[r];`,
+    `    for (let r = 1; r < arr.length; r += 1) {`,
+    `      const row = arr[r];`,
     `      if (!Array.isArray(row)) continue;`,
     `      const item${isTs ? ': AnyRecord' : ''} = {};`,
     `      for (let c = 0; c < headers.length; c += 1) {`,
@@ -3195,16 +3357,35 @@ function renderJsOrTsBindingSource({
     `      }`,
     `      mappedRows.push(item);`,
     `    }`,
-    `    return ${expectsPointsWrapper ? '{ points: mappedRows }' : 'mappedRows'};`,
+    `    return { adapted: true, rows: mappedRows };`,
     `  }`,
+    `  const objHeader = isObjectHeaderUnitRow(arr);`,
+    `  const slice = objHeader && DROP_OBJECT_HEADER_ROW ? arr.slice(1) : arr;`,
+    `  const mapped = slice.map((item, idx) => (item && typeof item === 'object' && !Array.isArray(item) ? mapObjectFields(item${isTs ? ' as AnyRecord' : ''}, objHeader && !DROP_OBJECT_HEADER_ROW && idx === 0) : item));`,
+    `  return { adapted: objHeader, rows: mapped };`,
+    `}`,
+    ``,
+    `export function adaptInput(${rawParamSig})${returnObjSig} {`,
     `  if (Array.isArray(raw)) {`,
-    `    const objHeader = isObjectHeaderUnitRow(raw);`,
-    `    const slice = objHeader && DROP_OBJECT_HEADER_ROW ? raw.slice(1) : raw;`,
-    `    const mapped = slice.map((item, idx) => (item && typeof item === 'object' && !Array.isArray(item) ? mapObjectFields(item${isTs ? ' as AnyRecord' : ''}, objHeader && !DROP_OBJECT_HEADER_ROW && idx === 0) : item));`,
-    `    return ${expectsPointsWrapper ? '{ points: mapped }' : 'mapped'};`,
+    `    const res = adaptArrayRows(raw);`,
+    `    return ${expectsPointsWrapper ? '{ points: res.rows }' : 'res.rows'};`,
     `  }`,
     `  if (raw && typeof raw === 'object') {`,
-    `    return mapObjectFields(raw${isTs ? ' as AnyRecord' : ''});`,
+    `    const rec = raw${isTs ? ' as AnyRecord' : ''};`,
+    `    const out = mapObjectFields(rec);`,
+    `    let firstAdaptedRows = null;`,
+    `    for (const seriesKey of SERIES_CONTAINER_KEYS) {`,
+    `      if (!Object.hasOwn(rec, seriesKey) || !Array.isArray(rec[seriesKey])) continue;`,
+    `      const sub = adaptArrayRows(rec[seriesKey]${isTs ? ' as unknown[]' : ''});`,
+    `      if (sub.adapted) {`,
+    `        Object.defineProperty(out, seriesKey, { value: sub.rows, enumerable: true, writable: true, configurable: true });`,
+    `        if (firstAdaptedRows === null) firstAdaptedRows = sub.rows;`,
+    `      }`,
+    `    }`,
+    `    if (firstAdaptedRows !== null && !Object.hasOwn(out, 'points') && (!STRIP_UNKNOWN_KEYS || ALLOWED_SCHEMA_KEYS.has('points'))) {`,
+    `      Object.defineProperty(out, 'points', { value: firstAdaptedRows, enumerable: true, writable: true, configurable: true });`,
+    `    }`,
+    `    return out;`,
     `  }`,
     `  return raw;`,
     `}`,
@@ -3271,11 +3452,26 @@ function renderPythonBindingAdapterSource({
     `SOURCE_HASH: str = ${toPythonLiteral(parsedBrick.sourceHash)}`,
     `FORBIDDEN_KEYS: frozenset[str] = frozenset({"__proto__", "constructor", "prototype"})`,
     `ALLOWED_SCHEMA_KEYS: frozenset[str] = frozenset(${toPythonLiteral(allowedKeys)})`,
+    `STRING_ALLOWED_KEYS: frozenset[str] = frozenset(${toPythonLiteral(schemaInfo.stringAllowedFields || [])})`,
+    `STRICT_NUMERIC_KEYS: frozenset[str] = frozenset(${toPythonLiteral(schemaInfo.strictNumericFields || [])})`,
     `INTEGER_HEADER_FIELDS: frozenset[str] = frozenset(${toPythonLiteral(integerFields)})`,
     `FLOAT_HEADER_FIELDS: frozenset[str] = frozenset(${toPythonLiteral(floatFields)})`,
     `NUMERIC_HEADER_FIELDS: frozenset[str] = frozenset(${toPythonLiteral(schemaInfo.numericFields)})`,
+    `HAS_TIMESERIES_PORT: bool = ${toPythonLiteral(
+      parsedBrick.consumesPorts.some((p) => {
+        const parsedP = parsePortReference(p);
+        return (parsedP?.bareName || p) === 'timeseries_window';
+      })
+    )}`,
+    `HAS_EXPLICIT_HEADER_META: bool = ${toPythonLiteral(
+      Boolean(
+        parsedBrick.timeSeriesContract?.hasHeaderRow ||
+          (isPlainObject(resolvedBinding) && resolvedBinding.skipHeaderRow)
+      )
+    )}`,
     `STRIP_UNKNOWN_KEYS: bool = ${toPythonLiteral(stripUnknown)}`,
     `DROP_OBJECT_HEADER_ROW: bool = ${toPythonLiteral(Boolean(dropObjectHeaderRow))}`,
+    `SERIES_CONTAINER_KEYS: tuple[str, ...] = ("points", "samples", "window", "rows")`,
     `BINDING_CONFIG: dict[str, Any] = ${toPythonLiteral(resolvedBinding)}`,
     `FIELD_MAP: dict[str, str] = ${toPythonLiteral(fieldMap)}`,
     `RESOLVED_FIELD_MAP: dict[str, str] = ${toPythonLiteral(resolvedFieldMap)}`,
@@ -3306,27 +3502,51 @@ function renderPythonBindingAdapterSource({
     `    if len(rows) < 2 or not isinstance(rows[0], Mapping) or not isinstance(rows[1], Mapping):`,
     `        return False`,
     `    r0, r1 = rows[0], rows[1]`,
+    `    evidence_count = 0`,
+    `    saw_strict_numeric = False`,
     `    for key, v0 in r0.items():`,
     `        if not isinstance(key, str) or key in FORBIDDEN_KEYS:`,
     `            continue`,
+    `        if isinstance(v0, bool) or (isinstance(v0, (int, float)) and math.isfinite(v0)):`,
+    `            return False`,
+    `        if key in STRING_ALLOWED_KEYS:`,
+    `            continue`,
     `        v1 = r1.get(key)`,
     `        if isinstance(v0, str) and v0.strip() and isinstance(v1, (int, float)) and not isinstance(v1, bool):`,
+    `            is_non_numeric = False`,
     `            try:`,
     `                parsed_v0 = float(v0)`,
     `                if not math.isfinite(parsed_v0):`,
-    `                    return True`,
+    `                    is_non_numeric = True`,
     `            except ValueError:`,
-    `                return True`,
-    `    return False`,
+    `                is_non_numeric = True`,
+    `            if is_non_numeric:`,
+    `                evidence_count += 1`,
+    `                if key in STRICT_NUMERIC_KEYS:`,
+    `                    saw_strict_numeric = True`,
+    `    if evidence_count == 0:`,
+    `        return False`,
+    `    if HAS_EXPLICIT_HEADER_META or saw_strict_numeric or HAS_TIMESERIES_PORT:`,
+    `        return True`,
+    `    return evidence_count >= 2`,
     ``,
     ``,
     `def _map_record(record: Mapping[str, Any], coerce_header_numeric: bool = False) -> dict[str, Any]:`,
     `    out: dict[str, Any] = {}`,
+    `    for key in ALLOWED_SCHEMA_KEYS:`,
+    `        if key in FORBIDDEN_KEYS or key not in record:`,
+    `            continue`,
+    `        val = record[key]`,
+    `        if coerce_header_numeric and key in NUMERIC_HEADER_FIELDS and isinstance(val, str):`,
+    `            val = _coerce_header_numeric_str(val, key)`,
+    `        elif isinstance(val, float) and not math.isfinite(val):`,
+    `            val = 0`,
+    `        out[key] = val`,
     `    for local_key, canonical in FIELD_MAP.items():`,
-    `        if local_key in FORBIDDEN_KEYS or canonical in FORBIDDEN_KEYS:`,
+    `        if local_key in FORBIDDEN_KEYS or canonical in FORBIDDEN_KEYS or canonical in out:`,
     `            continue`,
     `        if local_key in record:`,
-    `            val = record[canonical] if canonical in record else record[local_key]`,
+    `            val = record[local_key]`,
     `            if coerce_header_numeric and canonical in NUMERIC_HEADER_FIELDS and isinstance(val, str):`,
     `                val = _coerce_header_numeric_str(val, canonical)`,
     `            elif isinstance(val, float) and not math.isfinite(val):`,
@@ -3345,11 +3565,11 @@ function renderPythonBindingAdapterSource({
     `    return out`,
     ``,
     ``,
-    `def adapt_input(raw: Any) -> Any:`,
+    `def _adapt_array_rows(raw: list[Any]) -> tuple[bool, list[Any]]:`,
     `    if (`,
-    `        isinstance(raw, list)`,
-    `        and len(raw) > 0`,
+    `        len(raw) > 0`,
     `        and isinstance(raw[0], list)`,
+    `        and len(raw[0]) > 0`,
     `        and all(isinstance(cell, str) for cell in raw[0])`,
     `    ):`,
     `        headers = [cell.strip() for cell in raw[0]]`,
@@ -3368,19 +3588,36 @@ function renderPythonBindingAdapterSource({
     `                        cell_val = 0`,
     `                    item[canonical] = cell_val`,
     `            mapped_rows.append(item)`,
-    `        return ${expectsPointsWrapper ? '{"points": mapped_rows}' : 'mapped_rows'}`,
+    `        return True, mapped_rows`,
+    `    obj_header = _is_object_header_unit_row(raw)`,
+    `    rows = raw[1:] if (obj_header and DROP_OBJECT_HEADER_ROW) else raw`,
+    `    mapped = [`,
+    `        _map_record(item, coerce_header_numeric=(obj_header and not DROP_OBJECT_HEADER_ROW and idx == 0))`,
+    `        if isinstance(item, Mapping)`,
+    `        else item`,
+    `        for idx, item in enumerate(rows)`,
+    `    ]`,
+    `    return obj_header, mapped`,
+    ``,
+    ``,
+    `def adapt_input(raw: Any) -> Any:`,
     `    if isinstance(raw, list):`,
-    `        obj_header = _is_object_header_unit_row(raw)`,
-    `        rows = raw[1:] if (obj_header and DROP_OBJECT_HEADER_ROW) else raw`,
-    `        mapped = [`,
-    `            _map_record(item, coerce_header_numeric=(obj_header and not DROP_OBJECT_HEADER_ROW and idx == 0))`,
-    `            if isinstance(item, Mapping)`,
-    `            else item`,
-    `            for idx, item in enumerate(rows)`,
-    `        ]`,
+    `        _, mapped = _adapt_array_rows(raw)`,
     `        return ${expectsPointsWrapper ? '{"points": mapped}' : 'mapped'}`,
     `    if isinstance(raw, Mapping):`,
-    `        return _map_record(raw)`,
+    `        out = _map_record(raw)`,
+    `        first_adapted_rows: list[Any] | None = None`,
+    `        for series_key in SERIES_CONTAINER_KEYS:`,
+    `            nested = raw.get(series_key)`,
+    `            if isinstance(nested, list):`,
+    `                did_adapt, rows = _adapt_array_rows(nested)`,
+    `                if did_adapt:`,
+    `                    out[series_key] = rows`,
+    `                    if first_adapted_rows is None:`,
+    `                        first_adapted_rows = rows`,
+    `        if first_adapted_rows is not None and "points" not in out and (not STRIP_UNKNOWN_KEYS or "points" in ALLOWED_SCHEMA_KEYS):`,
+    `            out["points"] = first_adapted_rows`,
+    `        return out`,
     `    return raw`,
     ``,
     ``,

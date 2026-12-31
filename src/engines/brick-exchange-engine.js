@@ -37,7 +37,8 @@ import {
   stripJsCommentsPreservingLiterals,
   maskStringAndTemplateBodies,
   hasRuntimeIdentifierReference,
-  stripTypeOnlyImportExport
+  stripTypeOnlyImportExport,
+  extractExportedDeclaratorNames
 } from './shared/js-code-scanner.js';
 import {
   BRICK_EXCHANGE_SCHEMA_SQL,
@@ -47,6 +48,7 @@ import {
   LINEAGE_STANDARD,
   canonicalJsonResult,
   computeCanonicalHash,
+  computeCanonicalJsonHash,
   extractContractShape,
   computeBrickMetadataHash,
   derivePublicKeyId,
@@ -108,7 +110,8 @@ const DEFAULT_GRANT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const BRICK_ID_RE = /^[a-z0-9][a-z0-9-_]{1,63}$/;
 const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$/;
 
-const CONTROL_HEADER_KEYWORDS = new Set(['if', 'while', 'for', 'with']);
+const CONTROL_HEADER_KEYWORDS = new Set(['if', 'while', 'for', 'with', 'switch', 'catch']);
+const BLOCK_BODY_KEYWORDS = new Set(['try', 'finally', 'else', 'do', 'catch']);
 
 const REGEX_PRECEDING_KEYWORDS = new Set([
   'return',
@@ -233,7 +236,8 @@ process.stdin.on('data', (chunk) => {
   if (totalBytes > maxBytes) {
     writeResultAndExit({
       ok: false,
-      code: 'SANDBOX_EXECUTION_ERROR',
+      code: 'SANDBOX_INFRA_ERROR',
+      brickThrown: false,
       message: 'Sandbox stdin payload exceeded limit'
     });
     return;
@@ -249,7 +253,8 @@ process.stdin.on('end', async () => {
   } catch {
     writeResultAndExit({
       ok: false,
-      code: 'SANDBOX_EXECUTION_ERROR',
+      code: 'SANDBOX_INFRA_ERROR',
+      brickThrown: false,
       message: 'Malformed sandbox request payload'
     });
     return;
@@ -340,7 +345,7 @@ process.stdin.on('end', async () => {
     const code = (err && err.code === 'ERR_SCRIPT_EXECUTION_TIMEOUT') || /Script execution timed out/i.test(msg)
       ? 'SANDBOX_TIMEOUT'
       : 'SANDBOX_EXECUTION_ERROR';
-    writeResultAndExit({ ok: false, code, message: msg });
+    writeResultAndExit({ ok: false, code, brickThrown: code !== 'SANDBOX_TIMEOUT', message: msg });
   }
 });
 `;
@@ -501,34 +506,42 @@ function scanBrickSourceSafety(source) {
     );
   };
 
-  for (const targetCode of [typeStrippedCommentCode, runtimeCode]) {
-    for (const m of targetCode.matchAll(/\bimport\s+(?!type\b)[\s\S]*?\bfrom\s*(['"`])((?:\\.|(?!\1)[\s\S])*)\1/g)) {
-      checkSpecifier(m[2], 'import');
+  const codeOnly = maskStringAndTemplateBodies(runtimeCode);
+  const rawCodeOnly = maskStringAndTemplateBodies(typeStrippedCommentCode);
+
+  const sliceSpec = (originalStr, matchObj, groupIdx) => {
+    const span = matchObj?.indices?.[groupIdx];
+    return span ? originalStr.slice(span[0], span[1]) : matchObj[groupIdx];
+  };
+
+  for (const [originalCode, maskedCode] of [
+    [typeStrippedCommentCode, rawCodeOnly],
+    [runtimeCode, codeOnly]
+  ]) {
+    for (const m of maskedCode.matchAll(/\bimport\s+(?!type\b)[^;]*?\bfrom\s*(['"`])((?:\\.|(?!\1)[\s\S])*)\1/gd)) {
+      checkSpecifier(sliceSpec(originalCode, m, 2), 'import');
     }
-    for (const m of targetCode.matchAll(/\bimport\s*(['"`])((?:\\.|(?!\1)[\s\S])*)\1/g)) {
-      checkSpecifier(m[2], 'import');
+    for (const m of maskedCode.matchAll(/\bimport\s*(['"`])((?:\\.|(?!\1)[\s\S])*)\1/gd)) {
+      checkSpecifier(sliceSpec(originalCode, m, 2), 'import');
     }
-    for (const m of targetCode.matchAll(
-      /\bexport\s+(?!type\b)(?:\*(?:\s+as\s+[A-Za-z_$][A-Za-z0-9_$]*)?|\{[\s\S]*?\})\s*from\s*(['"`])((?:\\.|(?!\1)[\s\S])*)\1/g
+    for (const m of maskedCode.matchAll(
+      /\bexport\s+(?!type\b)(?:\*(?:\s+as\s+[A-Za-z_$][A-Za-z0-9_$]*)?|\{[^;]*?\})\s*from\s*(['"`])((?:\\.|(?!\1)[\s\S])*)\1/gd
     )) {
-      checkSpecifier(m[2], 're-export');
+      checkSpecifier(sliceSpec(originalCode, m, 2), 're-export');
     }
-    for (const m of targetCode.matchAll(
-      /(?<!(?:\.\s*|\?\.\s*|function\s+))\bimport\s*\(\s*(?:(['"`])((?:\\.|(?!\1)(?!\$\{)[\s\S])*)\1\s*\))?/g
+    for (const m of maskedCode.matchAll(
+      /(?<!(?:\.\s*|\?\.\s*|function\s+))\bimport\s*\(\s*(?:(['"`])((?:\\.|(?!\1)(?!\$\{)[\s\S])*)\1\s*\))?/gd
     )) {
-      if (m[2] !== undefined) checkSpecifier(m[2], 'dynamic import()');
+      if (m[2] !== undefined) checkSpecifier(sliceSpec(originalCode, m, 2), 'dynamic import()');
       else pushFinding('AMBIENT_IMPORT_FORBIDDEN', 'Computed dynamic import() expression is forbidden in sealed bricks');
     }
-    for (const m of targetCode.matchAll(
-      /(?<!(?:\.\s*|\?\.\s*|function\s+))\brequire\s*\(\s*(?:(['"`])((?:\\.|(?!\1)[\s\S])*)\1\s*\))?/g
+    for (const m of maskedCode.matchAll(
+      /(?<!(?:\.\s*|\?\.\s*|function\s+))\brequire\s*\(\s*(?:(['"`])((?:\\.|(?!\1)[\s\S])*)\1\s*\))?/gd
     )) {
-      if (m[2] !== undefined) checkSpecifier(m[2], 'require()');
+      if (m[2] !== undefined) checkSpecifier(sliceSpec(originalCode, m, 2), 'require()');
       else pushFinding('AMBIENT_IMPORT_FORBIDDEN', 'Dynamic require() call is forbidden in sealed bricks');
     }
   }
-
-  const codeOnly = maskStringAndTemplateBodies(runtimeCode);
-  const rawCodeOnly = maskStringAndTemplateBodies(typeStrippedCommentCode);
 
   if (
     /\bcreateRequire\b/.test(codeOnly) ||
@@ -847,6 +860,11 @@ function transpileBrickSourceToCjs(source) {
   let braceDepth = 0;
   let parenDepth = 0;
   let bracketDepth = 0;
+  let stmtBoundary = true;
+  let pendingBlockBrace = false;
+  let pendingDeclHeader = false;
+  let pendingClassDecl = false;
+  const braceStack = [];
   const parenStack = [];
   const templateBraceStack = [];
 
@@ -886,14 +904,22 @@ function transpileBrickSourceToCjs(source) {
       canStartRegex = false;
       afterPropertyDot = false;
       pendingControlKeyword = null;
+      pendingBlockBrace = false;
+      pendingDeclHeader = false;
+      pendingClassDecl = false;
+      stmtBoundary = false;
       continue;
     }
     if (ch === '`') {
       afterPropertyDot = false;
       pendingControlKeyword = null;
+      pendingBlockBrace = false;
+      pendingDeclHeader = false;
+      pendingClassDecl = false;
       const prevLen = templateBraceStack.length;
       i = consumeTemplateBody(code, i + 1, [], templateBraceStack, braceDepth);
       canStartRegex = templateBraceStack.length > prevLen;
+      stmtBoundary = false;
       continue;
     }
     if (
@@ -904,9 +930,13 @@ function transpileBrickSourceToCjs(source) {
       templateBraceStack.pop();
       afterPropertyDot = false;
       pendingControlKeyword = null;
+      pendingBlockBrace = false;
+      pendingDeclHeader = false;
+      pendingClassDecl = false;
       const prevLen = templateBraceStack.length;
       i = consumeTemplateBody(code, i + 1, [], templateBraceStack, braceDepth);
       canStartRegex = templateBraceStack.length > prevLen;
+      stmtBoundary = false;
       continue;
     }
     if (ch === '/' && canStartRegex && next !== '/' && next !== '*') {
@@ -932,6 +962,10 @@ function transpileBrickSourceToCjs(source) {
       canStartRegex = false;
       afterPropertyDot = false;
       pendingControlKeyword = null;
+      pendingBlockBrace = false;
+      pendingDeclHeader = false;
+      pendingClassDecl = false;
+      stmtBoundary = false;
       continue;
     }
 
@@ -1058,15 +1092,57 @@ function transpileBrickSourceToCjs(source) {
       if (afterPropertyDot) {
         afterPropertyDot = false;
         pendingControlKeyword = null;
+        pendingBlockBrace = false;
+        pendingDeclHeader = false;
+        pendingClassDecl = false;
+        stmtBoundary = false;
         canStartRegex = false;
       } else if (word === 'await' && pendingControlKeyword === 'for') {
         pendingControlKeyword = 'for-await';
+        pendingBlockBrace = false;
         canStartRegex = true;
       } else if (CONTROL_HEADER_KEYWORDS.has(word)) {
         pendingControlKeyword = word;
+        pendingBlockBrace = BLOCK_BODY_KEYWORDS.has(word);
+        pendingDeclHeader = false;
+        pendingClassDecl = false;
+        stmtBoundary = false;
+        canStartRegex = false;
+      } else if (BLOCK_BODY_KEYWORDS.has(word)) {
+        pendingControlKeyword = null;
+        pendingBlockBrace = true;
+        pendingDeclHeader = false;
+        pendingClassDecl = false;
+        stmtBoundary = word === 'else' || word === 'do';
+        canStartRegex = word === 'else' || word === 'do';
+      } else if (word === 'function' && stmtBoundary) {
+        pendingControlKeyword = null;
+        pendingBlockBrace = false;
+        pendingDeclHeader = true;
+        pendingClassDecl = false;
+        stmtBoundary = false;
+        canStartRegex = false;
+      } else if (word === 'class' && stmtBoundary) {
+        pendingControlKeyword = null;
+        pendingBlockBrace = false;
+        pendingDeclHeader = false;
+        pendingClassDecl = true;
+        stmtBoundary = false;
+        canStartRegex = false;
+      } else if (pendingDeclHeader || pendingClassDecl) {
+        pendingControlKeyword = null;
+        pendingBlockBrace = false;
+        stmtBoundary = false;
+        canStartRegex = false;
+      } else if (word === 'export' || word === 'default' || word === 'async') {
+        pendingControlKeyword = null;
+        pendingBlockBrace = false;
+        stmtBoundary = stmtBoundary || word === 'export';
         canStartRegex = false;
       } else {
         pendingControlKeyword = null;
+        pendingBlockBrace = false;
+        stmtBoundary = false;
         canStartRegex = REGEX_PRECEDING_KEYWORDS.has(word);
       }
       continue;
@@ -1077,6 +1153,10 @@ function transpileBrickSourceToCjs(source) {
       canStartRegex = false;
       afterPropertyDot = false;
       pendingControlKeyword = null;
+      pendingBlockBrace = false;
+      pendingDeclHeader = false;
+      pendingClassDecl = false;
+      stmtBoundary = false;
       continue;
     }
 
@@ -1085,6 +1165,10 @@ function transpileBrickSourceToCjs(source) {
       afterPropertyDot = true;
       canStartRegex = false;
       pendingControlKeyword = null;
+      pendingBlockBrace = false;
+      pendingDeclHeader = false;
+      pendingClassDecl = false;
+      stmtBoundary = false;
       continue;
     }
 
@@ -1094,6 +1178,10 @@ function transpileBrickSourceToCjs(source) {
         afterPropertyDot = false;
         canStartRegex = true;
         pendingControlKeyword = null;
+        pendingBlockBrace = false;
+        pendingDeclHeader = false;
+        pendingClassDecl = false;
+        stmtBoundary = false;
         continue;
       }
       if (next >= '0' && next <= '9') {
@@ -1102,12 +1190,20 @@ function transpileBrickSourceToCjs(source) {
         afterPropertyDot = false;
         canStartRegex = false;
         pendingControlKeyword = null;
+        pendingBlockBrace = false;
+        pendingDeclHeader = false;
+        pendingClassDecl = false;
+        stmtBoundary = false;
         continue;
       }
       i += 1;
       afterPropertyDot = true;
       canStartRegex = false;
       pendingControlKeyword = null;
+      pendingBlockBrace = false;
+      pendingDeclHeader = false;
+      pendingClassDecl = false;
+      stmtBoundary = false;
       continue;
     }
 
@@ -1115,8 +1211,17 @@ function transpileBrickSourceToCjs(source) {
 
     if (ch === '(') {
       parenDepth += 1;
-      parenStack.push(pendingControlKeyword !== null ? 'control-header' : 'expr');
+      const frameKind =
+        pendingControlKeyword !== null
+          ? 'control-header'
+          : pendingDeclHeader
+            ? 'decl-header'
+            : 'expr';
+      parenStack.push(frameKind);
       pendingControlKeyword = null;
+      pendingDeclHeader = false;
+      pendingBlockBrace = false;
+      stmtBoundary = false;
       canStartRegex = true;
       i += 1;
       continue;
@@ -1127,29 +1232,80 @@ function transpileBrickSourceToCjs(source) {
     if (ch === ')') {
       parenDepth = Math.max(0, parenDepth - 1);
       const frame = parenStack.length > 0 ? parenStack.pop() : 'expr';
-      canStartRegex = frame === 'control-header';
+      if (frame === 'control-header') {
+        canStartRegex = true;
+        pendingBlockBrace = true;
+        stmtBoundary = true;
+      } else if (frame === 'decl-header') {
+        canStartRegex = false;
+        pendingBlockBrace = true;
+        stmtBoundary = false;
+      } else {
+        canStartRegex = false;
+        pendingBlockBrace = false;
+        stmtBoundary = false;
+      }
       i += 1;
       continue;
     }
 
     if (ch === '{') {
+      const isBlockBrace = pendingBlockBrace || pendingClassDecl || stmtBoundary;
+      braceStack.push(isBlockBrace ? 'block' : 'expr');
       braceDepth += 1;
+      pendingBlockBrace = false;
+      pendingDeclHeader = false;
+      pendingClassDecl = false;
+      stmtBoundary = isBlockBrace;
       canStartRegex = true;
     } else if (ch === '}') {
       braceDepth = Math.max(0, braceDepth - 1);
+      const braceKind = braceStack.length > 0 ? braceStack.pop() : 'block';
+      pendingBlockBrace = false;
+      pendingDeclHeader = false;
+      pendingClassDecl = false;
+      const isBlockClose = braceKind === 'block';
+      canStartRegex = isBlockClose;
+      stmtBoundary = isBlockClose;
+    } else if (ch === ';') {
+      pendingBlockBrace = false;
+      pendingDeclHeader = false;
+      pendingClassDecl = false;
+      canStartRegex = true;
+      stmtBoundary = true;
+    } else if (ch === '*' && pendingDeclHeader) {
       canStartRegex = false;
+      stmtBoundary = false;
     } else if (ch === '[') {
       bracketDepth += 1;
+      pendingBlockBrace = false;
+      pendingDeclHeader = false;
+      pendingClassDecl = false;
       canStartRegex = true;
+      stmtBoundary = false;
     } else if (ch === ']') {
       bracketDepth = Math.max(0, bracketDepth - 1);
+      pendingBlockBrace = false;
+      pendingDeclHeader = false;
+      pendingClassDecl = false;
       canStartRegex = false;
+      stmtBoundary = false;
     } else if ((ch === '+' && next === '+') || (ch === '-' && next === '-')) {
       i += 2;
+      pendingBlockBrace = false;
+      pendingDeclHeader = false;
+      pendingClassDecl = false;
       canStartRegex = false;
+      stmtBoundary = false;
       continue;
     } else {
+      pendingBlockBrace = false;
+      pendingDeclHeader = false;
+      if (ch === ',' || ch === '=' || ch === ':' || ch === '?') {
+        pendingClassDecl = false;
+      }
       canStartRegex = true;
+      stmtBoundary = false;
     }
 
     i += 1;
@@ -1234,8 +1390,8 @@ function validateMinimalJsonSchema(schema, value, pathLabel = '$') {
   }
 
   if (Array.isArray(schema.enum)) {
-    const targetHash = computeCanonicalHash(value);
-    if (!schema.enum.some((item) => computeCanonicalHash(item) === targetHash)) {
+    const targetHash = computeCanonicalJsonHash(value);
+    if (!schema.enum.some((item) => computeCanonicalJsonHash(item) === targetHash)) {
       issues.push(`${pathLabel} did not match allowed enum values`);
     }
   }
@@ -1304,14 +1460,14 @@ function validateMinimalJsonSchema(schema, value, pathLabel = '$') {
 
 function matchesExpectedSubset(actual, subset) {
   if (!isPlainObject(subset)) {
-    return computeCanonicalHash(actual) === computeCanonicalHash(subset);
+    return computeCanonicalJsonHash(actual) === computeCanonicalJsonHash(subset);
   }
   if (!isPlainObject(actual)) return false;
   for (const [key, expectedVal] of Object.entries(subset)) {
     if (!Object.hasOwn(actual, key)) return false;
     if (isPlainObject(expectedVal)) {
       if (!matchesExpectedSubset(actual[key], expectedVal)) return false;
-    } else if (computeCanonicalHash(actual[key]) !== computeCanonicalHash(expectedVal)) {
+    } else if (computeCanonicalJsonHash(actual[key]) !== computeCanonicalJsonHash(expectedVal)) {
       return false;
     }
   }
@@ -1443,7 +1599,8 @@ function executeInPermissionSubprocess({
       const durationMs = Number((Number(process.hrtime.bigint() - startNs) / 1e6).toFixed(2));
       finish({
         ok: false,
-        code: 'SANDBOX_EXECUTION_ERROR',
+        code: 'SANDBOX_INFRA_ERROR',
+        brickThrown: false,
         message: `Failed to spawn permission sandbox: ${err?.message || String(err)}`,
         durationMs
       });
@@ -1493,10 +1650,13 @@ function executeInPermissionSubprocess({
                 ? 'SANDBOX_TIMEOUT'
                 : parsed.code === 'SANDBOX_MEMORY_LIMIT'
                   ? 'SANDBOX_MEMORY_LIMIT'
-                  : 'SANDBOX_EXECUTION_ERROR';
+                  : parsed.code === 'SANDBOX_INFRA_ERROR'
+                    ? 'SANDBOX_INFRA_ERROR'
+                    : 'SANDBOX_EXECUTION_ERROR';
             finish({
               ok: false,
               code,
+              brickThrown: parsed.brickThrown === true,
               message: String(parsed.message || 'Brick execution failed'),
               durationMs
             });
@@ -1509,7 +1669,8 @@ function executeInPermissionSubprocess({
 
       finish({
         ok: false,
-        code: 'SANDBOX_EXECUTION_ERROR',
+        code: 'SANDBOX_INFRA_ERROR',
+        brickThrown: false,
         message:
           stderrText ||
           `Sandbox process exited unexpectedly (code=${String(exitCode)}, signal=${String(signal)})`,
@@ -1660,22 +1821,36 @@ function parseFileSymbolsAndImports(source, relPath) {
     return { exports: [...exportsSet].sort(), hasDefaultExport: false, imports };
   }
 
-  const cleaned = stripCommentsPreservingStrings(source);
+  const cleaned = stripJsCommentsPreservingLiterals(source);
+  const masked = maskStringAndTemplateBodies(cleaned);
+  const sliceMatch = (matchObj, groupIdx) => {
+    const span = matchObj?.indices?.[groupIdx];
+    return span ? cleaned.slice(span[0], span[1]) : matchObj[groupIdx];
+  };
 
-  for (const m of cleaned.matchAll(
-    /\bexport\s+(?:async\s+)?(?:function\*?|class|const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)/g
+  for (const m of masked.matchAll(
+    /\bexport\s+(?:async\s+)?(?:function\*?|class)\s+([A-Za-z_$][A-Za-z0-9_$]*)/g
   )) {
     exportsSet.add(m[1]);
   }
 
-  if (/\bexport\s+default\b/.test(cleaned) || /\bmodule\.exports\s*=/.test(cleaned)) {
+  for (const m of masked.matchAll(/\bexport\s+(?:const|let|var)\s+/g)) {
+    const afterKw = m.index + m[0].length;
+    for (const declName of extractExportedDeclaratorNames(cleaned, afterKw)) {
+      if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(declName)) {
+        exportsSet.add(declName);
+      }
+    }
+  }
+
+  if (/\bexport\s+default\b/.test(masked) || /\bmodule\.exports\s*=/.test(masked)) {
     hasDefaultExport = true;
     exportsSet.add('default');
   }
 
-  for (const m of cleaned.matchAll(/\bexport\s*\{([^}]+)\}(?:\s*from\s*['"]([^'"]+)['"])?/g)) {
-    const rawList = m[1];
-    const reExportSpec = m[2] || '';
+  for (const m of masked.matchAll(/\bexport\s*\{([^};]+)\}(?:\s*from\s*(['"])((?:\\.|(?!\2)[\s\S])*)\2)?/gd)) {
+    const rawList = sliceMatch(m, 1);
+    const reExportSpec = m[3] !== undefined ? sliceMatch(m, 3) : '';
     const importedFromReExport = [];
     for (const part of rawList.split(',')) {
       const trimmed = part.replace(/^\s*type\s+/, '').trim();
@@ -1692,20 +1867,20 @@ function parseFileSymbolsAndImports(source, relPath) {
     }
   }
 
-  for (const m of cleaned.matchAll(
-    /\bexport\s*\*\s*(?:as\s+([A-Za-z_$][A-Za-z0-9_$]*)\s+)?from\s*['"]([^'"]+)['"]/g
+  for (const m of masked.matchAll(
+    /\bexport\s*\*\s*(?:as\s+([A-Za-z_$][A-Za-z0-9_$]*)\s+)?from\s*(['"])((?:\\.|(?!\2)[\s\S])*)\2/gd
   )) {
     if (m[1]) exportsSet.add(m[1]);
-    imports.push({ specifier: m[2], importedNames: [] });
+    imports.push({ specifier: sliceMatch(m, 3), importedNames: [] });
   }
 
-  for (const m of cleaned.matchAll(/\b(?:module\.)?exports\.([A-Za-z_$][A-Za-z0-9_$]*)\s*=/g)) {
+  for (const m of masked.matchAll(/\b(?:module\.)?exports\.([A-Za-z_$][A-Za-z0-9_$]*)\s*=/g)) {
     exportsSet.add(m[1]);
   }
 
-  for (const m of cleaned.matchAll(/\bimport\s+(?!type\b)([\s\S]*?)\s+from\s*['"]([^'"]+)['"]/g)) {
-    const clause = m[1].trim();
-    const specifier = m[2].trim();
+  for (const m of masked.matchAll(/\bimport\s+(?!type\b)([^;]*?)\s+from\s*(['"])((?:\\.|(?!\2)[\s\S])*)\2/gd)) {
+    const clause = sliceMatch(m, 1).trim();
+    const specifier = sliceMatch(m, 3).trim();
     const names = [];
     const braceMatch = /\{([^}]+)\}/.exec(clause);
     if (braceMatch) {
@@ -1723,11 +1898,13 @@ function parseFileSymbolsAndImports(source, relPath) {
     imports.push({ specifier, importedNames: names });
   }
 
-  for (const m of cleaned.matchAll(/\bimport\s*['"]([^'"]+)['"]/g)) {
-    imports.push({ specifier: m[1].trim(), importedNames: [] });
+  for (const m of masked.matchAll(/\bimport\s*(['"])((?:\\.|(?!\1)[\s\S])*)\1/gd)) {
+    imports.push({ specifier: sliceMatch(m, 2).trim(), importedNames: [] });
   }
-  for (const m of cleaned.matchAll(/\b(?:import|require)\s*\(\s*['"]([^'"]+)['"]\s*\)/g)) {
-    imports.push({ specifier: m[1].trim(), importedNames: [] });
+  for (const m of masked.matchAll(
+    /(?<!(?:\.\s*|\?\.\s*|function\s+))\b(?:import|require)\s*\(\s*(['"])((?:\\.|(?!\1)(?!\$\{)[\s\S])*)\1\s*\)/gd
+  )) {
+    imports.push({ specifier: sliceMatch(m, 2).trim(), importedNames: [] });
   }
 
   return {
@@ -1782,6 +1959,7 @@ function resolveRelativeImportTarget(importerRelPath, specifier, repoFileSet) {
 
 function extractRepoAstGraph(realRepoDir, { overlayEdits = {}, maxFiles = 500 } = {}) {
   const fileContents = new Map();
+  const visitedDirs = new Set([realRepoDir]);
 
   const walk = (currentDir) => {
     if (fileContents.size >= maxFiles) return;
@@ -1810,6 +1988,8 @@ function extractRepoAstGraph(realRepoDir, { overlayEdits = {}, maxFiles = 500 } 
       }
 
       if (st.isDirectory()) {
+        if (visitedDirs.has(realCandidate)) continue;
+        visitedDirs.add(realCandidate);
         walk(realCandidate);
       } else if (st.isFile() && st.size <= 524_288) {
         const ext = path.extname(entry.name).toLowerCase();
@@ -2588,7 +2768,7 @@ export function createBrickExchangeEngine({ db, workspaceRoot = process.cwd() } 
 
       if (
         check.expectedOutput !== undefined &&
-        computeCanonicalHash(execRes.output) !== computeCanonicalHash(check.expectedOutput)
+        computeCanonicalJsonHash(execRes.output) !== computeCanonicalJsonHash(check.expectedOutput)
       ) {
         const detail = 'Output did not match expectedOutput';
         checks.push({
@@ -2756,7 +2936,12 @@ export function createBrickExchangeEngine({ db, workspaceRoot = process.cwd() } 
           continue;
         }
 
-        if (execRes.code === 'SANDBOX_TIMEOUT' || execRes.code === 'SANDBOX_MEMORY_LIMIT') {
+        if (
+          execRes.code === 'SANDBOX_TIMEOUT' ||
+          execRes.code === 'SANDBOX_MEMORY_LIMIT' ||
+          execRes.code === 'SANDBOX_INFRA_ERROR' ||
+          execRes.brickThrown !== true
+        ) {
           const detail = `Fault challenge triggered ${execRes.code} instead of cleanly rejecting corrupted input: ${execRes.message}`;
           checks.push({
             name: checkName,
@@ -2855,7 +3040,7 @@ export function createBrickExchangeEngine({ db, workspaceRoot = process.cwd() } 
 
       if (
         fault.expectedOutput !== undefined &&
-        computeCanonicalHash(execRes.output) !== computeCanonicalHash(fault.expectedOutput)
+        computeCanonicalJsonHash(execRes.output) !== computeCanonicalJsonHash(fault.expectedOutput)
       ) {
         const detail = 'Fault challenge output did not match expectedOutput';
         checks.push({
@@ -3004,6 +3189,10 @@ export function createBrickExchangeEngine({ db, workspaceRoot = process.cwd() } 
     const normalizedBlueprint = {
       ...blueprint,
       id: blueprint.id.trim(),
+      ...(blueprint.exportName !== undefined ? { exportName } : {}),
+      ...(normalizedSealOntology?.version && blueprint.version === undefined
+        ? { version: normalizedSealOntology.version }
+        : {}),
       ...(normalizedSealOntology ? { ontology: normalizedSealOntology } : {})
     };
     const frozenBlueprint = deepFreezeClone(normalizedBlueprint);
@@ -3343,13 +3532,18 @@ export function createBrickExchangeEngine({ db, workspaceRoot = process.cwd() } 
     );
   }
 
-  function revokeGrant({ actorId, grantId } = {}) {
+  function revokeGrant({ actorId, actorOrgId, grantId } = {}) {
     const tool = 'krusch_brick_revoke_grant';
     if (typeof grantId !== 'string' || !grantId.trim()) {
       return failEnvelope(tool, 'INVALID_GRANT_ID', 'grantId is required');
     }
     if (!isSafeIdentifier(actorId)) {
       return failEnvelope(tool, 'INVALID_ACTOR_ID', 'actorId must be a valid safe identifier');
+    }
+    const hasActorOrg = actorOrgId !== undefined && actorOrgId !== null;
+    const cleanActorOrgId = hasActorOrg ? String(actorOrgId).trim() : '';
+    if (hasActorOrg && !isSafeIdentifier(cleanActorOrgId)) {
+      return failEnvelope(tool, 'INVALID_ACTOR_ORG_ID', 'actorOrgId must be a valid safe identifier');
     }
 
     const row = activeDb
@@ -3366,6 +3560,15 @@ export function createBrickExchangeEngine({ db, workspaceRoot = process.cwd() } 
         'GRANT_REVOKE_FORBIDDEN',
         `Actor "${actorId}" is not the issuer of grant "${grantId}"`,
         { grantId, actorId }
+      );
+    }
+
+    if (hasActorOrg && String(row.issuer_org_id) !== cleanActorOrgId) {
+      return failEnvelope(
+        tool,
+        'GRANT_REVOKE_FORBIDDEN',
+        `Actor org "${cleanActorOrgId}" does not match issuer org for grant "${grantId}"`,
+        { grantId, actorId, actorOrgId: cleanActorOrgId }
       );
     }
 
@@ -3501,14 +3704,18 @@ export function createBrickExchangeEngine({ db, workspaceRoot = process.cwd() } 
         typeof rawOpts.sourceHash === 'string' && rawOpts.sourceHash.trim()
           ? rawOpts.sourceHash.trim().toLowerCase()
           : '';
-      const viewerId =
-        typeof (rawOpts.viewerId || rawOpts.userId) === 'string'
-          ? String(rawOpts.viewerId || rawOpts.userId).trim()
-          : '';
+      const rawViewerId = typeof rawOpts.viewerId === 'string' ? rawOpts.viewerId.trim() : '';
+      const rawUserId = typeof rawOpts.userId === 'string' ? rawOpts.userId.trim() : '';
+      if (rawViewerId && rawUserId && rawViewerId !== rawUserId) {
+        return failEnvelope(
+          tool,
+          'IDENTITY_CONFLICT',
+          'Conflicting viewerId and userId supplied to tryBrick'
+        );
+      }
+      const viewerId = rawViewerId || rawUserId;
       const viewerOrgId =
-        typeof (rawOpts.viewerOrgId || rawOpts.orgId) === 'string'
-          ? String(rawOpts.viewerOrgId || rawOpts.orgId).trim()
-          : '';
+        typeof rawOpts.viewerOrgId === 'string' ? rawOpts.viewerOrgId.trim() : '';
 
       if (!viewerId && !viewerOrgId) {
         return failEnvelope(
@@ -3577,7 +3784,10 @@ export function createBrickExchangeEngine({ db, workspaceRoot = process.cwd() } 
 
     const execRes = await executeInPermissionSubprocess({
       cjsCode,
-      exportName: bundle.blueprint?.exportName || 'default',
+      exportName:
+        typeof bundle.blueprint?.exportName === 'string' && bundle.blueprint.exportName.trim()
+          ? bundle.blueprint.exportName.trim()
+          : 'default',
       input: sampleInput,
       binding,
       timeoutMs,
@@ -3629,8 +3839,27 @@ export function createBrickExchangeEngine({ db, workspaceRoot = process.cwd() } 
     let adapterFileName = rawOpts.adapterFileName ?? null;
     const targetStack = rawOpts.targetStack ?? null;
     let grantId = rawOpts.grantId ?? '';
-    const userId = rawOpts.userId ?? rawOpts.viewerId ?? 'local-dev';
-    const orgId = rawOpts.orgId ?? rawOpts.viewerOrgId ?? 'local-team';
+    const rawAdoptViewerId = typeof rawOpts.viewerId === 'string' ? rawOpts.viewerId.trim() : '';
+    const rawAdoptUserId = typeof rawOpts.userId === 'string' ? rawOpts.userId.trim() : '';
+    const rawAdoptViewerOrgId = typeof rawOpts.viewerOrgId === 'string' ? rawOpts.viewerOrgId.trim() : '';
+    const rawAdoptOrgId = typeof rawOpts.orgId === 'string' ? rawOpts.orgId.trim() : '';
+
+    if (rawAdoptViewerId && rawAdoptUserId && rawAdoptViewerId !== rawAdoptUserId) {
+      return failEnvelope(tool, 'IDENTITY_CONFLICT', 'Conflicting viewerId and userId supplied to adoptBrick');
+    }
+    if (rawAdoptViewerOrgId && rawAdoptOrgId && rawAdoptViewerOrgId !== rawAdoptOrgId) {
+      return failEnvelope(tool, 'IDENTITY_CONFLICT', 'Conflicting viewerOrgId and orgId supplied to adoptBrick');
+    }
+
+    const explicitUserId = rawAdoptViewerId || rawAdoptUserId;
+    const explicitOrgId = rawAdoptViewerOrgId || rawAdoptOrgId;
+    const hasIdentityParam =
+      rawOpts.viewerId !== undefined ||
+      rawOpts.userId !== undefined ||
+      rawOpts.viewerOrgId !== undefined ||
+      rawOpts.orgId !== undefined;
+    const userId = explicitUserId || 'local-dev';
+    const orgId = explicitOrgId || 'local-team';
 
     if (!bundle && rawOpts.brickId) {
       const targetBrickId = typeof rawOpts.brickId === 'string' ? rawOpts.brickId.trim() : '';
@@ -3638,14 +3867,8 @@ export function createBrickExchangeEngine({ db, workspaceRoot = process.cwd() } 
         typeof rawOpts.sourceHash === 'string' && rawOpts.sourceHash.trim()
           ? rawOpts.sourceHash.trim().toLowerCase()
           : '';
-      const viewerId =
-        typeof (rawOpts.viewerId || rawOpts.userId) === 'string'
-          ? String(rawOpts.viewerId || rawOpts.userId).trim()
-          : '';
-      const viewerOrgId =
-        typeof (rawOpts.viewerOrgId || rawOpts.orgId) === 'string'
-          ? String(rawOpts.viewerOrgId || rawOpts.orgId).trim()
-          : '';
+      const viewerId = explicitUserId;
+      const viewerOrgId = explicitOrgId;
 
       if (!viewerId && !viewerOrgId) {
         return failEnvelope(
@@ -3696,14 +3919,6 @@ export function createBrickExchangeEngine({ db, workspaceRoot = process.cwd() } 
     const evalNowMs = Number.isFinite(Number(rawOpts.nowMs))
       ? Math.trunc(Number(rawOpts.nowMs))
       : Date.now();
-    const explicitUserId =
-      typeof (rawOpts.userId ?? rawOpts.viewerId) === 'string'
-        ? String(rawOpts.userId ?? rawOpts.viewerId).trim()
-        : '';
-    const explicitOrgId =
-      typeof (rawOpts.orgId ?? rawOpts.viewerOrgId) === 'string'
-        ? String(rawOpts.orgId ?? rawOpts.viewerOrgId).trim()
-        : '';
     const cleanGrantId = typeof grantId === 'string' ? grantId.trim() : '';
 
     if (cleanGrantId.length > 0) {
@@ -3752,22 +3967,44 @@ export function createBrickExchangeEngine({ db, workspaceRoot = process.cwd() } 
       const storedBrickRow =
         activeDb
           .prepare(
-            'SELECT org_id FROM brick_exchange_bricks WHERE brick_id = ? AND source_hash = ? LIMIT 1'
+            'SELECT org_id, author_id FROM brick_exchange_bricks WHERE brick_id = ? AND source_hash = ? LIMIT 1'
           )
           .get(bundle.brickId, bundle.lineage.sourceHash) ||
         activeDb
-          .prepare('SELECT org_id FROM brick_exchange_bricks WHERE brick_id = ? LIMIT 1')
+          .prepare('SELECT org_id, author_id FROM brick_exchange_bricks WHERE brick_id = ? LIMIT 1')
           .get(bundle.brickId);
+
+      if (storedBrickRow && String(storedBrickRow.org_id) !== String(bundle.orgId)) {
+        return failEnvelope(
+          tool,
+          'ADOPT_FORBIDDEN',
+          `Direct bundle orgId ("${bundle.orgId}") conflicts with stored owner org ("${storedBrickRow.org_id}") for "${bundle.brickId}"`,
+          {
+            brickId: bundle.brickId,
+            bundleOrgId: bundle.orgId,
+            storedOrgId: storedBrickRow.org_id
+          }
+        );
+      }
+
+      if (storedBrickRow && hasIdentityParam && !explicitOrgId && !explicitUserId) {
+        return failEnvelope(
+          tool,
+          'ADOPT_FORBIDDEN',
+          `Non-empty caller identity is required to adopt stored brick "${bundle.brickId}"`,
+          { brickId: bundle.brickId }
+        );
+      }
 
       const isCrossOrgAttempt =
         Boolean(storedBrickRow) &&
         Boolean(explicitOrgId) &&
-        String(bundle.orgId) !== explicitOrgId;
+        String(storedBrickRow.org_id) !== explicitOrgId;
       const isCrossUserWithGrantHistory =
         Boolean(storedBrickRow) &&
         !explicitOrgId &&
         Boolean(explicitUserId) &&
-        String(bundle.authorId) !== explicitUserId;
+        String(storedBrickRow.author_id || bundle.authorId) !== explicitUserId;
 
       if (isCrossOrgAttempt || isCrossUserWithGrantHistory) {
         const allGrants = activeDb
@@ -3802,15 +4039,15 @@ export function createBrickExchangeEngine({ db, workspaceRoot = process.cwd() } 
             `Cross-org grant for "${bundle.brickId}" to "${explicitUserId}" has been revoked or expired`,
             { brickId: bundle.brickId, userId: explicitUserId }
           );
-        } else if (isCrossOrgAttempt) {
+        } else {
           return failEnvelope(
             tool,
             'ADOPT_FORBIDDEN',
-            `Cross-org adoption of "${bundle.brickId}" (owned by "${bundle.orgId}") by "${explicitOrgId}" requires an active scoped grant`,
+            `Cross-org/cross-user adoption of "${bundle.brickId}" (owned by "${storedBrickRow.org_id}") requires an active scoped grant`,
             {
               brickId: bundle.brickId,
-              ownerOrgId: bundle.orgId,
-              viewerOrgId: explicitOrgId,
+              ownerOrgId: storedBrickRow.org_id,
+              viewerOrgId: explicitOrgId || null,
               userId: explicitUserId || null
             }
           );
@@ -3895,6 +4132,42 @@ export function createBrickExchangeEngine({ db, workspaceRoot = process.cwd() } 
       return failEnvelope(tool, 'BRICK_PATH_ESCAPE', 'Resolved targetRepoDir is a sensitive system directory');
     }
 
+    const lockfilePath = path.join(realRepoDir, '.brick-lock.json');
+    if (isSymbolicLinkAny(lockfilePath)) {
+      return failEnvelope(
+        tool,
+        'BRICK_PATH_ESCAPE',
+        `Refusing to write through symbolic link: ${path.basename(lockfilePath)}`
+      );
+    }
+
+    // Validate existing .brick-lock.json BEFORE creating brick directories or writing vendored files
+    let lockData = { version: 1, bricks: {} };
+    if (fs.existsSync(lockfilePath)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(lockfilePath, 'utf8'));
+        if (!isPlainObject(parsed) || !isPlainObject(parsed.bricks)) {
+          return failEnvelope(
+            tool,
+            'BRICK_LOCKFILE_CORRUPT',
+            'Existing .brick-lock.json must be a JSON object with a plain "bricks" object',
+            { lockfilePath }
+          );
+        }
+        lockData = {
+          version: Number.isInteger(parsed.version) ? parsed.version : 1,
+          bricks: { ...parsed.bricks }
+        };
+      } catch {
+        return failEnvelope(
+          tool,
+          'BRICK_LOCKFILE_CORRUPT',
+          'Existing .brick-lock.json contains malformed JSON',
+          { lockfilePath }
+        );
+      }
+    }
+
     const bricksRootDir = path.join(realRepoDir, 'bricks');
     if (isSymbolicLinkAny(bricksRootDir)) {
       return failEnvelope(tool, 'BRICK_PATH_ESCAPE', 'Refusing to vendor into symbolic link bricks/');
@@ -3916,13 +4189,23 @@ export function createBrickExchangeEngine({ db, workspaceRoot = process.cwd() } 
       return failEnvelope(tool, 'BRICK_PATH_ESCAPE', 'Resolved brick directory escapes targetRepoDir');
     }
 
-    const entryFileName = bundle.blueprint?.language === 'ts' ? 'index.ts' : 'index.js';
+    const rawBrickLang =
+      typeof bundle.blueprint?.language === 'string'
+        ? bundle.blueprint.language.trim().toLowerCase()
+        : '';
+    const entryFileName =
+      rawBrickLang === 'ts' || rawBrickLang === 'typescript' || rawBrickLang === 'mts' || rawBrickLang === 'cts'
+        ? 'index.ts'
+        : rawBrickLang === 'tsx'
+          ? 'index.tsx'
+          : rawBrickLang === 'py' || rawBrickLang === 'python'
+            ? 'index.py'
+            : 'index.js';
     const entryPath = path.join(realBrickDir, entryFileName);
     const bundleSealPath = path.join(realBrickDir, 'bundle.seal.json');
     const bindingPath = path.join(realBrickDir, resolvedAdapterFileName);
-    const lockfilePath = path.join(realRepoDir, '.brick-lock.json');
 
-    for (const candidateFile of [entryPath, bundleSealPath, bindingPath, lockfilePath]) {
+    for (const candidateFile of [entryPath, bundleSealPath, bindingPath]) {
       if (isSymbolicLinkAny(candidateFile)) {
         return failEnvelope(
           tool,
@@ -3954,26 +4237,6 @@ export function createBrickExchangeEngine({ db, workspaceRoot = process.cwd() } 
 
     const actualBindingContent = fs.readFileSync(bindingPath, 'utf8');
     const bindingHash = computeCanonicalHash(actualBindingContent);
-
-    let lockData = { version: 1, bricks: {} };
-    if (fs.existsSync(lockfilePath)) {
-      try {
-        const parsed = JSON.parse(fs.readFileSync(lockfilePath, 'utf8'));
-        if (isPlainObject(parsed) && isPlainObject(parsed.bricks)) {
-          lockData = {
-            version: Number.isInteger(parsed.version) ? parsed.version : 1,
-            bricks: { ...parsed.bricks }
-          };
-        }
-      } catch {
-        return failEnvelope(
-          tool,
-          'BRICK_LOCKFILE_CORRUPT',
-          'Existing .brick-lock.json contains malformed JSON',
-          { lockfilePath }
-        );
-      }
-    }
 
     const adoptedAtMs = Date.now();
     lockData.bricks[bundle.brickId] = {
@@ -4226,58 +4489,79 @@ export function createBrickExchangeEngine({ db, workspaceRoot = process.cwd() } 
         continue;
       }
 
-      if (fs.existsSync(candidateBundleAbs)) {
-        const bundleLstat = fs.lstatSync(candidateBundleAbs);
-        let realBundleAbs = '';
-        try {
-          realBundleAbs = fs.realpathSync(candidateBundleAbs);
-        } catch {
-          realBundleAbs = '';
-        }
+      let bundleLstat = null;
+      try {
+        bundleLstat = fs.lstatSync(candidateBundleAbs);
+      } catch {
+        bundleLstat = null;
+      }
 
-        if (
-          bundleLstat.isSymbolicLink() ||
-          !realBundleAbs ||
-          !isPathStrictlyInside(realBundleAbs, realRepoDir)
-        ) {
-          findings.push({
-            ruleId: 'BRICK_PATH_ESCAPE',
-            brickId,
-            file: relBundle,
-            message: `Vendored brick "${brickId}" bundle.seal.json traverses a symbolic link`
-          });
-          continue;
-        }
-
-        let parsedBundle;
-        try {
-          parsedBundle = JSON.parse(fs.readFileSync(realBundleAbs, 'utf8'));
-        } catch {
-          findings.push({
-            ruleId: 'BRICK_SEAL_INVALID',
-            brickId,
-            file: relBundle,
-            message: `Vendored bundle.seal.json for "${brickId}" contains invalid JSON`
-          });
-          continue;
-        }
-
-        const sealRes = verifySealedBrickBundle(parsedBundle, {
-          trustedPublicKeyPem: entry.publicKeyPem || null
+      if (!bundleLstat) {
+        findings.push({
+          ruleId: 'BRICK_BUNDLE_MISSING',
+          brickId,
+          file: relBundle,
+          message: `Vendored bundle.seal.json for "${brickId}" is missing`
         });
-        if (
-          !sealRes.ok ||
-          parsedBundle?.lineage?.sourceHash !== entry.sourceHash ||
-          (entry.signature && parsedBundle?.attestation?.signature !== entry.signature)
-        ) {
-          findings.push({
-            ruleId: 'BRICK_SEAL_INVALID',
-            brickId,
-            file: relBundle,
-            message:
-              sealRes?.error?.message || `Cryptographic seal mismatch for vendored brick "${brickId}"`
-          });
-        }
+        continue;
+      }
+
+      let realBundleAbs = '';
+      try {
+        realBundleAbs = fs.realpathSync(candidateBundleAbs);
+      } catch {
+        realBundleAbs = '';
+      }
+
+      if (
+        bundleLstat.isSymbolicLink() ||
+        !realBundleAbs ||
+        !isPathStrictlyInside(realBundleAbs, realRepoDir)
+      ) {
+        findings.push({
+          ruleId: 'BRICK_PATH_ESCAPE',
+          brickId,
+          file: relBundle,
+          message: `Vendored brick "${brickId}" bundle.seal.json traverses a symbolic link or is broken`
+        });
+        continue;
+      }
+
+      let parsedBundle;
+      try {
+        parsedBundle = JSON.parse(fs.readFileSync(realBundleAbs, 'utf8'));
+      } catch {
+        findings.push({
+          ruleId: 'BRICK_SEAL_INVALID',
+          brickId,
+          file: relBundle,
+          message: `Vendored bundle.seal.json for "${brickId}" contains invalid JSON`
+        });
+        continue;
+      }
+
+      const sealRes = verifySealedBrickBundle(parsedBundle, {
+        trustedPublicKeyPem: entry.publicKeyPem || null
+      });
+      const metadataMismatch =
+        parsedBundle?.brickId !== (entry.brickId || brickId) ||
+        parsedBundle?.lineage?.sourceHash !== entry.sourceHash ||
+        (entry.blueprintHash && parsedBundle?.lineage?.blueprintHash !== entry.blueprintHash) ||
+        (entry.contractHash && parsedBundle?.lineage?.contractHash !== entry.contractHash) ||
+        (entry.keyId && parsedBundle?.attestation?.keyId !== entry.keyId) ||
+        (entry.signature && parsedBundle?.attestation?.signature !== entry.signature) ||
+        (entry.authorId && parsedBundle?.authorId !== entry.authorId) ||
+        (entry.orgId && parsedBundle?.orgId !== entry.orgId);
+
+      if (!sealRes.ok || metadataMismatch) {
+        findings.push({
+          ruleId: 'BRICK_SEAL_INVALID',
+          brickId,
+          file: relBundle,
+          message:
+            sealRes?.error?.message ||
+            `Cryptographic seal or metadata mismatch for vendored brick "${brickId}"`
+        });
       }
     }
 

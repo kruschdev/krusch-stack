@@ -260,6 +260,18 @@ export function computeCanonicalHash(value) {
 }
 
 /**
+ * Compute a SHA-256 hex digest over RFC-8785 canonical JSON for ANY value including strings,
+ * preserving JSON type distinctions (e.g. `11` vs `"11"`, `true` vs `"true"`).
+ * @param {unknown} value
+ * @returns {string}
+ */
+export function computeCanonicalJsonHash(value) {
+  const canon = canonicalJsonResult(value);
+  const serialized = canon.ok ? canon.json : fallbackCanonicalJson(value);
+  return crypto.createHash('sha256').update(Buffer.from(serialized, 'utf8')).digest('hex');
+}
+
+/**
  * Extract the canonical JSON Schema contract shape (`inputSchema`, `outputSchema`, `bindingSchema`) from a blueprint.
  * @param {Record<string, any> | undefined | null} blueprint
  */

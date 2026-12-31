@@ -18,6 +18,11 @@ import {
   inspectBrickOntology,
   composeCrossStackBricks
 } from './brick-ontology-engine.js';
+import {
+  stripJsCommentsPreservingLiterals,
+  maskStringAndTemplateBodies,
+  extractExportedDeclaratorNames
+} from './shared/js-code-scanner.js';
 
 export const HYDRASCOPE_SCHEMA_SQL = `
   CREATE TABLE IF NOT EXISTS hydrascope_nodes (
@@ -1513,13 +1518,25 @@ function extractCodeSymbols(content, filePath = '') {
     return uniqueStrings(symbols);
   }
 
-  for (const match of src.matchAll(
-    /\bexport\s+(?:default\s+)?(?:async\s+)?(?:function|const|let|var|class|interface|type|enum)\s+([A-Za-z_$][\w$]*)/g
+  const commentStrippedJs = stripJsCommentsPreservingLiterals(src);
+  const maskedJs = maskStringAndTemplateBodies(commentStrippedJs);
+
+  for (const match of maskedJs.matchAll(
+    /\bexport\s+(?:default\s+)?(?:async\s+)?(?:function\*?|class|interface|type|enum)\s+([A-Za-z_$][\w$]*)/g
   )) {
     symbols.push(match[1]);
   }
 
-  for (const match of src.matchAll(/\bexport\s*\{\s*([^}]+)\}/g)) {
+  for (const match of maskedJs.matchAll(/\bexport\s+(const|let|var)\s+/g)) {
+    const afterKw = match.index + match[0].length;
+    for (const declName of extractExportedDeclaratorNames(commentStrippedJs, afterKw)) {
+      if (/^[A-Za-z_$][\w$]*$/.test(declName)) {
+        symbols.push(declName);
+      }
+    }
+  }
+
+  for (const match of maskedJs.matchAll(/\bexport\s*\{\s*([^}]+)\}/g)) {
     for (const chunk of match[1].split(',')) {
       const cleaned = chunk.trim();
       if (!cleaned) continue;
@@ -1531,7 +1548,7 @@ function extractCodeSymbols(content, filePath = '') {
     }
   }
 
-  for (const match of src.matchAll(/\bmodule\.exports\s*=\s*\{\s*([^}]+)\}/g)) {
+  for (const match of maskedJs.matchAll(/\bmodule\.exports\s*=\s*\{\s*([^}]+)\}/g)) {
     for (const chunk of match[1].split(',')) {
       const key = chunk.split(':')[0].trim();
       if (/^[A-Za-z_$][\w$]*$/.test(key)) {
@@ -1619,14 +1636,29 @@ function extractRelativeImports(content, filePath = '') {
     return uniqueStrings(specifiers);
   }
 
-  for (const match of src.matchAll(
-    /\b(?:import|export)\s+(?:type\s+)?(?:[\s\S]{0,240}?\s+from\s+)?['"](\.\.?\/[^'"]+)['"]/g
+  const commentStrippedJs = stripJsCommentsPreservingLiterals(src);
+  const maskedJs = maskStringAndTemplateBodies(commentStrippedJs);
+  const sliceSpec = (matchObj, groupIdx) => {
+    const span = matchObj?.indices?.[groupIdx];
+    return span ? commentStrippedJs.slice(span[0], span[1]) : matchObj[groupIdx];
+  };
+
+  for (const match of maskedJs.matchAll(
+    /\b(?:import|export)\s+(?:type\s+)?(?:[^;]{0,240}?\s+from\s+)?(['"])((?:\\.|(?!\1)[\s\S])*)\1/gd
   )) {
-    specifiers.push(match[1]);
+    const spec = sliceSpec(match, 2);
+    if (spec && (spec.startsWith('./') || spec.startsWith('../'))) {
+      specifiers.push(spec);
+    }
   }
 
-  for (const match of src.matchAll(/\b(?:require|import)\s*\(\s*['"](\.\.?\/[^'"]+)['"]\s*\)/g)) {
-    specifiers.push(match[1]);
+  for (const match of maskedJs.matchAll(
+    /(?<!(?:\.\s*|\?\.\s*|function\s+))\b(?:require|import)\s*\(\s*(['"])((?:\\.|(?!\1)[\s\S])*)\1\s*\)/gd
+  )) {
+    const spec = sliceSpec(match, 2);
+    if (spec && (spec.startsWith('./') || spec.startsWith('../'))) {
+      specifiers.push(spec);
+    }
   }
 
   return uniqueStrings(specifiers);
@@ -1917,6 +1949,7 @@ export function compileArtifactsToHydraGraph(
     const synonyms = uniqueStrings(raw.synonyms);
     const validFrom = raw.validFrom ? String(raw.validFrom).trim() : null;
     const retiredAt = raw.retiredAt ? String(raw.retiredAt).trim() : null;
+    const statusSuperseded = Boolean(raw.statusSuperseded);
 
     const node = {
       id,
@@ -1930,7 +1963,7 @@ export function compileArtifactsToHydraGraph(
       tokens: estimateTokens(content),
       validFrom,
       retiredAt,
-      isCurrent: !retiredAt,
+      isCurrent: !retiredAt && !statusSuperseded,
       supersededBy: null
     };
 
@@ -2228,7 +2261,8 @@ function parseMarkdownArtifactMeta(content, relPath) {
     title,
     symbols,
     validFrom: validFromMatch ? validFromMatch[1] : null,
-    retiredAt: retiredAtMatch ? retiredAtMatch[1] : statusSuperseded ? '1970-01-01' : null,
+    retiredAt: retiredAtMatch ? retiredAtMatch[1] : null,
+    statusSuperseded,
     supersedesRef,
     rawGoverns: parseTargetList('Governs'),
     rawTouches: parseTargetList('Touches'),
@@ -2301,6 +2335,12 @@ export function compileDirectoryToHydraGraph(
   const effectiveWorkspace =
     scrubSensitiveText(workspaceName || path.basename(resolvedRoot) || 'local-workspace').trim() ||
     'local-workspace';
+  const rootHash = crypto
+    .createHash('sha256')
+    .update(resolvedRoot, 'utf8')
+    .digest('hex')
+    .slice(0, 10);
+  const storageWorkspaceName = `${effectiveWorkspace}#${rootHash}`;
 
   const discoveredFiles = [];
 
@@ -2403,7 +2443,7 @@ export function compileDirectoryToHydraGraph(
     } else if (item.isEnvTemplate) {
       const sanitizedEnv = sanitizeEnvTemplateContent(item.text);
       const definedKeys = extractDefinedEnvKeys(sanitizedEnv);
-      const primaryId = definedKeys.length > 0 ? `env:${definedKeys[0]}` : `env:${item.relPath}`;
+      const primaryId = `env:${item.relPath}`;
       for (const key of definedKeys) {
         if (!envKeyPrimaryNode.has(key)) {
           envKeyPrimaryNode.set(key, primaryId);
@@ -2436,6 +2476,7 @@ export function compileDirectoryToHydraGraph(
         synonyms: [],
         validFrom: mdMeta.validFrom,
         retiredAt: mdMeta.retiredAt,
+        statusSuperseded: mdMeta.statusSuperseded,
         supersedesId: mdMeta.supersedesRef,
         governsIds: [],
         touchesIds: [],
@@ -2498,6 +2539,7 @@ export function compileDirectoryToHydraGraph(
     workspaceName: effectiveWorkspace,
     namespace
   });
+  graph.storageWorkspaceName = storageWorkspaceName;
   return okEnvelope(
     tool,
     `Compiled ${graph.nodes.length} artifacts and ${graph.edges.length} structural edges (${graph.totalRepoTokens} tokens) from ${effectiveWorkspace}`,
@@ -3693,8 +3735,21 @@ const SQL_INSERT_NODE = `
     superseded_by, metadata_json, embedding, updated_at_ms
   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `;
+const SQL_INSERT_NODE_STRICT = `
+  INSERT INTO hydrascope_nodes (
+    node_key, workspace_name, node_id, surrogate_id, kind, title,
+    file_path, content, tokens, valid_from, retired_at, is_current,
+    superseded_by, metadata_json, embedding, updated_at_ms
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+`;
 const SQL_INSERT_EDGE = `
   INSERT OR REPLACE INTO hydrascope_edges (
+    edge_key, workspace_name, from_id, to_id, edge_type, weight,
+    valid_from, metadata_json, created_at_ms
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+`;
+const SQL_INSERT_EDGE_STRICT = `
+  INSERT INTO hydrascope_edges (
     edge_key, workspace_name, from_id, to_id, edge_type, weight,
     valid_from, metadata_json, created_at_ms
   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -3702,7 +3757,7 @@ const SQL_INSERT_EDGE = `
 const SQL_UPDATE_OLD_DECISION = `
   UPDATE hydrascope_nodes
   SET is_current = 0, retired_at = ?, superseded_by = ?, updated_at_ms = ?
-  WHERE workspace_name = ? AND node_id = ?
+  WHERE workspace_name = ? AND node_id = ? AND is_current = 1
 `;
 const SQL_SELECT_ROOT_PTR =
   'SELECT workspace_name, metadata_json FROM hydrascope_nodes WHERE node_key = ?';
@@ -3725,7 +3780,14 @@ const SQL_SELECT_WS_NODES = `
 const SQL_SELECT_WS_EDGES =
   'SELECT * FROM hydrascope_edges WHERE workspace_name = ? ORDER BY rowid ASC';
 
-function upsertWorkspacePointerStmtRun(insertNodeStmt, resolvedWorkspaceRoot, activeWsName, emptyIngested, nowMs) {
+function upsertWorkspacePointerStmtRun(
+  insertNodeStmt,
+  resolvedWorkspaceRoot,
+  activeWsName,
+  emptyIngested,
+  nowMs,
+  displayWorkspaceName = null
+) {
   if (!resolvedWorkspaceRoot) return;
   const rootPtrKey = buildRootPointerKey(resolvedWorkspaceRoot);
   insertNodeStmt.run(
@@ -3744,6 +3806,7 @@ function upsertWorkspacePointerStmtRun(insertNodeStmt, resolvedWorkspaceRoot, ac
     null,
     JSON.stringify({
       activeWorkspace: activeWsName,
+      displayWorkspace: displayWorkspaceName || activeWsName.replace(/#[0-9a-f]{10}$/, ''),
       emptyIngested: Boolean(emptyIngested)
     }),
     null,
@@ -3754,7 +3817,8 @@ function upsertWorkspacePointerStmtRun(insertNodeStmt, resolvedWorkspaceRoot, ac
 function persistGraphToSqlite(db, graph, resolvedWorkspaceRoot = null) {
   if (!db) return;
   const nowMs = Date.now();
-  const wsName = graph.workspaceName || 'fintech-core';
+  const displayWsName = graph.workspaceName || 'fintech-core';
+  const wsName = graph.storageWorkspaceName || displayWsName;
   const ns = graph.namespace || 'brick-ontology';
   const graphNodes = (Array.isArray(graph.nodes) ? graph.nodes : []).filter(
     (n) => !isWorkspaceMetaRow(n)
@@ -3832,7 +3896,8 @@ function persistGraphToSqlite(db, graph, resolvedWorkspaceRoot = null) {
         resolvedWorkspaceRoot,
         wsName,
         graphNodes.length === 0,
-        nowMs
+        nowMs,
+        displayWsName
       );
     }
 
@@ -3850,7 +3915,13 @@ function persistGraphToSqlite(db, graph, resolvedWorkspaceRoot = null) {
   }
 }
 
-function hydrateLoadedWorkspaceRows(db, wsName, namespace, allowEmpty = false) {
+function hydrateLoadedWorkspaceRows(
+  db,
+  wsName,
+  namespace,
+  allowEmpty = false,
+  displayWorkspaceName = null
+) {
   const rawNodeRows = getCachedStmt(db, SQL_SELECT_WS_NODES).all(wsName);
   const nodeRows = (Array.isArray(rawNodeRows) ? rawNodeRows : []).filter(
     (row) => !isWorkspaceMetaRow(row)
@@ -3920,8 +3991,12 @@ function hydrateLoadedWorkspaceRows(db, wsName, namespace, allowEmpty = false) {
   const ontology = buildGraphOntologyFromNodes(nodes);
   const totalRepoTokens = nodes.reduce((sum, n) => sum + n.tokens, 0);
 
+  const resolvedDisplayName =
+    displayWorkspaceName || String(wsName).replace(/#[0-9a-f]{10}$/, '');
+
   return {
-    workspaceName: wsName,
+    workspaceName: resolvedDisplayName,
+    storageWorkspaceName: wsName,
     namespace,
     nodes,
     edges,
@@ -3947,11 +4022,16 @@ function loadGraphFromSqlite(db, namespace = 'brick-ontology', resolvedWorkspace
         ptrMeta.activeWorkspace || ptrRow.workspace_name || ''
       ).trim();
       if (!activeWsName) return null;
+      const displayWs =
+        typeof ptrMeta.displayWorkspace === 'string' && ptrMeta.displayWorkspace.trim()
+          ? ptrMeta.displayWorkspace.trim()
+          : null;
       return hydrateLoadedWorkspaceRows(
         db,
         activeWsName,
         namespace,
-        ptrMeta.emptyIngested === true
+        ptrMeta.emptyIngested === true,
+        displayWs
       );
     }
 
@@ -3991,44 +4071,69 @@ function persistSupersedeToSqlite(db, workspaceName, namespace, oldNode, newNode
   const wsName = workspaceName || 'fintech-core';
 
   const updateOldStmt = getCachedStmt(db, SQL_UPDATE_OLD_DECISION);
-  const insertNewStmt = getCachedStmt(db, SQL_INSERT_NODE);
-  const insertEdgeStmt = getCachedStmt(db, SQL_INSERT_EDGE);
+  const insertNewStmt = getCachedStmt(db, SQL_INSERT_NODE_STRICT);
+  const insertEdgeStmt = getCachedStmt(db, SQL_INSERT_EDGE_STRICT);
 
   let inTx = false;
   try {
     db.exec('BEGIN IMMEDIATE;');
     inTx = true;
 
-    updateOldStmt.run(oldNode.retiredAt, oldNode.supersededBy, nowMs, wsName, oldNode.id);
+    const updateRes = updateOldStmt.run(
+      oldNode.retiredAt,
+      oldNode.supersededBy,
+      nowMs,
+      wsName,
+      oldNode.id
+    );
+    if (Number(updateRes?.changes) !== 1) {
+      const conflictErr = new Error(
+        `Decision "${oldNode.id}" was already retired or modified concurrently.`
+      );
+      conflictErr.code = 'SUPERSEDE_CONFLICT';
+      throw conflictErr;
+    }
 
     const newSurrogate =
       Number.isSafeInteger(newNode.surrogateId) && newNode.surrogateId >= 1000
         ? newNode.surrogateId
         : surrogateOntologyVertexId(namespace, newNode.id);
 
-    insertNewStmt.run(
-      `${wsName}::${newNode.id}`,
-      wsName,
-      newNode.id,
-      String(newSurrogate),
-      newNode.kind || 'adr',
-      newNode.title,
-      newNode.path || '',
-      newNode.content || '',
-      Number(newNode.tokens) || estimateTokens(newNode.content || ''),
-      newNode.validFrom || '2025-01-01',
-      null,
-      1,
-      null,
-      JSON.stringify({
-        symbols: newNode.symbols || [],
-        synonyms: newNode.synonyms || [],
-        explicitValidFrom: newNode.validFrom ?? null,
-        dynamicSupersede: true
-      }),
-      null,
-      nowMs
-    );
+    try {
+      insertNewStmt.run(
+        `${wsName}::${newNode.id}`,
+        wsName,
+        newNode.id,
+        String(newSurrogate),
+        newNode.kind || 'adr',
+        newNode.title,
+        newNode.path || '',
+        newNode.content || '',
+        Number(newNode.tokens) || estimateTokens(newNode.content || ''),
+        newNode.validFrom || '2025-01-01',
+        null,
+        1,
+        null,
+        JSON.stringify({
+          symbols: newNode.symbols || [],
+          synonyms: newNode.synonyms || [],
+          explicitValidFrom: newNode.validFrom ?? null,
+          dynamicSupersede: true
+        }),
+        null,
+        nowMs
+      );
+    } catch (insertErr) {
+      const msg = insertErr instanceof Error ? insertErr.message : String(insertErr);
+      if (/UNIQUE constraint|PRIMARY KEY constraint|constraint failed/i.test(msg)) {
+        const conflictErr = new Error(
+          `Decision "${newNode.id}" already exists in workspace "${wsName}".`
+        );
+        conflictErr.code = 'SUPERSEDE_CONFLICT';
+        throw conflictErr;
+      }
+      throw insertErr;
+    }
 
     for (const e of newEdges) {
       const edgeWeight = Number.isFinite(Number(e.weight)) ? Number(e.weight) : 1;
@@ -4036,17 +4141,29 @@ function persistSupersedeToSqlite(db, workspaceName, namespace, oldNode, newNode
         (typeof e.validFrom === 'string' && e.validFrom.trim()) ||
         newNode.validFrom ||
         '2025-01-01';
-      insertEdgeStmt.run(
-        `${wsName}::${e.from}|${e.type}|${e.to}`,
-        wsName,
-        e.from,
-        e.to,
-        e.type,
-        edgeWeight,
-        edgeValidFrom,
-        JSON.stringify({ reason: e.reason || e.type }),
-        nowMs
-      );
+      try {
+        insertEdgeStmt.run(
+          `${wsName}::${e.from}|${e.type}|${e.to}`,
+          wsName,
+          e.from,
+          e.to,
+          e.type,
+          edgeWeight,
+          edgeValidFrom,
+          JSON.stringify({ reason: e.reason || e.type }),
+          nowMs
+        );
+      } catch (edgeErr) {
+        const msg = edgeErr instanceof Error ? edgeErr.message : String(edgeErr);
+        if (/UNIQUE constraint|PRIMARY KEY constraint|constraint failed/i.test(msg)) {
+          const conflictErr = new Error(
+            `Supersede edge "${e.from}|${e.type}|${e.to}" already exists.`
+          );
+          conflictErr.code = 'SUPERSEDE_CONFLICT';
+          throw conflictErr;
+        }
+        throw edgeErr;
+      }
     }
 
     db.exec('COMMIT;');
@@ -4537,6 +4654,9 @@ export function createHydraScopeEngine({
       for (const r of lineageSelf.retiredMembers) retiredBlockedMap.set(r.id, r);
       for (const se of lineageSelf.usedSupersedesEdges) recordEdge(se);
 
+      const targetHop = reachedMap.get(nodeId)?.hop ?? 0;
+      if (targetHop >= effectiveMaxHops) continue;
+
       for (const edge of edges) {
         if (edge.type !== 'GOVERNS' || edge.to !== nodeId) continue;
         const govNode = idx.nodeById.get(edge.from);
@@ -4547,18 +4667,18 @@ export function createHydraScopeEngine({
         for (const se of lineage.usedSupersedesEdges) recordEdge(se);
 
         for (const activeGov of lineage.activeMembers) {
+          let actualGovEdge = null;
           if (activeGov.id === govNode.id) {
-            recordEdge(edge);
+            actualGovEdge = edge;
           } else {
-            recordEdge({
-              from: activeGov.id,
-              to: nodeId,
-              type: 'GOVERNS',
-              reason: `Active superseding governance via ${govNode.id}`
-            });
+            actualGovEdge =
+              edges.find(
+                (ge) => ge.type === 'GOVERNS' && ge.from === activeGov.id && ge.to === nodeId
+              ) || null;
           }
+          if (!actualGovEdge) continue;
+          recordEdge(actualGovEdge);
           if (!reachedMap.has(activeGov.id)) {
-            const targetHop = reachedMap.get(nodeId)?.hop ?? 0;
             reachedMap.set(activeGov.id, {
               node: activeGov,
               hop: targetHop + 1,
@@ -4578,13 +4698,26 @@ export function createHydraScopeEngine({
     const headerLines = [
       `// HydraScope Structural Slice | Workspace: ${graphSnap.workspaceName || 'repo'}${cleanAsOf ? ` | As-Of: ${cleanAsOf}` : ' | Mode: Current'}`
     ];
-    for (const ret of retiredBlockedNodes) {
-      headerLines.push(
-        `// [RETIRED: ${ret.id}${ret.supersededBy ? ` -> Superseded by ${ret.supersededBy}` : ''}${ret.retiredAt ? ` (retired ${ret.retiredAt})` : ''}]`
-      );
+    let omittedRetiredCount = 0;
+    for (let rIdx = 0; rIdx < retiredBlockedNodes.length; rIdx += 1) {
+      const ret = retiredBlockedNodes[rIdx];
+      const line = `// [RETIRED: ${ret.id}${ret.supersededBy ? ` -> Superseded by ${ret.supersededBy}` : ''}${ret.retiredAt ? ` (retired ${ret.retiredAt})` : ''}]`;
+      const candidateHeader = [...headerLines, line].join('\n');
+      if (estimateTokens(candidateHeader) + 2 <= effectiveBudget) {
+        headerLines.push(line);
+      } else {
+        omittedRetiredCount = retiredBlockedNodes.length - rIdx;
+        break;
+      }
+    }
+    if (omittedRetiredCount > 0) {
+      const overflowLine = `// [RETIRED: +${omittedRetiredCount} more omitted for token budget]`;
+      if (estimateTokens([...headerLines, overflowLine].join('\n')) + 2 <= effectiveBudget) {
+        headerLines.push(overflowLine);
+      }
     }
     const headerBlock = headerLines.join('\n');
-    let usedTokens = estimateTokens(headerBlock) + 2;
+    let usedTokens = estimateTokens(headerBlock);
 
     const traversedNodes = [];
     const bodySections = [headerBlock];
@@ -4662,6 +4795,14 @@ export function createHydraScopeEngine({
       });
     }
 
+    let contextText = bodySections.join('\n\n');
+    while (bodySections.length > 1 && estimateTokens(contextText) > effectiveBudget) {
+      bodySections.pop();
+      const removed = traversedNodes.pop();
+      if (removed) activeIncludedIds.delete(removed.id);
+      contextText = bodySections.join('\n\n');
+    }
+
     const retiredIds = new Set(retiredBlockedNodes.map((r) => r.id));
     const traversedEdges = [...traversedEdgeMap.values()].filter(
       (e) =>
@@ -4672,8 +4813,7 @@ export function createHydraScopeEngine({
     const activeDecisions = traversedNodes.filter(
       (n) => n.kind === 'adr' || n.kind === 'decision' || n.kind === 'invariant'
     );
-    const contextText = bodySections.join('\n\n');
-    const tokenCount = Math.min(effectiveBudget, estimateTokens(contextText));
+    const tokenCount = estimateTokens(contextText);
     const tokenSavingsRatio =
       fullRepoTokens > 0 ? Number(Math.max(0, (fullRepoTokens - tokenCount) / fullRepoTokens).toFixed(4)) : 0;
 
@@ -5137,6 +5277,29 @@ export function createHydraScopeEngine({
         );
       }
 
+      const SUPERSEDABLE_NODE_KINDS = new Set(['adr', 'decision', 'invariant']);
+      if (!SUPERSEDABLE_NODE_KINDS.has(String(oldNode.kind || '').toLowerCase())) {
+        return failHydraEnvelope(
+          tool,
+          'INVALID_DECISION_KIND',
+          `Node "${oldNode.id}" has kind "${oldNode.kind || 'unknown'}" and cannot be superseded as a decision (expected adr, decision, or invariant).`,
+          { oldId: oldNode.id, kind: oldNode.kind || null }
+        );
+      }
+
+      if (
+        oldNode.validFrom &&
+        isValidIsoDate(String(oldNode.validFrom).trim()) &&
+        cleanEffectiveAt < String(oldNode.validFrom).trim()
+      ) {
+        return failHydraEnvelope(
+          tool,
+          'INVALID_DATE',
+          `effectiveAt (${cleanEffectiveAt}) cannot be earlier than "${oldNode.id}" validFrom (${oldNode.validFrom}).`,
+          { oldId: oldNode.id, effectiveAt: cleanEffectiveAt, validFrom: oldNode.validFrom }
+        );
+      }
+
       if (oldNode.isCurrent === false) {
         return failHydraEnvelope(
           tool,
@@ -5234,16 +5397,17 @@ export function createHydraScopeEngine({
         try {
           persistSupersedeToSqlite(
             db,
-            activeGraph.workspaceName,
+            activeGraph.storageWorkspaceName || activeGraph.workspaceName,
             cleanNamespace,
             nextOldNode,
             newNode,
             newEdges
           );
         } catch (dbErr) {
+          const errCode = dbErr?.code === 'SUPERSEDE_CONFLICT' ? 'SUPERSEDE_CONFLICT' : 'STORAGE_ERROR';
           return failHydraEnvelope(
             tool,
-            'STORAGE_ERROR',
+            errCode,
             dbErr instanceof Error ? dbErr.message : String(dbErr),
             null
           );
