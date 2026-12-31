@@ -21,7 +21,8 @@ import {
 import {
   stripJsCommentsPreservingLiterals,
   maskStringAndTemplateBodies,
-  extractExportedDeclaratorNames
+  extractExportedDeclaratorNames,
+  extractStaticFromClauses
 } from './shared/js-code-scanner.js';
 
 export const HYDRASCOPE_SCHEMA_SQL = `
@@ -1650,10 +1651,11 @@ function extractRelativeImports(content, filePath = '') {
     }
   }
 
-  for (const match of maskedJs.matchAll(
-    /\b(?:import|export)\s+(?:type\s+)?(?:(?!\bimport\b|\bexport\b)[^;]){1,240}?\s+from\s*(['"])((?:\\.|(?!\1)[\s\S])*)\1/gd
-  )) {
-    const spec = sliceSpec(match, 2);
+  for (const stmt of extractStaticFromClauses(maskedJs, commentStrippedJs, {
+    includeExport: true,
+    skipTypeOnly: false
+  })) {
+    const spec = stmt.specifier;
     if (spec && (spec.startsWith('./') || spec.startsWith('../'))) {
       specifiers.push(spec);
     }
@@ -4027,6 +4029,92 @@ function hydrateLoadedWorkspaceRows(
   };
 }
 
+function migrateLegacyDefaultWorkspace(
+  db,
+  resolvedWorkspaceRoot,
+  legacyWsName,
+  allowEmpty,
+  namespace
+) {
+  const scopedWsName = buildDefaultStorageWorkspaceName(resolvedWorkspaceRoot, 'fintech-core');
+  const insertNodeStmt = getCachedStmt(db, SQL_INSERT_NODE);
+  const insertEdgeStmt = getCachedStmt(db, SQL_INSERT_EDGE);
+  const selectNodesStmt = getCachedStmt(db, SQL_SELECT_WS_NODES);
+  const selectEdgesStmt = getCachedStmt(db, SQL_SELECT_WS_EDGES);
+
+  let inTx = false;
+  try {
+    db.exec('BEGIN IMMEDIATE;');
+    inTx = true;
+
+    const existingScopedNodes = selectNodesStmt
+      .all(scopedWsName)
+      .filter((row) => !isWorkspaceMetaRow(row));
+    if (existingScopedNodes.length === 0) {
+      const legacyNodes = selectNodesStmt
+        .all(legacyWsName)
+        .filter((row) => !isWorkspaceMetaRow(row));
+      const legacyEdges = selectEdgesStmt.all(legacyWsName);
+      for (const row of legacyNodes) {
+        insertNodeStmt.run(
+          `${scopedWsName}::${row.node_id}`,
+          scopedWsName,
+          row.node_id,
+          row.surrogate_id,
+          row.kind,
+          row.title,
+          row.file_path,
+          row.content,
+          row.tokens,
+          row.valid_from,
+          row.retired_at,
+          row.is_current,
+          row.superseded_by,
+          row.metadata_json,
+          row.embedding,
+          row.updated_at_ms
+        );
+      }
+      for (const edge of legacyEdges) {
+        insertEdgeStmt.run(
+          `${scopedWsName}::${edge.from_id}|${edge.edge_type}|${edge.to_id}`,
+          scopedWsName,
+          edge.from_id,
+          edge.to_id,
+          edge.edge_type,
+          edge.weight,
+          edge.valid_from,
+          edge.metadata_json,
+          edge.created_at_ms
+        );
+      }
+    }
+
+    upsertWorkspacePointerStmtRun(
+      insertNodeStmt,
+      resolvedWorkspaceRoot,
+      scopedWsName,
+      allowEmpty,
+      Date.now(),
+      'fintech-core'
+    );
+
+    db.exec('COMMIT;');
+    inTx = false;
+  } catch (err) {
+    if (inTx) {
+      try {
+        db.exec('ROLLBACK;');
+      } catch {
+        /* ignore rollback error */
+      }
+    }
+    throw err;
+  }
+
+  return hydrateLoadedWorkspaceRows(db, scopedWsName, namespace, allowEmpty, 'fintech-core');
+}
+
 function loadGraphFromSqlite(db, namespace = 'brick-ontology', resolvedWorkspaceRoot = null) {
   if (!db) return null;
 
@@ -4044,17 +4132,21 @@ function loadGraphFromSqlite(db, namespace = 'brick-ontology', resolvedWorkspace
         ptrMeta.activeWorkspace || ptrRow.workspace_name || ''
       ).trim();
       if (!activeWsName) return null;
+      const allowEmpty = ptrMeta.emptyIngested === true;
       const displayWs =
         typeof ptrMeta.displayWorkspace === 'string' && ptrMeta.displayWorkspace.trim()
           ? ptrMeta.displayWorkspace.trim()
           : null;
-      return hydrateLoadedWorkspaceRows(
-        db,
-        activeWsName,
-        namespace,
-        ptrMeta.emptyIngested === true,
-        displayWs
-      );
+      if (activeWsName === 'fintech-core') {
+        return migrateLegacyDefaultWorkspace(
+          db,
+          resolvedWorkspaceRoot,
+          activeWsName,
+          allowEmpty,
+          namespace
+        );
+      }
+      return hydrateLoadedWorkspaceRows(db, activeWsName, namespace, allowEmpty, displayWs);
     }
 
     const anyPtr = getCachedStmt(db, SQL_HAS_ANY_ROOT_PTR).get();
@@ -4087,6 +4179,9 @@ function loadGraphFromSqlite(db, namespace = 'brick-ontology', resolvedWorkspace
   if (!topRow || !topRow.workspace_name) return null;
 
   const wsName = String(topRow.workspace_name);
+  if (resolvedWorkspaceRoot && wsName === 'fintech-core') {
+    return migrateLegacyDefaultWorkspace(db, resolvedWorkspaceRoot, wsName, false, namespace);
+  }
   const loaded = hydrateLoadedWorkspaceRows(db, wsName, namespace, false);
   if (loaded && resolvedWorkspaceRoot) {
     const insertNodeStmt = getCachedStmt(db, SQL_INSERT_NODE);

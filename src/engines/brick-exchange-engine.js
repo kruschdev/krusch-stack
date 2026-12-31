@@ -38,7 +38,8 @@ import {
   maskStringAndTemplateBodies,
   hasRuntimeIdentifierReference,
   stripTypeOnlyImportExport,
-  extractExportedDeclaratorNames
+  extractExportedDeclaratorNames,
+  extractStaticFromClauses
 } from './shared/js-code-scanner.js';
 import {
   BRICK_EXCHANGE_SCHEMA_SQL,
@@ -865,11 +866,41 @@ function transpileBrickSourceToCjs(source) {
   let stmtBoundary = true;
   let pendingBlockBrace = false;
   let pendingDeclHeader = false;
-  let pendingClassDecl = false;
+  const classDeclStack = [];
   const braceStack = [];
   const parenStack = [];
   const templateBraceStack = [];
   const exprTernaryStack = [];
+  const matchesClassFrame = (entry) =>
+    entry.braceDepth === braceStack.length &&
+    entry.parenDepth === parenStack.length &&
+    entry.bracketDepth === bracketDepth &&
+    entry.templateDepth === templateBraceStack.length;
+  const pruneClassDeclStack = () => {
+    while (classDeclStack.length > 0) {
+      const top = classDeclStack[classDeclStack.length - 1];
+      if (
+        braceStack.length < top.braceDepth ||
+        parenStack.length < top.parenDepth ||
+        bracketDepth < top.bracketDepth ||
+        templateBraceStack.length < top.templateDepth
+      ) {
+        classDeclStack.pop();
+      } else {
+        break;
+      }
+    }
+  };
+  const popTopClassIfSameFrame = () => {
+    if (
+      classDeclStack.length > 0 &&
+      matchesClassFrame(classDeclStack[classDeclStack.length - 1])
+    ) {
+      classDeclStack.pop();
+      return true;
+    }
+    return false;
+  };
 
   while (i < len) {
     const ch = code[i];
@@ -909,7 +940,6 @@ function transpileBrickSourceToCjs(source) {
       pendingControlKeyword = null;
       pendingBlockBrace = false;
       pendingDeclHeader = false;
-      pendingClassDecl = false;
       stmtBoundary = false;
       continue;
     }
@@ -918,7 +948,6 @@ function transpileBrickSourceToCjs(source) {
       pendingControlKeyword = null;
       pendingBlockBrace = false;
       pendingDeclHeader = false;
-      pendingClassDecl = false;
       const prevLen = templateBraceStack.length;
       i = consumeTemplateBody(code, i + 1, [], templateBraceStack, braceDepth);
       const openedExpr = templateBraceStack.length > prevLen;
@@ -941,7 +970,7 @@ function transpileBrickSourceToCjs(source) {
       pendingControlKeyword = null;
       pendingBlockBrace = false;
       pendingDeclHeader = false;
-      pendingClassDecl = false;
+      pruneClassDeclStack();
       const prevLen = templateBraceStack.length;
       i = consumeTemplateBody(code, i + 1, [], templateBraceStack, braceDepth);
       const openedExpr = templateBraceStack.length > prevLen;
@@ -978,7 +1007,6 @@ function transpileBrickSourceToCjs(source) {
       pendingControlKeyword = null;
       pendingBlockBrace = false;
       pendingDeclHeader = false;
-      pendingClassDecl = false;
       stmtBoundary = false;
       continue;
     }
@@ -1108,7 +1136,6 @@ function transpileBrickSourceToCjs(source) {
         pendingControlKeyword = null;
         pendingBlockBrace = false;
         pendingDeclHeader = false;
-        pendingClassDecl = false;
         stmtBoundary = false;
         canStartRegex = false;
       } else if (word === 'await' && pendingControlKeyword === 'for') {
@@ -1119,31 +1146,38 @@ function transpileBrickSourceToCjs(source) {
         pendingControlKeyword = word;
         pendingBlockBrace = BLOCK_BODY_KEYWORDS.has(word);
         pendingDeclHeader = false;
-        pendingClassDecl = false;
+        popTopClassIfSameFrame();
         stmtBoundary = false;
         canStartRegex = false;
       } else if (BLOCK_BODY_KEYWORDS.has(word)) {
         pendingControlKeyword = null;
         pendingBlockBrace = true;
         pendingDeclHeader = false;
-        pendingClassDecl = false;
+        popTopClassIfSameFrame();
         stmtBoundary = word === 'else' || word === 'do';
         canStartRegex = word === 'else' || word === 'do';
       } else if (word === 'function' && stmtBoundary) {
         pendingControlKeyword = null;
         pendingBlockBrace = false;
         pendingDeclHeader = true;
-        pendingClassDecl = false;
         stmtBoundary = false;
         canStartRegex = false;
       } else if (word === 'class' && stmtBoundary) {
         pendingControlKeyword = null;
         pendingBlockBrace = false;
         pendingDeclHeader = false;
-        pendingClassDecl = true;
+        classDeclStack.push({
+          braceDepth: braceStack.length,
+          parenDepth: parenStack.length,
+          bracketDepth,
+          templateDepth: templateBraceStack.length
+        });
         stmtBoundary = false;
         canStartRegex = false;
-      } else if (pendingDeclHeader || pendingClassDecl) {
+      } else if (
+        pendingDeclHeader ||
+        (classDeclStack.length > 0 && matchesClassFrame(classDeclStack[classDeclStack.length - 1]))
+      ) {
         pendingControlKeyword = null;
         pendingBlockBrace = false;
         stmtBoundary = false;
@@ -1169,7 +1203,6 @@ function transpileBrickSourceToCjs(source) {
       pendingControlKeyword = null;
       pendingBlockBrace = false;
       pendingDeclHeader = false;
-      pendingClassDecl = false;
       stmtBoundary = false;
       continue;
     }
@@ -1181,7 +1214,6 @@ function transpileBrickSourceToCjs(source) {
       pendingControlKeyword = null;
       pendingBlockBrace = false;
       pendingDeclHeader = false;
-      pendingClassDecl = false;
       stmtBoundary = false;
       continue;
     }
@@ -1194,7 +1226,6 @@ function transpileBrickSourceToCjs(source) {
         pendingControlKeyword = null;
         pendingBlockBrace = false;
         pendingDeclHeader = false;
-        pendingClassDecl = false;
         stmtBoundary = false;
         continue;
       }
@@ -1206,7 +1237,6 @@ function transpileBrickSourceToCjs(source) {
         pendingControlKeyword = null;
         pendingBlockBrace = false;
         pendingDeclHeader = false;
-        pendingClassDecl = false;
         stmtBoundary = false;
         continue;
       }
@@ -1216,7 +1246,6 @@ function transpileBrickSourceToCjs(source) {
       pendingControlKeyword = null;
       pendingBlockBrace = false;
       pendingDeclHeader = false;
-      pendingClassDecl = false;
       stmtBoundary = false;
       continue;
     }
@@ -1249,6 +1278,7 @@ function transpileBrickSourceToCjs(source) {
       parenDepth = Math.max(0, parenDepth - 1);
       const frame = parenStack.length > 0 ? parenStack.pop() : 'expr';
       ternaryDepth = exprTernaryStack.length > 0 ? exprTernaryStack.pop() : 0;
+      pruneClassDeclStack();
       if (frame === 'control-header') {
         canStartRegex = true;
         pendingBlockBrace = true;
@@ -1267,31 +1297,35 @@ function transpileBrickSourceToCjs(source) {
     }
 
     if (ch === '{') {
-      const isBlockBrace = pendingBlockBrace || pendingClassDecl || stmtBoundary;
-      braceStack.push(isBlockBrace ? 'block' : 'expr');
+      const isClassBodyBrace = popTopClassIfSameFrame();
+      const isBlockBrace = pendingBlockBrace || isClassBodyBrace || stmtBoundary;
+      braceStack.push({
+        kind: isBlockBrace ? 'block' : 'expr',
+        parenDepth: parenStack.length,
+        bracketDepth
+      });
       exprTernaryStack.push(ternaryDepth);
       ternaryDepth = 0;
       braceDepth += 1;
       pendingBlockBrace = false;
       pendingDeclHeader = false;
-      pendingClassDecl = false;
       stmtBoundary = isBlockBrace;
       canStartRegex = true;
     } else if (ch === '}') {
       braceDepth = Math.max(0, braceDepth - 1);
-      const braceKind = braceStack.length > 0 ? braceStack.pop() : 'block';
+      const braceFrame = braceStack.length > 0 ? braceStack.pop() : { kind: 'block', parenDepth: 0, bracketDepth: 0 };
       ternaryDepth = exprTernaryStack.length > 0 ? exprTernaryStack.pop() : 0;
+      pruneClassDeclStack();
       pendingBlockBrace = false;
       pendingDeclHeader = false;
-      pendingClassDecl = false;
-      const isBlockClose = braceKind === 'block';
+      const isBlockClose = braceFrame.kind === 'block';
       canStartRegex = isBlockClose;
       stmtBoundary = isBlockClose;
     } else if (ch === ';') {
       ternaryDepth = 0;
       pendingBlockBrace = false;
       pendingDeclHeader = false;
-      pendingClassDecl = false;
+      popTopClassIfSameFrame();
       canStartRegex = true;
       stmtBoundary = true;
     } else if (ch === '*' && pendingDeclHeader) {
@@ -1308,28 +1342,31 @@ function transpileBrickSourceToCjs(source) {
     } else if (ch === ']') {
       bracketDepth = Math.max(0, bracketDepth - 1);
       ternaryDepth = exprTernaryStack.length > 0 ? exprTernaryStack.pop() : 0;
+      pruneClassDeclStack();
       pendingBlockBrace = false;
       pendingDeclHeader = false;
-      if (parenStack.length === 0 && bracketDepth === 0) {
-        pendingClassDecl = false;
-      }
       canStartRegex = false;
       stmtBoundary = false;
     } else if ((ch === '+' && next === '+') || (ch === '-' && next === '-')) {
       i += 2;
       pendingBlockBrace = false;
       pendingDeclHeader = false;
-      pendingClassDecl = false;
       canStartRegex = false;
+      stmtBoundary = false;
+      continue;
+    } else if (ch === '=' && next === '>') {
+      i += 2;
+      pendingBlockBrace = true;
+      pendingDeclHeader = false;
+      popTopClassIfSameFrame();
+      canStartRegex = true;
       stmtBoundary = false;
       continue;
     } else if (ch === '?' && next === '?') {
       i += 2;
       pendingBlockBrace = false;
       pendingDeclHeader = false;
-      if (parenStack.length === 0 && bracketDepth === 0) {
-        pendingClassDecl = false;
-      }
+      popTopClassIfSameFrame();
       canStartRegex = true;
       stmtBoundary = false;
       continue;
@@ -1337,30 +1374,32 @@ function transpileBrickSourceToCjs(source) {
       ternaryDepth += 1;
       pendingBlockBrace = false;
       pendingDeclHeader = false;
-      if (parenStack.length === 0 && bracketDepth === 0) {
-        pendingClassDecl = false;
-      }
+      popTopClassIfSameFrame();
       canStartRegex = true;
       stmtBoundary = false;
     } else if (ch === ':') {
       pendingBlockBrace = false;
       pendingDeclHeader = false;
-      if (parenStack.length === 0 && bracketDepth === 0) {
-        pendingClassDecl = false;
-      }
+      popTopClassIfSameFrame();
       if (ternaryDepth > 0) {
         ternaryDepth -= 1;
         stmtBoundary = false;
       } else {
-        const inBlockFrame = braceStack.length === 0 || braceStack[braceStack.length - 1] === 'block';
-        stmtBoundary = inBlockFrame && parenStack.length === 0 && bracketDepth === 0;
+        const topBrace = braceStack.length > 0 ? braceStack[braceStack.length - 1] : null;
+        const inBlockFrame = topBrace === null || topBrace.kind === 'block';
+        const refParenDepth = topBrace ? topBrace.parenDepth : 0;
+        const refBracketDepth = topBrace ? topBrace.bracketDepth : 0;
+        stmtBoundary =
+          inBlockFrame &&
+          parenStack.length === refParenDepth &&
+          bracketDepth === refBracketDepth;
       }
       canStartRegex = true;
     } else {
       pendingBlockBrace = false;
       pendingDeclHeader = false;
-      if ((ch === ',' || ch === '=') && parenStack.length === 0 && bracketDepth === 0) {
-        pendingClassDecl = false;
+      if (ch === ',' || ch === '=') {
+        popTopClassIfSameFrame();
       }
       canStartRegex = true;
       stmtBoundary = false;
@@ -1936,11 +1975,12 @@ function parseFileSymbolsAndImports(source, relPath) {
     exportsSet.add(m[1]);
   }
 
-  for (const m of masked.matchAll(
-    /\bimport\s+(?!type\b)((?:(?!\bimport\b|\bexport\b)[^;])*?)\s+from\s*(['"])((?:\\.|(?!\2)[\s\S])*)\2/gd
-  )) {
-    const clause = sliceMatch(m, 1).trim();
-    const specifier = sliceMatch(m, 3).trim();
+  for (const imp of extractStaticFromClauses(masked, cleaned, {
+    includeExport: false,
+    skipTypeOnly: true
+  })) {
+    const clause = imp.clause.trim();
+    const specifier = imp.specifier.trim();
     const names = [];
     const braceMatch = /\{([^}]+)\}/.exec(clause);
     if (braceMatch) {
