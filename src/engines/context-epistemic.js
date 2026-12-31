@@ -139,8 +139,8 @@ export function detectStackConflicts(activeItems = [], domainTerms = []) {
       .replace(/\b(?:v|version|note|log|step|milestone|batch|slot|tier|turn|session|sprint|week|day|phase|part|id)\s*#?\d+(?:\/\d+)?\b/g, ' ')
       .replace(/\b(?:january|february|march|april|may|june|july|august|september|october|november|december)\s+\d+(?:,\s*\d{4})?\b/g, ' ')
       .replace(/\b(?:19|20)\d{2}\b/g, ' ')
-      .replace(/([a-z0-9_])\s*[:=]\s*(?=\d)/g, '$1 ')
       .replace(/\b(?:exactly|strictly|only|just|about|around|roughly|approximately|nearly|almost|set\s+to|of|is|are|was|were)\b/g, ' ')
+      .replace(/([a-z0-9_])\s*[:=]\s*(?=\d)/g, '$1 ')
       .replace(/\s+/g, ' ');
     const entries = [];
     for (const m of cleaned.matchAll(NUMBER_CONTEXT_REGEX)) {

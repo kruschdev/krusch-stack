@@ -517,8 +517,8 @@ function maskPythonPreservingNewlines(source) {
               continue;
             }
             if (cur === '}') {
-              fStack.pop();
-              out[i] = ' ';
+              const popped = fStack.pop();
+              out[i] = popped?.isField ? ';' : ' ';
               i += 1;
               continue;
             }
@@ -602,8 +602,8 @@ function maskPythonPreservingNewlines(source) {
             continue;
           }
           if (cur === '}') {
-            fStack.pop();
-            out[i] = fStack.length === 0 ? ' ' : '}';
+            const popped = fStack.pop();
+            out[i] = popped?.isField ? ';' : (fStack.length === 0 ? ' ' : '}');
             i += 1;
             continue;
           }
@@ -772,6 +772,23 @@ function skipArrowTrivia(source, masked, startIndex) {
   return i;
 }
 
+const UNARY_PREFIX_KEYWORDS = new Set([
+  'return',
+  'throw',
+  'case',
+  'else',
+  'default',
+  'typeof',
+  'void',
+  'delete',
+  'in',
+  'instanceof',
+  'await',
+  'yield',
+  'of',
+  'new'
+]);
+
 /**
  * Determine whether the expression ending before `lineEndIdx` (skipping blank and comment-only
  * lines back to `minIdx`) finishes with a syntactically incomplete continuation operator.
@@ -799,13 +816,53 @@ function isIncompleteExpressionLineEnd(commentsOnly, masked, lineEndIdx, minIdx 
   if (masked[idx] !== ch) {
     return false;
   }
+  if (ch === '!') {
+    // Distinguish prefix logical negation (`!`) from postfix TS non-null assertion (`val!`, `fn()!`).
+    let beforeIdx = idx - 1;
+    while (beforeIdx >= minIdx) {
+      const bc = commentsOnly[beforeIdx];
+      if (bc === ' ' || bc === '\t') {
+        beforeIdx -= 1;
+        continue;
+      }
+      break;
+    }
+    if (beforeIdx < minIdx || commentsOnly[beforeIdx] === '\n' || commentsOnly[beforeIdx] === '\r') {
+      return true;
+    }
+    const bch = commentsOnly[beforeIdx];
+    if (
+      bch === ')' ||
+      bch === ']' ||
+      bch === '}' ||
+      bch === "'" ||
+      bch === '"' ||
+      bch === '`' ||
+      (bch === '/' && masked[beforeIdx] !== '/')
+    ) {
+      return false;
+    }
+    if (/[A-Za-z0-9_$]/.test(bch)) {
+      let wStart = beforeIdx;
+      while (wStart > minIdx && /[A-Za-z0-9_$]/.test(commentsOnly[wStart - 1])) {
+        wStart -= 1;
+      }
+      const word = commentsOnly.slice(wStart, beforeIdx + 1);
+      const beforeWord = wStart - 1 >= minIdx ? commentsOnly[wStart - 1] : '';
+      if (beforeWord !== '.' && UNARY_PREFIX_KEYWORDS.has(word)) {
+        return true;
+      }
+      return false;
+    }
+    return true;
+  }
   if (ch === '(' || ch === '[' || ch === '?' || ch === ':' || ch === '=') {
     return true;
   }
   if (ch === '>') {
     if (prev === '/') return false;
     const prefix = commentsOnly.slice(Math.max(0, idx - 64), idx + 1);
-    if (/<\/[A-Za-z0-9_.:-]*>$/.test(prefix)) return false;
+    if (/<\/(?:[A-Za-z0-9_.:-]*\s*)?>$/.test(prefix)) return false;
     return true;
   }
   if (ch === '.') {
@@ -847,8 +904,147 @@ function startsWithContinuationOperator(commentsOnly, masked, fromIdx) {
   if (ch === '?' || ch === ':') return true;
   if (ch === '&' && next === '&') return true;
   if (ch === '|' && next === '|') return true;
-  if (ch === '.' && next !== '.') return true;
+  if (ch === '.' && next !== '.' && !/[0-9]/.test(next)) return true;
   return false;
+}
+
+/**
+ * If `masked[ltIdx]` starts a balanced TypeScript type-argument list immediately after an
+ * identifier and followed by `(`, return the index of the closing `>`; otherwise -1.
+ * @param {string} masked
+ * @param {number} ltIdx
+ * @param {number} minIdx
+ * @returns {number}
+ */
+function findTsTypeArgsEnd(masked, ltIdx, minIdx) {
+  if (masked[ltIdx] !== '<') return -1;
+  let prev = ltIdx - 1;
+  while (prev >= minIdx && (masked[prev] === ' ' || masked[prev] === '\t')) prev -= 1;
+  if (prev < minIdx || !/[A-Za-z0-9_$]/.test(masked[prev])) return -1;
+  let wStart = prev;
+  while (wStart > minIdx && /[A-Za-z0-9_$]/.test(masked[wStart - 1])) wStart -= 1;
+  const word = masked.slice(wStart, prev + 1);
+  const beforeWord = wStart - 1 >= minIdx ? masked[wStart - 1] : '';
+  if (beforeWord !== '.' && UNARY_PREFIX_KEYWORDS.has(word)) return -1;
+
+  let depth = 1;
+  let j = ltIdx + 1;
+  const len = masked.length;
+  while (j < len && depth > 0) {
+    const c = masked[j];
+    const next = j + 1 < len ? masked[j + 1] : '';
+    if (c === '<') {
+      depth += 1;
+    } else if (c === '>') {
+      depth -= 1;
+      if (depth === 0) break;
+    } else if (c === '=' && next === '>') {
+      j += 2;
+      continue;
+    } else if (
+      c === ';' ||
+      c === '\n' ||
+      c === '\r' ||
+      c === '=' ||
+      (c === '&' && next === '&') ||
+      (c === '|' && next === '|')
+    ) {
+      return -1;
+    }
+    j += 1;
+  }
+  if (depth !== 0 || j >= len) return -1;
+  let after = j + 1;
+  while (after < len && (masked[after] === ' ' || masked[after] === '\t')) after += 1;
+  if (after >= len || masked[after] !== '(') return -1;
+  return j;
+}
+
+/**
+ * Check whether the position immediately preceding `ltIdx` can start a JSX element expression
+ * (as opposed to a binary `<` comparison).
+ * @param {string} masked
+ * @param {number} ltIdx
+ * @param {number} minIdx
+ * @returns {boolean}
+ */
+function isJsxStartContext(masked, ltIdx, minIdx) {
+  let prev = ltIdx - 1;
+  while (
+    prev >= minIdx &&
+    (masked[prev] === ' ' || masked[prev] === '\t' || masked[prev] === '\n' || masked[prev] === '\r')
+  ) {
+    prev -= 1;
+  }
+  if (prev < minIdx) return true;
+  const p = masked[prev];
+  if (p === '>' && prev > minIdx && masked[prev - 1] === '=') return true;
+  if ('([{?,:=&|!+-%^~;'.includes(p)) return true;
+  if (/[A-Za-z0-9_$]/.test(p)) {
+    let wStart = prev;
+    while (wStart > minIdx && /[A-Za-z0-9_$]/.test(masked[wStart - 1])) wStart -= 1;
+    const word = masked.slice(wStart, prev + 1);
+    const beforeWord = wStart - 1 >= minIdx ? masked[wStart - 1] : '';
+    if (beforeWord !== '.' && UNARY_PREFIX_KEYWORDS.has(word)) return true;
+  }
+  return false;
+}
+
+/**
+ * Match a JSX closing tag (`</Tag>` or `</>`) at `ltIdx` in masked source.
+ * @param {string} masked
+ * @param {number} ltIdx
+ * @returns {{ endIdx: number } | null}
+ */
+function matchJsxClosingTag(masked, ltIdx) {
+  if (masked[ltIdx] !== '<' || masked[ltIdx + 1] !== '/') return null;
+  const m = masked
+    .slice(ltIdx, Math.min(masked.length, ltIdx + 128))
+    .match(/^<\/(?:[A-Za-z_$][A-Za-z0-9_.:-]*\s*)?>/);
+  return m ? { endIdx: ltIdx + m[0].length } : null;
+}
+
+/**
+ * Match a JSX opening tag (`<Tag ...>`, `<>`) or self-closing tag (`<Icon />`) at `ltIdx` in masked source.
+ * @param {string} masked
+ * @param {number} ltIdx
+ * @returns {{ selfClosing: boolean, endIdx: number } | null}
+ */
+function matchJsxOpeningTag(masked, ltIdx) {
+  if (masked[ltIdx] !== '<') return null;
+  if (masked[ltIdx + 1] === '>') {
+    return { selfClosing: false, endIdx: ltIdx + 2 };
+  }
+  const head = masked
+    .slice(ltIdx, Math.min(masked.length, ltIdx + 128))
+    .match(/^<([A-Za-z_$][A-Za-z0-9_.:-]*)(?=[\s/>])/);
+  if (!head) return null;
+  let j = ltIdx + head[0].length;
+  let bDepth = 0;
+  let pDepth = 0;
+  let kDepth = 0;
+  while (j < masked.length) {
+    const c = masked[j];
+    if (c === '{') bDepth += 1;
+    else if (c === '}') bDepth = Math.max(0, bDepth - 1);
+    else if (c === '(') pDepth += 1;
+    else if (c === ')') pDepth = Math.max(0, pDepth - 1);
+    else if (c === '[') kDepth += 1;
+    else if (c === ']') kDepth = Math.max(0, kDepth - 1);
+    else if (bDepth === 0 && pDepth === 0 && kDepth === 0) {
+      if (c === '/' && masked[j + 1] === '>') {
+        return { selfClosing: true, endIdx: j + 2 };
+      }
+      if (c === '>') {
+        return { selfClosing: false, endIdx: j + 1 };
+      }
+      if (c === ';' || c === '<') {
+        return null;
+      }
+    }
+    j += 1;
+  }
+  return null;
 }
 
 /**
@@ -862,6 +1058,8 @@ function findConciseExpressionEnd(masked, startIndex, commentsOnly = '') {
   let paren = 0;
   let bracket = 0;
   let curly = 0;
+  /** @type {Array<{ kind: 'jsx' } | { kind: 'expr', paren: number, bracket: number, curly: number }>} */
+  const jsxStack = [];
   let maskedLiteralKind = null;
   let inRegexClass = false;
   let i = startIndex;
@@ -915,6 +1113,67 @@ function findConciseExpressionEnd(masked, startIndex, commentsOnly = '') {
         continue;
       }
     }
+
+    const top = jsxStack.length > 0 ? jsxStack[jsxStack.length - 1] : null;
+    const inJsxText = top !== null && top.kind === 'jsx';
+
+    if (ch === '<') {
+      if (inJsxText) {
+        const closeTag = matchJsxClosingTag(masked, i);
+        if (closeTag) {
+          jsxStack.pop();
+          i = closeTag.endIdx;
+          continue;
+        }
+        const openTag = matchJsxOpeningTag(masked, i);
+        if (openTag) {
+          if (!openTag.selfClosing) {
+            jsxStack.push({ kind: 'jsx' });
+          }
+          i = openTag.endIdx;
+          continue;
+        }
+      } else {
+        const typeArgsEnd = findTsTypeArgsEnd(masked, i, startIndex);
+        if (typeArgsEnd >= 0) {
+          i = typeArgsEnd + 1;
+          continue;
+        }
+        if (isJsxStartContext(masked, i, startIndex)) {
+          const openTag = matchJsxOpeningTag(masked, i);
+          if (openTag) {
+            if (!openTag.selfClosing) {
+              jsxStack.push({ kind: 'jsx' });
+            }
+            i = openTag.endIdx;
+            continue;
+          }
+        }
+      }
+    }
+
+    if (inJsxText) {
+      if (ch === '{') {
+        jsxStack.push({ kind: 'expr', paren: 0, bracket: 0, curly: 0 });
+      }
+      i += 1;
+      continue;
+    }
+
+    if (top !== null && top.kind === 'expr') {
+      if (ch === '(') top.paren += 1;
+      else if (ch === ')') top.paren = Math.max(0, top.paren - 1);
+      else if (ch === '[') top.bracket += 1;
+      else if (ch === ']') top.bracket = Math.max(0, top.bracket - 1);
+      else if (ch === '{') top.curly += 1;
+      else if (ch === '}') {
+        if (top.curly > 0) top.curly -= 1;
+        else jsxStack.pop();
+      }
+      i += 1;
+      continue;
+    }
+
     if (ch === '(') paren += 1;
     else if (ch === ')') {
       if (paren === 0) break;
@@ -1306,6 +1565,160 @@ const JAVA_KEYWORDS = new Set([
   'synchronized', 'return', 'new', 'throw', 'throws', 'super', 'this', 'assert'
 ]);
 
+const JAVA_NON_TYPE_KEYWORDS = new Set([
+  'return',
+  'throw',
+  'new',
+  'case',
+  'else',
+  'do',
+  'assert',
+  'yield',
+  'package',
+  'import',
+  'break',
+  'continue',
+  'if',
+  'while',
+  'for',
+  'switch',
+  'try',
+  'catch',
+  'finally',
+  'synchronized',
+  'true',
+  'false',
+  'null',
+  'this',
+  'super',
+  'extends',
+  'implements',
+  'throws',
+  'instanceof',
+  'class',
+  'interface',
+  'enum',
+  'record'
+]);
+
+function splitTopLevelCommas(text) {
+  let angle = 0;
+  let paren = 0;
+  let bracket = 0;
+  let start = 0;
+  const parts = [];
+  for (let i = 0; i < text.length; i += 1) {
+    const c = text[i];
+    if (c === '<') angle += 1;
+    else if (c === '>') angle = Math.max(0, angle - 1);
+    else if (c === '(') paren += 1;
+    else if (c === ')') paren = Math.max(0, paren - 1);
+    else if (c === '[') bracket += 1;
+    else if (c === ']') bracket = Math.max(0, bracket - 1);
+    else if (c === ',' && angle === 0 && paren === 0 && bracket === 0) {
+      parts.push(text.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(text.slice(start));
+  return parts;
+}
+
+function collectJavaShadowedNames(maskedSignature, maskedBody) {
+  const shadowed = new Set();
+
+  // 1. Method parameters: locate parameter (...) before optional `throws ...`
+  const sigNoThrows = maskedSignature.replace(/\bthrows\s+[A-Za-z0-9_.,\s$]+$/, '').trimEnd();
+  if (sigNoThrows.endsWith(')')) {
+    let depth = 0;
+    let paramOpen = -1;
+    for (let i = sigNoThrows.length - 1; i >= 0; i -= 1) {
+      const c = sigNoThrows[i];
+      if (c === ')') depth += 1;
+      else if (c === '(') {
+        depth -= 1;
+        if (depth === 0) {
+          paramOpen = i;
+          break;
+        }
+      }
+    }
+    if (paramOpen >= 0) {
+      const paramText = sigNoThrows.slice(paramOpen + 1, sigNoThrows.length - 1);
+      for (const rawPart of splitTopLevelCommas(paramText)) {
+        const cleaned = rawPart
+          .replace(/@[A-Za-z_$][\w$]*(?:\([^)]*\))?/g, ' ')
+          .replace(/(\[\s*\])+$/g, '')
+          .trim();
+        if (!cleaned) continue;
+        const m = cleaned.match(/([A-Za-z_$][\w$]*)$/);
+        if (m && !JAVA_KEYWORDS.has(m[1])) {
+          shadowed.add(m[1]);
+        }
+      }
+    }
+  }
+
+  // 2. Local variable declarations, multi-declarators, for-each/for/catch/try headers, instanceof patterns
+  const body = maskedBody.replace(/@[A-Za-z_$][\w$]*(?:\([^)]*\))?/g, ' ');
+  const localDeclRe = /(?:^|[;{}])\s*(?:final\s+)?([A-Za-z_$][\w$.]*(?:\s*<[^;{}]*>)?(?:\s*\[\s*\])*)\s+([A-Za-z_$][\w$]*)\s*(?:\[\s*\])*\s*(?:[=;]|,[^;{}]*)/g;
+  for (const m of body.matchAll(localDeclRe)) {
+    const typeLead = m[1].trim().split(/[\s<[.,]/)[0];
+    if (JAVA_NON_TYPE_KEYWORDS.has(typeLead)) continue;
+    const firstVar = m[2];
+    if (!JAVA_KEYWORDS.has(firstVar)) {
+      shadowed.add(firstVar);
+    }
+    const tail = m[0].slice(m[0].indexOf(firstVar) + firstVar.length);
+    const commaParts = splitTopLevelCommas(tail);
+    for (let k = 1; k < commaParts.length; k += 1) {
+      const nm = commaParts[k].trim().match(/^([A-Za-z_$][\w$]*)\s*(?:\[\s*\])*\s*(?:[=;]|$)/);
+      if (nm && !JAVA_KEYWORDS.has(nm[1])) {
+        shadowed.add(nm[1]);
+      }
+    }
+  }
+
+  const headerVarRe = /\b(?:for|catch|try)\s*\(([^()]*)\)/g;
+  for (const m of body.matchAll(headerVarRe)) {
+    const inner = m[1].trim();
+    if (!inner) continue;
+    for (const clause of inner.split(';')) {
+      const cTrim = clause.trim();
+      if (!cTrim) continue;
+      const forEach = cTrim.match(/^(?:final\s+)?([A-Za-z_$][\w$.]*(?:\s*<[^:]*>)?(?:\s*\[\s*\])*)\s+([A-Za-z_$][\w$]*)\s*(?:\[\s*\])*\s*:/);
+      if (forEach) {
+        const typeLead = forEach[1].trim().split(/[\s<[.,]/)[0];
+        if (!JAVA_NON_TYPE_KEYWORDS.has(typeLead) && !JAVA_KEYWORDS.has(forEach[2])) {
+          shadowed.add(forEach[2]);
+        }
+        continue;
+      }
+      const catchMatch = cTrim.match(/^(?:final\s+)?[A-Za-z_$][\w$.]*(?:\s*\|\s*[A-Za-z_$][\w$.]*)*\s+([A-Za-z_$][\w$]*)$/);
+      if (catchMatch && !JAVA_KEYWORDS.has(catchMatch[1])) {
+        shadowed.add(catchMatch[1]);
+        continue;
+      }
+      const declEq = cTrim.match(/^(?:final\s+)?([A-Za-z_$][\w$.]*(?:\s*<[^>]*>)?(?:\s*\[\s*\])*)\s+([A-Za-z_$][\w$]*)\s*(?:\[\s*\])*\s*=/);
+      if (declEq) {
+        const typeLead = declEq[1].trim().split(/[\s<[.,]/)[0];
+        if (!JAVA_NON_TYPE_KEYWORDS.has(typeLead) && !JAVA_KEYWORDS.has(declEq[2])) {
+          shadowed.add(declEq[2]);
+        }
+      }
+    }
+  }
+
+  const instanceofRe = /\binstanceof\s+(?:final\s+)?[A-Za-z_$][\w$.]*(?:\s*<[^>]*>)?(?:\s*\[\s*\])*\s+([A-Za-z_$][\w$]*)/g;
+  for (const m of body.matchAll(instanceofRe)) {
+    if (!JAVA_KEYWORDS.has(m[1])) {
+      shadowed.add(m[1]);
+    }
+  }
+
+  return shadowed;
+}
+
 /**
  * Extract Java classes, interfaces, annotations (@interface), enums, records, methods,
  * constructors, static/standard import edges, and outbound call edges (krusch-git v1.2.3 parity).
@@ -1451,6 +1864,7 @@ export function parseJavaSymbols(source) {
     methodScopes.push({ startIdx: openBraceIdx, endIdx: closeBraceIdx });
 
     const signature = source.slice(declStartIdx, openBraceIdx).replace(/\s+/g, ' ').trim();
+    const maskedSignature = masked.slice(declStartIdx, openBraceIdx);
     const fullBody = source.slice(declStartIdx, closeBraceIdx + 1);
     const maskedBody = masked.slice(openBraceIdx + 1, closeBraceIdx);
     const snippet = lines.slice(startLine - 1, Math.min(endLine, startLine + 24)).join('\n');
@@ -1465,10 +1879,16 @@ export function parseJavaSymbols(source) {
       snippet
     });
 
-    pendingMethodCalls.push({ owner, methodName, qualifiedName, maskedBody });
+    pendingMethodCalls.push({
+      owner,
+      methodName,
+      qualifiedName,
+      maskedBody,
+      shadowedNames: collectJavaShadowedNames(maskedSignature, maskedBody)
+    });
   }
 
-  for (const { owner, methodName, qualifiedName, maskedBody } of pendingMethodCalls) {
+  for (const { owner, methodName, qualifiedName, maskedBody, shadowedNames } of pendingMethodCalls) {
     const sameClassMethods = owner ? declaredMethodsByOwner.get(owner.name) : null;
     const callRegex = /(?:([A-Za-z_$][\w$]*)\s*\.\s*)?([A-Za-z_$][\w$]*)\s*\(/g;
     for (const cMatch of maskedBody.matchAll(callRegex)) {
@@ -1485,13 +1905,14 @@ export function parseJavaSymbols(source) {
 
       let resolvedCallee = callee;
       let isDeclaredOwnerCall = false;
+      const isImportedOwnerCall = !shadowedNames.has(qualifier) && importedOwners.has(qualifier);
       if (qualifier === 'this' && beforeQual !== '.' && owner && sameClassMethods && sameClassMethods.has(callee)) {
         resolvedCallee = `${owner.name}.${callee}`;
         isDeclaredOwnerCall = true;
       } else if (
         qualifier &&
         beforeQual !== '.' &&
-        (declaredMethodsByOwner.get(qualifier)?.has(callee) || importedOwners.has(qualifier))
+        (declaredMethodsByOwner.get(qualifier)?.has(callee) || isImportedOwnerCall)
       ) {
         resolvedCallee = `${qualifier}.${callee}`;
         isDeclaredOwnerCall = true;

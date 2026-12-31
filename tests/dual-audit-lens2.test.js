@@ -1800,4 +1800,311 @@ describe('Dual Audit Lens 2 — Regression Suite (P0/P1 items 1..42)', () => {
     assert.equal(parsedMod[0].newPath, 'a/plan b/mod.js');
     assert.equal(parsedMod[0].filePath, 'a/plan b/mod.js');
   });
+
+  // === R05 P1 Regression Suite (Lens 2, Astra #1..#9 + Carbon #1) ===
+  test('R05-1 [P1]: Python f-string adjacent fields emit delimiter instead of phantom call edges', () => {
+    withTempWorkspace('lens2-r05-py-', ({ dir }) => {
+      fs.writeFileSync(
+        path.join(dir, 'fmt.py'),
+        [
+          'def fmt(n, m):',
+          '    return f"{n:=#06x} {(m + 1)}"',
+          '',
+          'def fmt_spec_and_call(n):',
+          '    return f"{n:#<10} {label(n)}"',
+          '',
+          'def fmt_dict_and_next(d, m):',
+          '    return f"{d[\'k\']} {(m + 2)}"',
+          '',
+          'def fmt_lambda(x, m):',
+          '    return f"{(lambda v: v + 1)(x)} {(m + 3)}"',
+          '',
+          'def fmt_nested(n, x):',
+          '    return f"{n:{width(x)}} {(n + 1)}"',
+          '',
+          'def fmt_walrus(x):',
+          '    return f"{(y := get_val(x))} {(y + 1)}"'
+        ].join('\n'),
+        'utf8'
+      );
+
+      const db = openStackDatabase({ dbPath: ':memory:' });
+      try {
+        const git = createGitEngine({ db, workspaceRoot: dir });
+        const idx = git.indexRepo({ repoPath: dir, repoName: 'r05-py' });
+        assert.equal(idx.ok, true);
+
+        const outOf = (sym) =>
+          git.dependencyGraph({ repo: 'r05-py', symbol: sym }).data.outbound.map((e) => e.to_symbol).sort();
+
+        assert.deepEqual(outOf('fmt'), [], 'Adjacent f-string fields must not merge into fmt -> n');
+        assert.deepEqual(outOf('fmt_spec_and_call'), ['label']);
+        assert.deepEqual(outOf('fmt_dict_and_next'), []);
+        assert.deepEqual(outOf('fmt_lambda'), []);
+        assert.deepEqual(outOf('fmt_nested'), ['width']);
+        assert.deepEqual(outOf('fmt_walrus'), ['get_val']);
+      } finally {
+        db.close();
+      }
+    });
+  });
+
+  test('R05-2/3/4/5 [P1]: Concise arrow handles prefix ! vs TS postfix !, JSX nesting/commas, TS type args, and decimal literals', () => {
+    withTempWorkspace('lens2-r05-arrows-', ({ dir }) => {
+      fs.writeFileSync(
+        path.join(dir, 'cases.tsx'),
+        [
+          'const deny = () => !',
+          '  allowed()',
+          'const afterDeny = () => doneDeny()',
+          'const valBang = () => val!',
+          'const afterValBang = () => nextVal()',
+          'const callBang = () => lookup()!',
+          'const afterCallBang = () => nextCall()',
+          'const ViewComma = () => <div>Hello, {label()}</div>;',
+          'const afterComma = () => doneComma()',
+          'const ViewSelfClose = () => <div>',
+          '  <Icon />',
+          '  {renderBody()}</div>;',
+          'const afterSelfClose = () => doneSelfClose()',
+          'const ViewNested = () => <div>',
+          '  <b>Hi</b>',
+          '  {renderNested()}</div>;',
+          'const afterNested = () => doneNested()',
+          'const ViewFrag = () => <>',
+          '  <span>A, {fragA()}</span>',
+          '  {fragB()}</>',
+          'const afterFrag = () => doneFrag()',
+          'const load = () => fetchAs<Key, Value>(getUrl());',
+          'const afterLoad = () => doneLoad()',
+          'const decStop = () => read()',
+          '.5 * afterDec()',
+          'const cmpStop = () => a < b',
+          'const afterCmp = () => doneCmp()'
+        ].join('\n'),
+        'utf8'
+      );
+
+      const db = openStackDatabase({ dbPath: ':memory:' });
+      try {
+        const git = createGitEngine({ db, workspaceRoot: dir });
+        const idx = git.indexRepo({ repoPath: dir, repoName: 'r05-arrows' });
+        assert.equal(idx.ok, true);
+
+        const symOf = (name) =>
+          git.fileSymbols({ repo: 'r05-arrows', file_path: 'cases.tsx' }).data.symbols.find((s) => s.symbol_name === name);
+        const outOf = (name) =>
+          git.dependencyGraph({ repo: 'r05-arrows', symbol: name }).data.outbound.map((e) => e.to_symbol).sort();
+
+        // Astra R05 #2: prefix ! continues, postfix ! stops
+        assert.equal(symOf('deny').end_line, 2, 'Prefix ! must continue onto next line');
+        assert.deepEqual(outOf('deny'), ['allowed']);
+        assert.deepEqual(outOf('afterDeny'), ['doneDeny']);
+
+        assert.equal(symOf('valBang').end_line, 4, 'Postfix val! must not absorb next line');
+        assert.deepEqual(outOf('valBang'), []);
+        assert.deepEqual(outOf('afterValBang'), ['nextVal']);
+
+        assert.equal(symOf('callBang').end_line, 6, 'Postfix lookup()! must not absorb next line');
+        assert.deepEqual(outOf('callBang'), ['lookup']);
+        assert.deepEqual(outOf('afterCallBang'), ['nextCall']);
+
+        // Astra R05 #3: JSX depth tracking across commas, self-closing tags, nested tags, and fragments
+        assert.equal(symOf('ViewComma').end_line, 8);
+        assert.deepEqual(outOf('ViewComma'), ['label']);
+        assert.deepEqual(outOf('afterComma'), ['doneComma']);
+
+        assert.equal(symOf('ViewSelfClose').end_line, 12);
+        assert.deepEqual(outOf('ViewSelfClose'), ['renderBody']);
+        assert.deepEqual(outOf('afterSelfClose'), ['doneSelfClose']);
+
+        assert.equal(symOf('ViewNested').end_line, 16);
+        assert.deepEqual(outOf('ViewNested'), ['renderNested']);
+        assert.deepEqual(outOf('afterNested'), ['doneNested']);
+
+        assert.equal(symOf('ViewFrag').end_line, 20);
+        assert.deepEqual(outOf('ViewFrag'), ['fragA', 'fragB']);
+        assert.deepEqual(outOf('afterFrag'), ['doneFrag']);
+
+        // Astra R05 #4: TS generic type-arg commas do not split concise arrow
+        assert.equal(symOf('load').end_line, 22);
+        assert.deepEqual(outOf('load'), ['getUrl']);
+        assert.deepEqual(outOf('afterLoad'), ['doneLoad']);
+
+        // Astra R05 #5: leading decimal literal does not continue concise arrow
+        assert.equal(symOf('decStop').end_line, 24);
+        assert.deepEqual(outOf('decStop'), ['read']);
+
+        // Binary < comparison does not trigger JSX depth
+        assert.equal(symOf('cmpStop').end_line, 26);
+        assert.deepEqual(outOf('cmpStop'), []);
+        assert.deepEqual(outOf('afterCmp'), ['doneCmp']);
+      } finally {
+        db.close();
+      }
+    });
+  });
+
+  test('R05-6 [P1]: Java shadowed parameters and locals do not resolve via importedOwners', () => {
+    const paramShadowed = parseJavaSymbols([
+      'package example;',
+      'import example.Ledger;',
+      'public class Service {',
+      '  public void run(Other Ledger) {',
+      '    Ledger.delete(1);',
+      '    Ledger.from("x");',
+      '  }',
+      '}'
+    ].join('\n'));
+    assert.ok(
+      !paramShadowed.edges.some((e) => e.from_symbol === 'Service.run' && e.to_symbol === 'Ledger.delete'),
+      `Param-shadowed Ledger must not resolve to importedOwners: ${JSON.stringify(paramShadowed.edges)}`
+    );
+    assert.ok(
+      !paramShadowed.edges.some((e) => e.from_symbol === 'Service.run' && e.to_symbol === 'Ledger.from'),
+      `Param-shadowed Ledger.from must not resolve to importedOwners: ${JSON.stringify(paramShadowed.edges)}`
+    );
+
+    const localShadowed = parseJavaSymbols([
+      'package example;',
+      'import example.Ledger;',
+      'public class LocalService {',
+      '  public void run() {',
+      '    final Other Ledger = new Other();',
+      '    Ledger.delete(1);',
+      '    Ledger.save(2);',
+      '  }',
+      '  public void unshadowed() {',
+      '    Ledger.delete(9);',
+      '  }',
+      '}'
+    ].join('\n'));
+    assert.ok(
+      !localShadowed.edges.some((e) => e.from_symbol === 'LocalService.run' && e.to_symbol === 'Ledger.delete'),
+      `Local-shadowed Ledger.delete must not resolve via importedOwners: ${JSON.stringify(localShadowed.edges)}`
+    );
+    assert.ok(
+      !localShadowed.edges.some((e) => e.from_symbol === 'LocalService.run' && e.to_symbol === 'Ledger.save'),
+      `Local-shadowed Ledger.save must not resolve via importedOwners: ${JSON.stringify(localShadowed.edges)}`
+    );
+    assert.ok(
+      localShadowed.edges.some((e) => e.from_symbol === 'LocalService.unshadowed' && e.to_symbol === 'Ledger.delete'),
+      `Unshadowed Ledger.delete must still resolve via importedOwners: ${JSON.stringify(localShadowed.edges)}`
+    );
+  });
+
+  test('R05-7/8 [P1]: context-engine masks !/re/ after control headers, blocks, and newlines, and rejects n < /re/ as closing tag', () => {
+    withTempWorkspace('lens2-r05-ctx-', ({ dir }) => {
+      const trapFiles = [
+        { name: 'if-cond.js', sym: 'fakeIfCond', line: "if (cond) !/'/.test(s);" },
+        { name: 'bare-block.js', sym: 'fakeBareBlock', line: "{ doWork(); } !/'/.test(s);" },
+        { name: 'if-block.js', sym: 'fakeIfBlock', line: "if (x) { a(); } !/'/.test(s);" },
+        { name: 'nl-call.js', sym: 'fakeNlCall', line: "const x = foo()\n!/'/.test(s)" },
+        { name: 'nl-num.js', sym: 'fakeNlNum', line: "const x = 1\n!/'/.test(s)" },
+        { name: 'nl-arr.js', sym: 'fakeNlArr', line: "const arr = [1, 2]\n!/'/.test(s)" },
+        { name: 'tsx-lt-regex.tsx', sym: 'fakeTsxLtRe', line: "const ok = n < /'/.source.length;" }
+      ];
+
+      const db = openStackDatabase({ dbPath: ':memory:' });
+      try {
+        for (const f of trapFiles) {
+          const content = `${f.line}\nconst note = 'example: function ${f.sym}() {}';\n`;
+          const totalLines = content.trimEnd().split('\n').length;
+          fs.writeFileSync(path.join(dir, f.name), content, 'utf8');
+          db.prepare(`
+            INSERT INTO git_symbols (repo_name, file_path, symbol_name, symbol_type, signature, start_line, end_line, symbol_hash, snippet)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `).run('demo', f.name, f.sym, 'function', `function ${f.sym}()`, totalLines, totalLines, `hash-${f.sym}`, `const note = 'example: function ${f.sym}() {}';`);
+
+          const drift = evaluateSpanDrift(
+            {
+              provenance_file: `gone-${f.name}`,
+              provenance_locator: 'L1',
+              quoted_sentence: `function ${f.sym}(arg) {}`,
+              anchor_hash: null
+            },
+            dir,
+            db
+          );
+          assert.equal(drift.status, 'STALE_DRIFT', `${f.name} must not falsely relocate`);
+          assert.equal(drift.moved_candidate, undefined, `${f.name} unexpected moved_candidate: ${JSON.stringify(drift)}`);
+        }
+
+        // Real declaration after if (ready) !/'/.test(text) && run(); MUST still be detected
+        const realAfterIf = "if (ready) !/'/.test(text) && run(); export function real() {}\n";
+        fs.writeFileSync(path.join(dir, 'real-after-if.js'), realAfterIf, 'utf8');
+        db.prepare(`
+          INSERT INTO git_symbols (repo_name, file_path, symbol_name, symbol_type, signature, start_line, end_line, symbol_hash, snippet)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run('demo', 'real-after-if.js', 'real', 'function', 'export function real()', 1, 1, 'hash-real-if', realAfterIf.trim());
+        const realIfDrift = evaluateSpanDrift(
+          {
+            provenance_file: 'old-real-if.js',
+            provenance_locator: 'L1',
+            quoted_sentence: 'export function real(oldArg) {}',
+            anchor_hash: null
+          },
+          dir,
+          db
+        );
+        assert.equal(realIfDrift.moved_candidate?.file, 'real-after-if.js', 'Real declaration after if (ready) !/\'/.test(text) must relocate');
+
+        // Division/non-null forms (same-line and across newline) MUST NOT open a regex literal
+        const divCases = [
+          'value! / 100',
+          'fn()! / 100',
+          '(a ?? b)! / 100',
+          'i++ / total',
+          'value!\n/ 100',
+          'i++\n/ total'
+        ];
+        for (let idx = 0; idx < divCases.length; idx += 1) {
+          const fname = `real-div-${idx}.ts`;
+          const sym = `realDiv${idx}`;
+          const content = `const r = ${divCases[idx]};\nexport function ${sym}() { return 1; }\n`;
+          const lineNo = content.trimEnd().split('\n').length;
+          fs.writeFileSync(path.join(dir, fname), content, 'utf8');
+          db.prepare(`
+            INSERT INTO git_symbols (repo_name, file_path, symbol_name, symbol_type, signature, start_line, end_line, symbol_hash, snippet)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `).run('demo', fname, sym, 'function', `export function ${sym}()`, lineNo, lineNo, `hash-${sym}`, `export function ${sym}() { return 1; }`);
+
+          const d = evaluateSpanDrift(
+            {
+              provenance_file: `old-${fname}`,
+              provenance_locator: 'L1',
+              quoted_sentence: `export function ${sym}(oldArg) { return 1; }`,
+              anchor_hash: null
+            },
+            dir,
+            db
+          );
+          assert.equal(d.moved_candidate?.file, fname, `Real declaration after ${divCases[idx]} must still relocate`);
+        }
+      } finally {
+        db.close();
+      }
+    });
+  });
+
+  test('R05-9 [P1]: context-epistemic strips numeric qualifiers before normalizing : and = separators', () => {
+    const a = { id: 1, status: 'active', category: 'decision', content: 'API database connection timeout: 30s' };
+    const b = { id: 2, status: 'active', category: 'decision', content: 'API database connection timeout: exactly 60s' };
+    const bEq = { id: 3, status: 'active', category: 'decision', content: 'API database connection timeout = strictly 60s' };
+
+    for (const [label, pair] of [
+      [': vs : exactly', [a, b]],
+      [': exactly vs :', [b, a]],
+      [': vs = strictly', [a, bEq]],
+      ['= strictly vs :', [bEq, a]]
+    ]) {
+      const conflicts = detectStackConflicts(pair, ['api', 'database', 'connection', 'timeout']);
+      assert.equal(conflicts.length, 1, `Expected 1 conflict for ${label}, got ${JSON.stringify(conflicts)}`);
+      assert.equal(conflicts[0].conflict_type, 'value_contradiction');
+
+      const packed = packStackTokenBudget(pair, 4000, ['api', 'database', 'connection', 'timeout']);
+      assert.equal(packed.conflicts.length, 1, `Expected 1 packed conflict for ${label}, got ${JSON.stringify(packed.conflicts)}`);
+      assert.equal(packed.conflicts[0].conflict_type, 'value_contradiction');
+    }
+  });
 });

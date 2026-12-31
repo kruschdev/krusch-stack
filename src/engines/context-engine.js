@@ -292,7 +292,6 @@ function isDeclarationLineForSymbol(line, symbolName) {
  * @param {string} [filePath='']
  * @returns {string}
  */
-const MARKUP_OR_JSX_EXT_RE = /\.(?:jsx|tsx|html|xml|svg|md)$/i;
 const REGEX_PREFIX_CHARS = '([{,;:=!&|?~^+-*%<>';
 const REGEX_PREFIX_KEYWORDS = new Set([
   'return',
@@ -308,6 +307,18 @@ const REGEX_PREFIX_KEYWORDS = new Set([
   'await',
   'yield'
 ]);
+const CONTROL_HEADER_KEYWORDS = new Set(['if', 'while', 'for', 'with', 'switch', 'catch']);
+const BLOCK_PREFIX_KEYWORDS = new Set([
+  'else',
+  'do',
+  'try',
+  'finally',
+  'catch',
+  'class',
+  'interface',
+  'enum',
+  'namespace'
+]);
 
 function maskCodeLiteralsAndComments(text, filePath = '') {
   const input = String(text ?? '');
@@ -315,12 +326,17 @@ function maskCodeLiteralsAndComments(text, filePath = '') {
   const out = new Array(len);
   const fpLower = String(filePath || '').toLowerCase();
   const isPython = fpLower.endsWith('.py');
-  const isMarkupOrJsx = MARKUP_OR_JSX_EXT_RE.test(fpLower);
   let i = 0;
   let prevNonSpace = '';
   let prevEndsExpr = false;
   let prevWasPostfixUpdate = false;
   let prevWasNonNullBang = false;
+  let prevWasHeaderCloseParen = false;
+  let prevWasArrow = false;
+  /** @type {boolean[]} true = control-flow statement header parens */
+  const parenStack = [];
+  /** @type {boolean[]} true = block-statement body braces */
+  const braceStack = [];
   let currentWord = '';
   let wordStartedAfterDot = false;
   let prevWord = '';
@@ -369,7 +385,12 @@ function maskCodeLiteralsAndComments(text, filePath = '') {
           i += 2;
           break;
         }
-        out[i] = input[i] === '\n' || input[i] === '\r' ? input[i] : ' ';
+        if (input[i] === '\n' || input[i] === '\r') {
+          prevEndsExpr = false;
+          out[i] = input[i];
+        } else {
+          out[i] = ' ';
+        }
         i += 1;
       }
       continue;
@@ -379,8 +400,9 @@ function maskCodeLiteralsAndComments(text, filePath = '') {
       const effectiveWord = currentWord || prevWord;
       const effectiveAfterDot = currentWord ? wordStartedAfterDot : prevWordAfterDot;
       const isClosingTagSlash =
-        prevNonSpace === '<' &&
-        (isMarkupOrJsx || /^[A-Za-z_$][A-Za-z0-9_.:-]*>/.test(input.slice(i + 1)));
+        i > 0 &&
+        input[i - 1] === '<' &&
+        /^(?:[A-Za-z_$][A-Za-z0-9_.:-]*\s*)?>/.test(input.slice(i + 1));
       const isRegexStart =
         !isClosingTagSlash &&
         !prevWasPostfixUpdate &&
@@ -419,6 +441,8 @@ function maskCodeLiteralsAndComments(text, filePath = '') {
           prevEndsExpr = true;
           prevWasPostfixUpdate = false;
           prevWasNonNullBang = false;
+          prevWasHeaderCloseParen = false;
+          prevWasArrow = false;
           currentWord = '';
           wordStartedAfterDot = false;
           prevWord = '';
@@ -457,6 +481,8 @@ function maskCodeLiteralsAndComments(text, filePath = '') {
       prevEndsExpr = true;
       prevWasPostfixUpdate = false;
       prevWasNonNullBang = false;
+      prevWasHeaderCloseParen = false;
+      prevWasArrow = false;
       currentWord = '';
       wordStartedAfterDot = false;
       prevWord = '';
@@ -477,6 +503,8 @@ function maskCodeLiteralsAndComments(text, filePath = '') {
       prevEndsExpr = false;
       prevWasPostfixUpdate = isPostfix;
       prevWasNonNullBang = false;
+      prevWasHeaderCloseParen = false;
+      prevWasArrow = false;
       currentWord = '';
       wordStartedAfterDot = false;
       prevWord = '';
@@ -496,6 +524,8 @@ function maskCodeLiteralsAndComments(text, filePath = '') {
       prevEndsExpr = false;
       prevWasPostfixUpdate = false;
       prevWasNonNullBang = isNonNull;
+      prevWasHeaderCloseParen = false;
+      prevWasArrow = false;
       currentWord = '';
       wordStartedAfterDot = false;
       prevWord = '';
@@ -506,6 +536,9 @@ function maskCodeLiteralsAndComments(text, filePath = '') {
     out[i] = ch;
     if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
       flushWord();
+      if (ch === '\n' || ch === '\r') {
+        prevEndsExpr = false;
+      }
     } else if (/[A-Za-z0-9_$]/.test(ch)) {
       if (!currentWord) {
         wordStartedAfterDot = prevNonSpace === '.';
@@ -515,11 +548,47 @@ function maskCodeLiteralsAndComments(text, filePath = '') {
       prevEndsExpr = true;
       prevWasPostfixUpdate = false;
       prevWasNonNullBang = false;
+      prevWasHeaderCloseParen = false;
+      prevWasArrow = false;
     } else {
+      const effectiveWord = currentWord || prevWord;
+      const effectiveAfterDot = currentWord ? wordStartedAfterDot : prevWordAfterDot;
+      let nextEndsExpr = false;
+      let nextHeaderCloseParen = false;
+      let nextWasArrow = false;
+
+      if (ch === '(') {
+        const isControlHeader = !effectiveAfterDot && CONTROL_HEADER_KEYWORDS.has(effectiveWord);
+        parenStack.push(isControlHeader);
+      } else if (ch === ')') {
+        const wasHeaderParen = parenStack.length > 0 ? parenStack.pop() : false;
+        nextEndsExpr = !wasHeaderParen;
+        nextHeaderCloseParen = wasHeaderParen;
+      } else if (ch === '{') {
+        const isBlockPrefixKw = !effectiveAfterDot && BLOCK_PREFIX_KEYWORDS.has(effectiveWord);
+        const isObjectLiteral =
+          !isBlockPrefixKw &&
+          !prevWasHeaderCloseParen &&
+          !prevWasArrow &&
+          prevNonSpace !== ')' &&
+          ((prevNonSpace !== '' && '=([,?:!&|~^+-*/%<'.includes(prevNonSpace)) ||
+            (!effectiveAfterDot && REGEX_PREFIX_KEYWORDS.has(effectiveWord)));
+        braceStack.push(!isObjectLiteral);
+      } else if (ch === '}') {
+        const wasBlockBrace = braceStack.length > 0 ? braceStack.pop() : false;
+        nextEndsExpr = !wasBlockBrace;
+      } else if (ch === ']') {
+        nextEndsExpr = true;
+      } else if (ch === '>' && i > 0 && input[i - 1] === '=') {
+        nextWasArrow = true;
+      }
+
       prevNonSpace = ch;
-      prevEndsExpr = ch === ')' || ch === ']' || ch === '}';
+      prevEndsExpr = nextEndsExpr;
       prevWasPostfixUpdate = false;
       prevWasNonNullBang = false;
+      prevWasHeaderCloseParen = nextHeaderCloseParen;
+      prevWasArrow = nextWasArrow;
       currentWord = '';
       wordStartedAfterDot = false;
       prevWord = '';
