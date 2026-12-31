@@ -248,68 +248,273 @@ export const DEFAULT_EVOLVED_HARNESS_RULES = Object.freeze([
   })
 ]);
 
-const INLINE_VERIFY_SCRIPT_RE =
-  /^\s*(?:cd\s+\S+\s*&&\s*)?(?:node|python3?)\s+-[ec]\s+/i;
+const INLINE_JS_ASSERTION_EVIDENCE_RE =
+  /(?:__ASSERT_MODULE__|\b(?:assert|expect|console\.assert)\s*(?:\(|\.)|\b(?:strictEqual|deepStrictEqual|deepEqual|test\s*\())/;
 
-const INLINE_VERIFY_ASSERTION_EVIDENCE_RE =
-  /\b(?:assert|strictEqual|deepStrictEqual|deepEqual|ok\s*\(|console\.assert|sys\.exit|raise\s+|unittest|pytest|node:assert|node:test|test\s*\()/i;
+const INLINE_PY_ASSERTION_EVIDENCE_RE =
+  /\b(?:assert\b|sys\.exit\b|raise\s+|unittest\b|pytest\b)/;
 
-/**
- * Extract the code body of an inline `node -e` / `python -c` command and strip quoted
- * string literals and comments so diagnostic text like `console.log("assert")` never
- * masquerades as executable verification evidence.
- * @param {string} [commandText='']
- * @returns {string}
- */
-export function stripInlineScriptStringLiterals(commandText = '') {
+const ASSERT_MODULE_SPECIFIER_RE = /^(?:node:)?(?:assert(?:\/strict)?|test)$/;
+
+const ASSERT_IMPORT_PREFIX_RE =
+  /(?:(?:^|[^\w$.])(?:require|import)\s*\(\s*$|(?:\bfrom|\bimport)\s+$)/;
+
+function splitShellSegments(commandText = '') {
   const raw = String(commandText ?? '');
-  const m = raw.match(/^\s*(?:cd\s+\S+\s*&&\s*)?(?:node|python3?)\s+-[ec]\s+([\s\S]*)$/i);
-  if (!m) return raw;
-  let script = m[1].trim();
-  const isPython = /^\s*(?:cd\s+\S+\s*&&\s*)?python3?\s+-c\s+/i.test(raw);
-  // Peel one outer shell quoting layer when the entire inline script is wrapped in '...' or "..."
-  if (script.length >= 2) {
-    const first = script[0];
-    const last = script[script.length - 1];
-    if (first === "'" && last === "'") {
-      script = script.slice(1, -1).replace(/'\\''/g, "'");
-    } else if (first === '"' && last === '"') {
-      script = script.slice(1, -1).replace(/\\(["\\$`])/g, '$1');
+  const segments = [];
+  let current = '';
+  let quote = null;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    const next = raw[i + 1] || '';
+    if (quote === "'") {
+      current += ch;
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '\\' && i + 1 < raw.length) {
+        current += ch + next;
+        i += 1;
+        continue;
+      }
+      current += ch;
+      if (ch === '"') quote = null;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < raw.length) {
+      current += ch + next;
+      i += 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if ((ch === '&' && next === '&') || (ch === '|' && next === '|')) {
+      const trimmed = current.trim();
+      if (trimmed) segments.push(trimmed);
+      current = '';
+      i += 1;
+      continue;
+    }
+    if (ch === ';' || ch === '|') {
+      const trimmed = current.trim();
+      if (trimmed) segments.push(trimmed);
+      current = '';
+      continue;
+    }
+    current += ch;
+  }
+  const trimmed = current.trim();
+  if (trimmed) segments.push(trimmed);
+  return segments;
+}
+
+function tokenizeShellSegment(segment = '') {
+  const raw = String(segment ?? '');
+  const tokens = [];
+  let current = '';
+  let hasToken = false;
+  let quote = null;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    const next = raw[i + 1] || '';
+    if (quote === "'") {
+      if (ch === "'") {
+        quote = null;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '\\' && i + 1 < raw.length && ['"', '\\', '$', '`', '\n'].includes(next)) {
+        if (next !== '\n') current += next;
+        i += 1;
+        continue;
+      }
+      if (ch === '"') {
+        quote = null;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (hasToken) {
+        tokens.push(current);
+        current = '';
+        hasToken = false;
+      }
+      continue;
+    }
+    hasToken = true;
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < raw.length) {
+      if (next !== '\n') current += next;
+      i += 1;
+      continue;
+    }
+    current += ch;
+  }
+  if (hasToken) {
+    tokens.push(current);
+  }
+  return tokens;
+}
+
+function stripLeadingEnvPrefix(tokens) {
+  let idx = 0;
+  while (idx < tokens.length) {
+    const tok = tokens[idx];
+    if (tok === 'env') {
+      idx += 1;
+      continue;
+    }
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
+      idx += 1;
+      continue;
+    }
+    break;
+  }
+  return tokens.slice(idx);
+}
+
+function isStandaloneTestSegment(rawTokens) {
+  const tokens = stripLeadingEnvPrefix(rawTokens);
+  if (tokens.length === 0) return false;
+  const bin = path.basename(tokens[0]).toLowerCase();
+  if (['pytest', 'py.test', 'tox', 'runtests', 'jest', 'vitest'].includes(bin)) {
+    return true;
+  }
+  if (['npx', 'bunx'].includes(bin) && tokens[1]) {
+    const runner = path.basename(tokens[1]).toLowerCase();
+    if (['pytest', 'jest', 'vitest'].includes(runner)) return true;
+  }
+  if (['python', 'python3'].includes(bin) && tokens[1] === '-m' && tokens[2]) {
+    const mod = tokens[2].toLowerCase();
+    if (mod === 'pytest' || mod === 'unittest') return true;
+  }
+  if (bin === 'node') {
+    const rest = tokens.slice(1);
+    const hasInline = rest.some(
+      (t) => t === '-e' || t === '--eval' || t.startsWith('--eval=') || t === '-p' || t === '--print'
+    );
+    if (!hasInline && rest.includes('--test')) {
+      return true;
     }
   }
-  // Strip inner string literals ('...', "...", `...`) and comments
+  if (['npm', 'pnpm', 'yarn', 'bun'].includes(bin)) {
+    const a1 = (tokens[1] || '').toLowerCase();
+    const a2 = (tokens[2] || '').toLowerCase();
+    if (a1 === 'test' || a1 === 't' || (a1 === 'run' && /^test(?::|$)/.test(a2))) {
+      return true;
+    }
+  }
+  if (['cargo', 'go', 'deno'].includes(bin) && (tokens[1] || '').toLowerCase() === 'test') {
+    return true;
+  }
+  if (['node', 'python', 'python3'].includes(bin) && tokens[1]) {
+    const target = tokens[1];
+    if (
+      !target.startsWith('-') &&
+      /^(?:\/tmp\/|\.\/)?(?:test[_-][\w.-]+|verify[_-]?[\w.-]*|simple_test\.[\w.-]+)/i.test(target)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function extractInlineScriptInfo(rawTokens) {
+  const tokens = stripLeadingEnvPrefix(rawTokens);
+  if (tokens.length < 2) return null;
+  const bin = path.basename(tokens[0]).toLowerCase();
+  const isNode = bin === 'node';
+  const isPython = bin === 'python' || bin === 'python3';
+  if (!isNode && !isPython) return null;
+
+  for (let i = 1; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    if (tok === '--') break;
+    if (isNode && (tok === '-e' || tok === '--eval' || tok === '-p' || tok === '--print')) {
+      return { lang: 'js', script: i + 1 < tokens.length ? tokens[i + 1] : '' };
+    }
+    if (isNode && tok.startsWith('--eval=')) {
+      return { lang: 'js', script: tok.slice('--eval='.length) };
+    }
+    if (isPython && tok === '-c') {
+      return { lang: 'python', script: i + 1 < tokens.length ? tokens[i + 1] : '' };
+    }
+    if (
+      isNode &&
+      ['-r', '--require', '--import', '--input-type', '--conditions', '--loader'].includes(tok)
+    ) {
+      i += 1;
+      continue;
+    }
+    if (isPython && ['-m', '-W', '-X'].includes(tok)) {
+      i += 1;
+      continue;
+    }
+    if (!tok.startsWith('-')) {
+      break;
+    }
+  }
+  return null;
+}
+
+function stripScriptStringLiterals(script = '', isPython = false) {
+  const src = String(script ?? '');
   let out = '';
-  for (let i = 0; i < script.length; i += 1) {
-    const ch = script[i];
-    const next = script[i + 1] || '';
+  for (let i = 0; i < src.length; i += 1) {
+    const ch = src[i];
+    const next = src[i + 1] || '';
     if (ch === "'" || ch === '"' || (!isPython && ch === '`')) {
       const q = ch;
+      let literalBody = '';
       i += 1;
-      while (i < script.length) {
-        if (script[i] === '\\' && i + 1 < script.length) {
+      while (i < src.length) {
+        if (src[i] === '\\' && i + 1 < src.length) {
+          literalBody += src[i + 1];
           i += 2;
           continue;
         }
-        if (script[i] === q) break;
+        if (src[i] === q) break;
+        literalBody += src[i];
         i += 1;
       }
-      out += ' ';
+      if (
+        !isPython &&
+        q !== '`' &&
+        ASSERT_MODULE_SPECIFIER_RE.test(literalBody) &&
+        ASSERT_IMPORT_PREFIX_RE.test(out.slice(-40))
+      ) {
+        out += ' __ASSERT_MODULE__ ';
+      } else {
+        out += ' ';
+      }
       continue;
     }
     if (!isPython && ch === '/' && next === '/') {
-      while (i < script.length && script[i] !== '\n') i += 1;
+      while (i < src.length && src[i] !== '\n') i += 1;
       out += ' ';
       continue;
     }
     if (!isPython && ch === '/' && next === '*') {
       i += 2;
-      while (i < script.length && !(script[i] === '*' && script[i + 1] === '/')) i += 1;
+      while (i < src.length && !(src[i] === '*' && src[i + 1] === '/')) i += 1;
       i += 1;
       out += ' ';
       continue;
     }
     if (isPython && ch === '#') {
-      while (i < script.length && script[i] !== '\n') i += 1;
+      while (i < src.length && src[i] !== '\n') i += 1;
       out += ' ';
       continue;
     }
@@ -319,16 +524,67 @@ export function stripInlineScriptStringLiterals(commandText = '') {
 }
 
 /**
- * Return true iff a command is either not an inline `-e`/`-c` script OR its unquoted code
- * body contains genuine assertion/test evidence.
+ * Extract the code body of an inline `node -e` / `python -c` command (using shell
+ * segment/token parsing so trailing argv or chained commands never bleed into the script)
+ * and strip quoted string literals and comments while preserving assertion-module specifiers.
+ * @param {string} [commandText='']
+ * @returns {string}
+ */
+export function stripInlineScriptStringLiterals(commandText = '') {
+  const raw = String(commandText ?? '');
+  const segments = splitShellSegments(raw);
+  for (const seg of segments) {
+    const tokens = tokenizeShellSegment(seg);
+    const info = extractInlineScriptInfo(tokens);
+    if (info) {
+      return stripScriptStringLiterals(info.script, info.lang === 'python');
+    }
+  }
+  return raw;
+}
+
+/**
+ * Return true iff a command is either not an inline `-e`/`-c` script, contains a genuine
+ * standalone test command segment, OR its extracted inline script body contains structural
+ * assertion/test evidence.
  * @param {string} [commandText='']
  * @returns {boolean}
  */
 export function hasInlineVerifyAssertionEvidence(commandText = '') {
   const raw = String(commandText ?? '');
-  if (!INLINE_VERIFY_SCRIPT_RE.test(raw)) return true;
-  const stripped = stripInlineScriptStringLiterals(raw);
-  return INLINE_VERIFY_ASSERTION_EVIDENCE_RE.test(stripped);
+  const segments = splitShellSegments(raw);
+  let sawInlineScript = false;
+  for (const seg of segments) {
+    const tokens = tokenizeShellSegment(seg);
+    if (tokens.length === 0) continue;
+    if (isStandaloneTestSegment(tokens)) {
+      return true;
+    }
+    const inlineInfo = extractInlineScriptInfo(tokens);
+    if (inlineInfo) {
+      sawInlineScript = true;
+      const stripped = stripScriptStringLiterals(inlineInfo.script, inlineInfo.lang === 'python');
+      const re =
+        inlineInfo.lang === 'python'
+          ? INLINE_PY_ASSERTION_EVIDENCE_RE
+          : INLINE_JS_ASSERTION_EVIDENCE_RE;
+      if (re.test(stripped)) {
+        return true;
+      }
+    }
+  }
+  return !sawInlineScript;
+}
+
+function extractCallId(obj) {
+  if (!obj || typeof obj !== 'object') return '';
+  for (const key of ['tool_call_id', 'call_id', 'id']) {
+    const val = obj[key];
+    if (val === undefined || val === null) continue;
+    const trimmed = String(val).trim();
+    if (trimmed) return trimmed;
+  }
+  return '';
 }
 
 /**
@@ -468,7 +724,7 @@ export function extractShellCommandsFromTrajectory(trajData) {
     const actionEntries = actions
       .map((a) => ({
         command: String(a?.command ?? '').trim(),
-        actionId: String(a?.tool_call_id ?? a?.call_id ?? a?.id ?? '').trim()
+        actionId: extractCallId(a)
       }))
       .filter((entry) => entry.command);
 
@@ -486,9 +742,7 @@ export function extractShellCommandsFromTrajectory(trajData) {
         break;
       }
       obsMessages.push(candidate);
-      const candidateId = String(
-        candidate?.tool_call_id ?? candidate?.call_id ?? candidate?.id ?? ''
-      ).trim();
+      const candidateId = extractCallId(candidate);
       if (obsMessages.length >= actionEntries.length && !candidateId) {
         break;
       }
@@ -496,7 +750,7 @@ export function extractShellCommandsFromTrajectory(trajData) {
 
     const obsById = new Map();
     for (const obs of obsMessages) {
-      const obsId = String(obs?.tool_call_id ?? obs?.call_id ?? obs?.id ?? '').trim();
+      const obsId = extractCallId(obs);
       if (obsId) obsById.set(obsId, obs);
     }
 
@@ -508,12 +762,7 @@ export function extractShellCommandsFromTrajectory(trajData) {
       } else {
         const positionalCandidate = obsMessages[k] || null;
         if (positionalCandidate) {
-          const posObsId = String(
-            positionalCandidate?.tool_call_id ??
-              positionalCandidate?.call_id ??
-              positionalCandidate?.id ??
-              ''
-          ).trim();
+          const posObsId = extractCallId(positionalCandidate);
           // Never let positional fallback steal an observation with a conflicting explicit ID.
           if (!posObsId || (actionId && posObsId === actionId)) {
             matchedObs = positionalCandidate;

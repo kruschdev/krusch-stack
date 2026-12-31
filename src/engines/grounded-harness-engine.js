@@ -153,8 +153,60 @@ const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})/;
 const CODE_LIKE_KEY_RE =
   /(?:^|_)(?:code|script|sql|command|cmd|python|py|bash|sh)$/i;
 
-const SQL_SYNTAX_RE =
-  /^\s*(?:SELECT\s+[\s\S]+?\s+FROM\b|WITH\s+[a-zA-Z_][\w]*\s+AS\s*\(|INSERT\s+(?:OR\s+\w+\s+)?INTO\b|UPDATE\s+["'`\[]?[a-zA-Z_][\w.-]*["'`\]]?\s+SET\b|DELETE\s+FROM\b|PRAGMA\s+[a-zA-Z_][\w]*\s*[=(])/i;
+const SQL_STRONG_CLAUSE_RE =
+  /\b(?:WHERE|INNER\s+JOIN|LEFT\s+JOIN|RIGHT\s+JOIN|FULL\s+JOIN|CROSS\s+JOIN|JOIN|GROUP\s+BY|ORDER\s+BY|HAVING|LIMIT|OFFSET|UNION|INTERSECT|EXCEPT)\b/i;
+
+function isLikelySqlQuery(value) {
+  const raw = String(value ?? '').trim();
+  if (!raw) return false;
+  if (/^WITH\s+[a-zA-Z_][\w]*\s+AS\s*\(/i.test(raw)) return true;
+  if (
+    /^INSERT\s+(?:OR\s+\w+\s+)?INTO\s+["'`\[]?[a-zA-Z_][\w.-]*["'`\]]?\s*(?:\(|VALUES\b|SELECT\b)/i.test(
+      raw
+    )
+  ) {
+    return true;
+  }
+  if (
+    /^UPDATE\s+["'`\[]?[a-zA-Z_][\w.-]*["'`\]]?\s+SET\s+[a-zA-Z_][\w."'`\[\]]*\s*=/i.test(raw)
+  ) {
+    return true;
+  }
+  if (
+    /^DELETE\s+FROM\s+["'`\[]?[a-zA-Z_][\w.-]*["'`\]]?(?:\s+WHERE\b|\s*;|\s*$)/i.test(raw)
+  ) {
+    return true;
+  }
+  if (/^PRAGMA\s+[a-zA-Z_][\w]*\s*[=(]/i.test(raw)) return true;
+
+  const selectMatch = raw.match(/^SELECT\s+([\s\S]+?)\s+FROM\s+([\s\S]+)$/i);
+  if (!selectMatch) return false;
+  const selectList = selectMatch[1].trim();
+  const fromTail = selectMatch[2].trim();
+  if (!selectList || !fromTail) return false;
+
+  // Strong SQL syntax indicators (reject plain prose like "Select account from ticket #1").
+  if (selectList === '*' || /^\*(?:\s|$)|^(?:DISTINCT|ALL)\s+\*/i.test(selectList)) return true;
+  if (selectList.includes(',')) return true;
+  if (
+    /\b(?:COUNT|SUM|AVG|MIN|MAX|COALESCE|LOWER|UPPER|CAST|JSON_EXTRACT)\s*\(/i.test(selectList)
+  ) {
+    return true;
+  }
+  if (/\s+AS\s+["'`\[]?[a-zA-Z_][\w]*["'`\]]?/i.test(selectList)) return true;
+  if (SQL_STRONG_CLAUSE_RE.test(fromTail)) return true;
+  if (/;\s*$/.test(fromTail)) return true;
+  if (
+    /^(?:["'`\[][a-zA-Z_][\w.-]*["'`\]]|[a-zA-Z_][\w]*\.[a-zA-Z_][\w]*)/.test(fromTail)
+  ) {
+    return true;
+  }
+  if (/[`"]/.test(selectList) || /\b[a-zA-Z_][\w]*\.[a-zA-Z_][\w]*\b/.test(selectList)) {
+    return true;
+  }
+  if (/\s--(?:\s|$)|\/\*[\s\S]*?\*\//.test(raw)) return true;
+  return false;
+}
 
 const EMPTY_SCALAR_BAILOUT_SET = new Set(['', 'none', 'null', 'nan', 'undefined', '[]', '{}']);
 
@@ -368,7 +420,7 @@ export function normalizeCodeSnippetForHash(source = '', keyHint = '') {
   const raw = String(source ?? '');
   if (!raw) return '';
   const hint = String(keyHint || '').toLowerCase();
-  const isSql = hint.includes('sql') || SQL_SYNTAX_RE.test(raw);
+  const isSql = hint.includes('sql') || isLikelySqlQuery(raw);
   const isExplicitPython =
     hint === 'python' || hint === 'py' || hint.endsWith('.py');
   const isJsLike =
@@ -441,13 +493,11 @@ function canonicalizeValue(value, keyHint = '', seen = new WeakSet()) {
     return value === undefined ? undefined : null;
   }
   if (typeof value === 'string') {
+    const lowerKey = String(keyHint || '').toLowerCase();
     if (CODE_LIKE_KEY_RE.test(keyHint)) {
       return normalizeCodeSnippetForHash(value, keyHint);
     }
-    if (
-      String(keyHint || '').toLowerCase() === 'query' &&
-      SQL_SYNTAX_RE.test(value)
-    ) {
+    if ((lowerKey === 'query' || lowerKey === 'statement') && isLikelySqlQuery(value)) {
       return normalizeCodeSnippetForHash(value, 'sql');
     }
     return value;

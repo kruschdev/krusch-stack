@@ -1081,23 +1081,40 @@ export function createResilienceEngine({ db = null } = {}) {
         return { index, tool: step.trim(), passed: true, args: {} };
       }
       const tool = normalizeToolName(step);
-      const NON_PASSING_STATUS_RE =
-        /^(staged|held|pending|blocked|failed|failure|error|errored|aborted|rejected|cancelled|canceled|skipped|timeout|timed_out|running|in_progress|incomplete|queued|draft)$/i;
-      const PASSING_STATUS_RE =
-        /^(ok|pass|passed|success|succeeded|done|complete|completed|committed|applied|resolved)$/i;
+      const PASSING_STEP_STATUSES = new Set([
+        'OK',
+        'PASS',
+        'PASSED',
+        'SUCCESS',
+        'SUCCEEDED',
+        'DONE',
+        'COMPLETE',
+        'COMPLETED',
+        'COMMITTED',
+        'APPROVED',
+        'ALLOWED',
+        'APPLIED',
+        'VERIFIED',
+        'RESOLVED'
+      ]);
       let passed = false;
-      if (typeof step?.status === 'string' && NON_PASSING_STATUS_RE.test(step.status.trim())) {
+      const hasStatus = typeof step?.status === 'string' && step.status.trim().length > 0;
+      const normalizedStatus = hasStatus ? step.status.trim().toUpperCase() : '';
+      if (
+        step?.error ||
+        step?.ok === false ||
+        step?.passed === false ||
+        step?.success === false
+      ) {
         passed = false;
-      } else if (step?.error) {
-        passed = false;
+      } else if (hasStatus) {
+        passed = PASSING_STEP_STATUSES.has(normalizedStatus);
       } else if (typeof step?.passed === 'boolean') {
         passed = step.passed;
       } else if (typeof step?.ok === 'boolean') {
         passed = step.ok;
       } else if (typeof step?.success === 'boolean') {
         passed = step.success;
-      } else if (typeof step?.status === 'string') {
-        passed = PASSING_STATUS_RE.test(step.status.trim());
       } else {
         passed = false;
       }

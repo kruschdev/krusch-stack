@@ -259,6 +259,13 @@ const SOFT_HOLD_TARGET_KEYS = [
   'target_id'
 ];
 
+function hasMeaningfulTargetValue(val) {
+  if (val === undefined || val === null) return false;
+  if (typeof val === 'string') return val.trim().length > 0;
+  if (Array.isArray(val)) return val.some((item) => hasMeaningfulTargetValue(item));
+  return true;
+}
+
 function computeSoftHoldTargetKey(canonicalArgs) {
   if (!canonicalArgs || typeof canonicalArgs !== 'object' || Array.isArray(canonicalArgs)) {
     const serialized = JSON.stringify(canonicalArgs ?? null);
@@ -266,8 +273,11 @@ function computeSoftHoldTargetKey(canonicalArgs) {
   }
   const parts = [];
   for (const key of SOFT_HOLD_TARGET_KEYS) {
-    if (Object.prototype.hasOwnProperty.call(canonicalArgs, key) && canonicalArgs[key] !== undefined) {
-      parts.push(`${key}=${JSON.stringify(canonicalArgs[key])}`);
+    if (Object.prototype.hasOwnProperty.call(canonicalArgs, key)) {
+      const val = canonicalArgs[key];
+      if (hasMeaningfulTargetValue(val)) {
+        parts.push(`${key}=${JSON.stringify(val)}`);
+      }
     }
   }
   if (parts.length === 0) {

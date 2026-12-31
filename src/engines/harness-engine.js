@@ -248,9 +248,42 @@ function getWorkspaceLockKey(rootDir) {
   }
 }
 
+function evaluateLockFile(lockPath) {
+  let stat;
+  try {
+    stat = fs.statSync(lockPath);
+  } catch (statErr) {
+    if (statErr?.code === 'ENOENT') {
+      return { state: 'MISSING', ownerPid: null, stat: null };
+    }
+    return { state: 'ERROR', ownerPid: null, stat: null, error: statErr };
+  }
+  let owner = null;
+  try {
+    owner = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+  } catch (readErr) {
+    if (readErr?.code === 'ENOENT') {
+      return { state: 'MISSING', ownerPid: null, stat: null };
+    }
+    owner = null;
+  }
+  const ownerPid = Number(owner?.pid);
+  const alive = ownerPid > 0 && isPidAlive(ownerPid);
+  if (alive) {
+    return { state: 'LIVE', ownerPid, stat };
+  }
+  if (!owner || !Number.isInteger(ownerPid) || ownerPid <= 0) {
+    if (Date.now() - stat.mtimeMs < APPLY_LOCK_INIT_GRACE_MS) {
+      return { state: 'INITIALIZING', ownerPid: null, stat };
+    }
+    return { state: 'STALE', ownerPid: null, stat };
+  }
+  return { state: 'STALE', ownerPid, stat };
+}
+
 /**
  * Acquire an exclusive workspace apply lock backed by both an in-process Set (same-PID safety)
- * and an O_CREAT|O_EXCL lockfile (cross-process safety) with dead-PID stale reclamation.
+ * and an O_CREAT|O_EXCL lockfile (cross-process safety) with serialized dead-PID stale reclamation.
  * @param {string} rootDir
  */
 function acquireWorkspaceApplyLock(rootDir) {
@@ -261,6 +294,7 @@ function acquireWorkspaceApplyLock(rootDir) {
 
   const lockDir = path.join(rootDir, '.krusch-stack');
   const lockPath = path.join(lockDir, '.harness-apply.lock');
+  const reclaimLockPath = path.join(lockDir, '.harness-apply.lock.reclaim');
   const token = crypto.randomBytes(12).toString('hex');
 
   try {
@@ -283,45 +317,107 @@ function acquireWorkspaceApplyLock(rootDir) {
           release: () => {}
         };
       }
-      let owner = null;
-      try {
-        owner = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
-      } catch {
-        owner = null;
+      const check = evaluateLockFile(lockPath);
+      if (check.state === 'MISSING' && attempt === 0) {
+        continue;
       }
-      const ownerPid = Number(owner?.pid);
-      const alive = ownerPid > 0 && isPidAlive(ownerPid);
-      if (alive) {
+      if (check.state === 'LIVE') {
         // Never displace a live lock owner regardless of lockfile age.
-        return { acquired: false, reason: 'LOCK_HELD', ownerPid, release: () => {} };
+        return { acquired: false, reason: 'LOCK_HELD', ownerPid: check.ownerPid, release: () => {} };
       }
-      if (!owner || !Number.isInteger(ownerPid) || ownerPid <= 0) {
-        // Freshly-created empty/unparseable lockfiles may still be initializing; wait out grace window.
-        let lockMtimeMs = null;
-        try {
-          lockMtimeMs = fs.statSync(lockPath).mtimeMs;
-        } catch (statErr) {
-          if (statErr?.code === 'ENOENT' && attempt === 0) {
-            continue;
-          }
-          return { acquired: false, reason: 'LOCK_HELD', ownerPid: null, release: () => {} };
-        }
-        if (lockMtimeMs !== null && Date.now() - lockMtimeMs < APPLY_LOCK_INIT_GRACE_MS) {
-          return { acquired: false, reason: 'LOCK_HELD', ownerPid: null, release: () => {} };
-        }
+      if (check.state !== 'STALE') {
+        // Freshly-created empty/unparseable lockfile within grace window or stat error.
+        return { acquired: false, reason: 'LOCK_HELD', ownerPid: null, release: () => {} };
       }
-      // Lock is stale (dead PID or expired uninitialized lockfile) — unlink and retry once.
+      // Lock appears stale (dead PID or expired uninitialized lockfile).
+      // Serialize stale-lock reclamation via exclusive .reclaim guard and re-verify PID/age/inode inside.
       if (attempt === 0) {
+        let reclaimFd = null;
         try {
-          fs.unlinkSync(lockPath);
-        } catch (unlinkErr) {
-          if (unlinkErr?.code !== 'ENOENT') {
-            return { acquired: false, reason: 'LOCK_HELD', ownerPid: ownerPid || null, release: () => {} };
+          reclaimFd = fs.openSync(reclaimLockPath, 'wx', 0o600);
+        } catch (reclaimErr) {
+          if (reclaimErr?.code === 'EEXIST') {
+            return {
+              acquired: false,
+              reason: 'LOCK_HELD',
+              ownerPid: check.ownerPid || null,
+              release: () => {}
+            };
+          }
+          return {
+            acquired: false,
+            reason: 'LOCK_IO_ERROR',
+            error: reclaimErr.message,
+            release: () => {}
+          };
+        }
+        try {
+          try {
+            writeAllSync(
+              reclaimFd,
+              Buffer.from(
+                JSON.stringify({ pid: process.pid, token, createdAt: Date.now() }) + '\n',
+                'utf8'
+              ),
+              fs
+            );
+          } catch {
+            /* best-effort diagnostic metadata inside reclaim guard */
+          }
+          const recheck = evaluateLockFile(lockPath);
+          if (
+            recheck.state === 'LIVE' ||
+            recheck.state === 'INITIALIZING' ||
+            recheck.state === 'ERROR'
+          ) {
+            return {
+              acquired: false,
+              reason: 'LOCK_HELD',
+              ownerPid: recheck.ownerPid || null,
+              release: () => {}
+            };
+          }
+          if (recheck.state === 'STALE') {
+            if (
+              recheck.stat.ino !== check.stat.ino ||
+              recheck.stat.dev !== check.stat.dev
+            ) {
+              // Lockfile was already replaced between outer check and guard acquisition.
+              return {
+                acquired: false,
+                reason: 'LOCK_HELD',
+                ownerPid: recheck.ownerPid || null,
+                release: () => {}
+              };
+            }
+            try {
+              fs.unlinkSync(lockPath);
+            } catch (unlinkErr) {
+              if (unlinkErr?.code !== 'ENOENT') {
+                return {
+                  acquired: false,
+                  reason: 'LOCK_HELD',
+                  ownerPid: check.ownerPid || null,
+                  release: () => {}
+                };
+              }
+            }
+          }
+        } finally {
+          try {
+            fs.closeSync(reclaimFd);
+          } catch {
+            /* ignore reclaim guard close error */
+          }
+          try {
+            fs.unlinkSync(reclaimLockPath);
+          } catch {
+            /* ignore reclaim guard unlink error */
           }
         }
         continue;
       }
-      return { acquired: false, reason: 'LOCK_HELD', ownerPid: ownerPid || null, release: () => {} };
+      return { acquired: false, reason: 'LOCK_HELD', ownerPid: check.ownerPid || null, release: () => {} };
     }
   }
 
@@ -1020,6 +1116,45 @@ export function createHarnessEngine({
             journalTxRevision && taskTxRevision && journalTxRevision !== taskTxRevision
           );
 
+          const priorConflict =
+            typeof journalRow.last_error === 'string' &&
+            journalRow.last_error.startsWith('WORKING_TREE_DRIFT_CONFLICT:');
+          const isPreparingOnlyEntry = (entry) =>
+            entry?.phase === 'PREPARING' ||
+            entry?.rename_capable === false ||
+            (entry?.phase !== 'APPLYING' &&
+              entry?.rename_capable !== true &&
+              Object.prototype.hasOwnProperty.call(entry || {}, 'temp_name') &&
+              !entry.temp_name);
+          const isPreparingOnly =
+            !priorConflict &&
+            contentEntries.length > 0 &&
+            contentEntries.every((entry) => isPreparingOnlyEntry(entry));
+
+          if (isPreparingOnly) {
+            // Preparation-only crash (Phase 0/1 before Phase 3 renames began):
+            // NEVER restore or unlink target files; clean only recorded temp files and roll back journal.
+            for (const entry of contentEntries) {
+              const targetRel = entry.file_path || entry.rel_path;
+              const { absPath } = resolveSafeWorkspacePath(rootDir, targetRel, fsImpl);
+              cleanTransactionTempFiles(absPath, entry, fsImpl);
+            }
+            db.prepare(`
+              UPDATE harness_apply_journal
+              SET state = 'ROLLED_BACK',
+                  last_error = 'PRE_STAGING_PREPARATION_ABORTED',
+                  updated_at = datetime('now')
+              WHERE task_id = ?
+            `).run(journalRow.task_id);
+            outcomes.push({
+              task_id: journalRow.task_id,
+              outcome: 'REVERTED_STAGED',
+              phase: 'PREPARING',
+              files: allFiles
+            });
+            continue;
+          }
+
           const inspected = [];
           for (const entry of contentEntries) {
             const targetRel = entry.file_path || entry.rel_path;
@@ -1106,9 +1241,6 @@ export function createHarnessEngine({
               restored_files: restoredFiles
             });
           } else if (anyDrift) {
-            const priorConflict =
-              typeof journalRow.last_error === 'string' &&
-              journalRow.last_error.startsWith('WORKING_TREE_DRIFT_CONFLICT:');
             if (priorConflict) {
               // Preserve persistent partial-drift conflict; never clear RECOVERY_PENDING on subsequent calls.
               const driftedFiles = inspected.filter((i) => i.isDrift).map((i) => i.relPath);
@@ -1261,6 +1393,14 @@ export function createHarnessEngine({
         } catch (err) {
           // Compound-Recovery Guard (INV-REC-02): keep journal in active recovery state!
           const errMsg = String(err?.message || err);
+          const priorLastError =
+            typeof journalRow.last_error === 'string' ? journalRow.last_error : '';
+          const baseConflict = priorLastError.startsWith('WORKING_TREE_DRIFT_CONFLICT:')
+            ? priorLastError.split('; retry_error:')[0]
+            : null;
+          const persistedError = baseConflict
+            ? `${baseConflict}; retry_error: ${errMsg}`
+            : errMsg;
           try {
             db.prepare(`
               UPDATE harness_apply_journal
@@ -1268,13 +1408,13 @@ export function createHarnessEngine({
                   last_error = ?,
                   updated_at = datetime('now')
               WHERE task_id = ?
-            `).run(errMsg, journalRow.task_id);
+            `).run(persistedError, journalRow.task_id);
           } catch (journalUpdateErr) {
             /* SQLite may be SQLITE_FULL / SQLITE_NOMEM; row stays in APPLYING / RECOVERY_PENDING */
           }
           pendingErrors.push({
             task_id: journalRow.task_id,
-            error: errMsg
+            error: persistedError
           });
         }
       }
@@ -1507,10 +1647,12 @@ export function createHarnessEngine({
       const contentTargets = resolvedTargets.filter((t) => t.has_content);
       const createdTempPaths = [];
 
-      const buildJournalEntries = () =>
+      const buildJournalEntries = (phase = 'PREPARING') =>
         resolvedTargets.map((t) => ({
           file_path: t.relPath,
           has_content: t.has_content,
+          phase,
+          rename_capable: phase === 'APPLYING' && Boolean(t.tempPath),
           existed_before: t.existed_before,
           base_mode: t.base_mode,
           base_content: t.base_buffer ? bufferToLosslessUtf8(t.base_buffer) : null,
@@ -1569,7 +1711,7 @@ export function createHarnessEngine({
               entries_json = excluded.entries_json,
               last_error = NULL,
               updated_at = datetime('now')
-          `).run(row.task_id, JSON.stringify(buildJournalEntries()));
+          `).run(row.task_id, JSON.stringify(buildJournalEntries('PREPARING')));
           return { ok: true };
         });
       } catch (claimErr) {
@@ -1637,7 +1779,7 @@ export function createHarnessEngine({
               last_error = NULL,
               updated_at = datetime('now')
           WHERE task_id = ? AND state = 'APPLYING'
-        `).run(JSON.stringify(buildJournalEntries()), row.task_id);
+        `).run(JSON.stringify(buildJournalEntries('APPLYING')), row.task_id);
         if (!updateJournalRes || Number(updateJournalRes.changes || 0) !== 1) {
           throw new Error(`Apply journal claim lost before rename for task ${row.task_id}`);
         }
