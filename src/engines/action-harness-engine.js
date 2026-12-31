@@ -40,6 +40,7 @@ export const ACTION_HARNESS_SCHEMA_SQL = `
     is_memory_search INTEGER NOT NULL DEFAULT 0,
     canonical_args_json TEXT NOT NULL,
     call_signature TEXT NOT NULL,
+    pre_outcome_signature TEXT,
     decision TEXT NOT NULL,
     status TEXT NOT NULL,
     issues_json TEXT NOT NULL DEFAULT '[]',
@@ -195,10 +196,82 @@ function matchesVerbPrefix(baseName, verbs) {
   return false;
 }
 
+const NATIVE_MUTATING_TOOLS = new Set([
+  'krusch_run',
+  'krusch_apply_diff',
+  'krusch_reject',
+  'krusch_abort',
+  'krusch_context_remember',
+  'krusch_context_revise',
+  'krusch_fs_remember_on_page',
+  'krusch_fs_sync',
+  'krusch_harness_run',
+  'krusch_harness_apply',
+  'krusch_harness_apply_diff',
+  'krusch_harness_stage',
+  'krusch_harness_reject',
+  'krusch_harness_abort',
+  'krusch_harness_recover',
+  'krusch_action_outcome',
+  'krusch_action_session_start',
+  'krusch_grounded_outcome',
+  'krusch_grounded_session_start'
+]);
+
+const NATIVE_MUTATING_TOOL_RE =
+  /^krusch_harness_(?:run|apply|stage|write|edit|delete|reject|abort|recover)/i;
+
+const SOFT_HOLD_TARGET_KEYS = [
+  'id',
+  'task_id',
+  'thread_id',
+  'message_id',
+  'email_id',
+  'order_id',
+  'booking_id',
+  'invoice_id',
+  'deal_id',
+  'contact_id',
+  'account_id',
+  'user_id',
+  'resource_id',
+  'recipient',
+  'to',
+  'channel',
+  'path',
+  'file_path',
+  'filePath',
+  'rel_path',
+  'relPath',
+  'target',
+  'target_id'
+];
+
+function computeSoftHoldTargetKey(canonicalArgs) {
+  if (!canonicalArgs || typeof canonicalArgs !== 'object' || Array.isArray(canonicalArgs)) {
+    return '';
+  }
+  const parts = [];
+  for (const key of SOFT_HOLD_TARGET_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(canonicalArgs, key) && canonicalArgs[key] !== undefined) {
+      parts.push(`${key}=${JSON.stringify(canonicalArgs[key])}`);
+    }
+  }
+  return parts.join('&');
+}
+
+function computeSoftHoldIssueKeys(issues) {
+  if (!Array.isArray(issues)) return [];
+  return issues
+    .filter((item) => item && typeof item === 'object' && !HARD_ISSUE_CODES.has(item.code))
+    .map((item) => `${String(item.code || '')}:${String(item.field || '*')}`)
+    .sort();
+}
+
 /**
  * Classify whether a tool call is mutating or read-only.
- * Explicit boolean override takes precedence; otherwise strips optional MCP/app namespaces
- * and matches base verb prefixes, defaulting conservatively to `false`.
+ * Explicit boolean override takes precedence; then known native KruschStack mutations;
+ * otherwise strips optional MCP/app namespaces and matches base verb prefixes.
  * @param {string} toolName
  * @param {boolean} [explicitMutating]
  * @returns {boolean}
@@ -207,8 +280,18 @@ export function classifyToolMutability(toolName, explicitMutating) {
   if (typeof explicitMutating === 'boolean') {
     return explicitMutating;
   }
-  const baseName = stripToolNamespace(toolName);
+  const rawName = String(toolName || '').trim();
+  const baseName = stripToolNamespace(rawName);
   if (!baseName) return false;
+  const lowerBase = baseName.toLowerCase();
+  const lowerRaw = rawName.toLowerCase();
+  if (
+    NATIVE_MUTATING_TOOLS.has(lowerBase) ||
+    NATIVE_MUTATING_TOOLS.has(lowerRaw) ||
+    NATIVE_MUTATING_TOOL_RE.test(lowerBase)
+  ) {
+    return true;
+  }
   if (matchesVerbPrefix(baseName, READ_ONLY_VERBS)) {
     return false;
   }
@@ -502,6 +585,16 @@ export function createActionHarnessEngine({ db, contextEngine = null } = {}) {
   }
 
   db.exec(ACTION_HARNESS_SCHEMA_SQL);
+  // Idempotent migration for standalone older DBs lacking pre_outcome_signature
+  try {
+    const cols = db.prepare('PRAGMA table_info(action_harness_events)').all();
+    const hasPreOutcome = Array.isArray(cols) && cols.some((c) => c?.name === 'pre_outcome_signature');
+    if (!hasPreOutcome) {
+      db.exec('ALTER TABLE action_harness_events ADD COLUMN pre_outcome_signature TEXT');
+    }
+  } catch {
+    /* ignore if PRAGMA unsupported or column already exists */
+  }
 
   const selectSessionStmt = db.prepare(`
     SELECT *
@@ -573,51 +666,21 @@ export function createActionHarnessEngine({ db, contextEngine = null } = {}) {
     SELECT COUNT(*) AS cnt
     FROM action_harness_events
     WHERE session_id = ?
-      AND call_signature = ?
+      AND (call_signature = ? OR pre_outcome_signature = ?)
       AND status IN ('STAGED', 'COMMITTED')
   `);
-
-  const selectActiveEventIdsStmt = db.prepare(`
-    SELECT event_id, call_signature
-    FROM action_harness_events
-    WHERE session_id = ?
-      AND status IN ('STAGED', 'COMMITTED')
-  `);
-
-  const preOutcomeSignaturesBySession = new Map();
-
-  function recordPreOutcomeSignature(sessionId, eventId, rawSignature) {
-    let byEvent = preOutcomeSignaturesBySession.get(sessionId);
-    if (!byEvent) {
-      byEvent = new Map();
-      preOutcomeSignaturesBySession.set(sessionId, byEvent);
-    }
-    if (!byEvent.has(eventId)) {
-      byEvent.set(eventId, rawSignature);
-    }
-  }
 
   function countMatchingActiveEvents(sessionId, candidateSignature) {
-    const byEvent = preOutcomeSignaturesBySession.get(sessionId);
-    if (!byEvent || byEvent.size === 0) {
-      const row = countSignatureActiveEventsStmt.get(sessionId, candidateSignature);
-      return Number(row?.cnt || 0);
-    }
-    const activeRows = selectActiveEventIdsStmt.all(sessionId);
-    let matches = 0;
-    for (const row of activeRows) {
-      if (
-        row.call_signature === candidateSignature ||
-        byEvent.get(row.event_id) === candidateSignature
-      ) {
-        matches += 1;
-      }
-    }
-    return matches;
+    const row = countSignatureActiveEventsStmt.get(
+      sessionId,
+      candidateSignature,
+      candidateSignature
+    );
+    return Number(row?.cnt || 0);
   }
 
   const selectPriorHoldsForToolStmt = db.prepare(`
-    SELECT issues_json
+    SELECT canonical_args_json, issues_json
     FROM action_harness_events
     WHERE session_id = ?
       AND tool_name = ?
@@ -667,6 +730,7 @@ export function createActionHarnessEngine({ db, contextEngine = null } = {}) {
     UPDATE action_harness_events
     SET canonical_args_json = ?,
         call_signature = ?,
+        pre_outcome_signature = COALESCE(pre_outcome_signature, ?),
         status = ?,
         result_preview = ?,
         updated_at_ms = ?
@@ -774,7 +838,6 @@ export function createActionHarnessEngine({ db, contextEngine = null } = {}) {
         );
       } else if (reset) {
         deleteSessionEventsStmt.run(resolvedSessionId);
-        preOutcomeSignaturesBySession.delete(resolvedSessionId);
         resetSessionCountersStmt.run(
           normalizedPersona,
           normalizedGoal,
@@ -886,6 +949,19 @@ export function createActionHarnessEngine({ db, contextEngine = null } = {}) {
           false
         );
       }
+    }
+
+    if (session.status === 'COMPLETED') {
+      return okEnvelope(
+        'krusch_action_intercept',
+        `Action harness session "${session.session_id}" is COMPLETED and cannot accept further calls; start or reset the session explicitly.`,
+        {
+          status: 'SESSION_COMPLETED',
+          session_id: session.session_id,
+          allowed: false
+        },
+        false
+      );
     }
 
     const baseToolName = stripToolNamespace(normalizedToolName);
@@ -1151,18 +1227,35 @@ export function createActionHarnessEngine({ db, contextEngine = null } = {}) {
 
     if (issues.length > 0) {
       const hasHardIssue = issues.some((iss) => HARD_ISSUE_CODES.has(iss.code));
+      const currentTargetKey = computeSoftHoldTargetKey(canonicalArgs);
+      const currentIssueKeys = computeSoftHoldIssueKeys(issues);
       const priorHoldRows = selectPriorHoldsForToolStmt.all(
         session.session_id,
         normalizedToolName
       );
-      const priorSoftHoldsForTool = priorHoldRows.filter((row) => {
+      const priorMatchingSoftHold = priorHoldRows.some((row) => {
         const parsed = safeParseIssuesJson(row.issues_json);
+        if (parsed.length === 0 || parsed.some((item) => HARD_ISSUE_CODES.has(item?.code))) {
+          return false;
+        }
+        let priorArgs = {};
+        try {
+          priorArgs = JSON.parse(row.canonical_args_json || '{}');
+        } catch {
+          priorArgs = {};
+        }
+        const priorTargetKey = computeSoftHoldTargetKey(priorArgs);
+        if (priorTargetKey !== currentTargetKey) {
+          return false;
+        }
+        const priorIssueKeys = computeSoftHoldIssueKeys(parsed);
         return (
-          parsed.length > 0 && !parsed.some((item) => HARD_ISSUE_CODES.has(item?.code))
+          currentIssueKeys.length > 0 &&
+          currentIssueKeys.every((key) => priorIssueKeys.includes(key))
         );
-      }).length;
+      });
 
-      if (hasHardIssue || priorSoftHoldsForTool === 0) {
+      if (hasHardIssue || !priorMatchingSoftHold) {
         const serializedIssues = JSON.stringify(issues);
         insertEventStmt.run(
           eventId,
@@ -1299,6 +1392,24 @@ export function createActionHarnessEngine({ db, contextEngine = null } = {}) {
       );
     }
 
+    if (
+      event.status === 'BLOCKED' ||
+      event.status === 'HELD' ||
+      event.tool_name === '__verify_stop__'
+    ) {
+      return okEnvelope(
+        'krusch_action_outcome',
+        `Cannot finalize event "${event.event_id}" (${event.tool_name}) with status "${event.status}".`,
+        {
+          status: 'INVALID_EVENT_STATE',
+          session_id: session.session_id,
+          event_id: event.event_id,
+          current_status: event.status
+        },
+        false
+      );
+    }
+
     const normalizedStatus = normalizeOutcomeStatus(status);
     if (!normalizedStatus) {
       return okEnvelope(
@@ -1315,10 +1426,11 @@ export function createActionHarnessEngine({ db, contextEngine = null } = {}) {
 
     let nextCanonicalJson = event.canonical_args_json;
     let nextCallSignature = event.call_signature;
+    let preOutcomeSignatureToPersist = null;
     if (canonical_args && typeof canonical_args === 'object') {
       const recomputed = canonicalizeToolCallKey(event.tool_name, canonical_args);
       if (recomputed.callSignature !== event.call_signature) {
-        recordPreOutcomeSignature(session.session_id, event.event_id, event.call_signature);
+        preOutcomeSignatureToPersist = event.call_signature;
       }
       nextCanonicalJson = recomputed.canonicalArgsJson;
       nextCallSignature = recomputed.callSignature;
@@ -1335,6 +1447,7 @@ export function createActionHarnessEngine({ db, contextEngine = null } = {}) {
       updateEventOutcomeStmt.run(
         nextCanonicalJson,
         nextCallSignature,
+        preOutcomeSignatureToPersist,
         normalizedStatus,
         boundedPreview,
         now,
@@ -1421,19 +1534,18 @@ export function createActionHarnessEngine({ db, contextEngine = null } = {}) {
       let reasonCode = null;
       let steerPrompt = VERIFY_STOP_STEER_PROMPT;
 
+      const isInformationalOrAbstention =
+        PURE_QUESTION_GOAL_RE.test(goalText) || POLICY_ABSTENTION_RATIONALE_RE.test(finalText);
+
       if (SERIALIZED_TOOL_CALL_IN_TEXT_RE.test(finalText)) {
         reasonCode = 'SERIALIZED_TOOL_CALL_IN_TEXT';
         steerPrompt = VERIFY_STOP_SERIALIZED_TOOL_STEER_PROMPT;
       } else if (
-        PERMISSION_ASK_FINAL_TEXT_RE.test(finalText) ||
-        FORMATTED_DRAFT_HEADER_RE.test(finalText)
+        !isInformationalOrAbstention &&
+        (PERMISSION_ASK_FINAL_TEXT_RE.test(finalText) || FORMATTED_DRAFT_HEADER_RE.test(finalText))
       ) {
         reasonCode = 'UNCOMMITTED_DRAFT_OR_PERMISSION_ASK';
-      } else if (
-        IMPERATIVE_GOAL_VERB_RE.test(goalText) &&
-        !POLICY_ABSTENTION_RATIONALE_RE.test(finalText) &&
-        !PURE_QUESTION_GOAL_RE.test(goalText)
-      ) {
+      } else if (IMPERATIVE_GOAL_VERB_RE.test(goalText) && !isInformationalOrAbstention) {
         reasonCode = 'IMPERATIVE_GOAL_ZERO_MUTATION';
       }
 

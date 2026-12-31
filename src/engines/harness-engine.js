@@ -178,16 +178,19 @@ function normalizeStagedEdits(edits = [], files = []) {
   }
 
   if (Array.isArray(files)) {
+    const existingKeys = new Set(combined.map((e) => e.file_path));
     for (const item of files) {
       if (typeof item === 'string') {
         const trimmed = item.trim();
-        if (trimmed && !combined.some((e) => e.file_path === trimmed)) {
+        if (trimmed && !existingKeys.has(trimmed)) {
+          existingKeys.add(trimmed);
           combined.push({ file_path: trimmed, content: '', hasContent: false });
         }
       } else if (item && typeof item === 'object') {
         const filePath = String(item.file_path || item.path || '').trim();
         const hasContent = typeof item.content === 'string';
-        if (filePath && !combined.some((e) => e.file_path === filePath)) {
+        if (filePath && !existingKeys.has(filePath)) {
+          existingKeys.add(filePath);
           combined.push({
             file_path: filePath,
             content: hasContent ? item.content : '',
@@ -204,12 +207,180 @@ function normalizeStagedEdits(edits = [], files = []) {
 const IGNORED_DIR_FSYNC_CODES = new Set(['EINVAL', 'EBADF', 'EISDIR', 'ENOTSUP', 'EPERM']);
 
 /**
- * Compute SHA-256 hex digest of a UTF-8 string.
- * @param {string} str
+ * Compute SHA-256 hex digest of a raw Buffer.
+ * @param {Buffer} buf
  * @returns {string}
  */
-function sha256Text(str) {
-  return crypto.createHash('sha256').update(String(str ?? ''), 'utf8').digest('hex');
+function sha256Bytes(buf) {
+  return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
+/**
+ * Check whether a string round-trips losslessly through UTF-8 from a Buffer.
+ * @param {Buffer} buf
+ * @returns {string | null}
+ */
+function bufferToLosslessUtf8(buf) {
+  const decoded = buf.toString('utf8');
+  return Buffer.from(decoded, 'utf8').equals(buf) ? decoded : null;
+}
+
+const APPLY_LOCK_STALE_MS = 10 * 60 * 1000;
+const inProcessApplyLocks = new Set();
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    if (err?.code === 'EPERM') return true;
+    return false;
+  }
+}
+
+function getWorkspaceLockKey(rootDir) {
+  try {
+    return fs.realpathSync(rootDir);
+  } catch {
+    return path.resolve(rootDir);
+  }
+}
+
+/**
+ * Acquire an exclusive workspace apply lock backed by both an in-process Set (same-PID safety)
+ * and an O_CREAT|O_EXCL lockfile (cross-process safety) with dead-PID stale reclamation.
+ * @param {string} rootDir
+ */
+function acquireWorkspaceApplyLock(rootDir) {
+  const lockKey = getWorkspaceLockKey(rootDir);
+  if (inProcessApplyLocks.has(lockKey)) {
+    return { acquired: false, reason: 'LOCK_HELD_IN_PROCESS', ownerPid: process.pid, release: () => {} };
+  }
+
+  const lockDir = path.join(rootDir, '.krusch-stack');
+  const lockPath = path.join(lockDir, '.harness-apply.lock');
+  const token = crypto.randomBytes(12).toString('hex');
+
+  try {
+    fs.mkdirSync(lockDir, { recursive: true });
+  } catch {
+    /* ignore if directory exists or cannot be created; openSync below reports real fault */
+  }
+
+  let acquiredFd = null;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      acquiredFd = fs.openSync(lockPath, 'wx', 0o600);
+      break;
+    } catch (err) {
+      if (err?.code !== 'EEXIST') {
+        return {
+          acquired: false,
+          reason: 'LOCK_IO_ERROR',
+          error: err.message,
+          release: () => {}
+        };
+      }
+      let owner = null;
+      try {
+        owner = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+      } catch {
+        owner = null;
+      }
+      const ownerPid = Number(owner?.pid);
+      const createdAt = Number(owner?.createdAt || 0);
+      const isFresh = createdAt > 0 && Date.now() - createdAt < APPLY_LOCK_STALE_MS;
+      const alive = ownerPid > 0 && isPidAlive(ownerPid);
+      if (alive && isFresh) {
+        return { acquired: false, reason: 'LOCK_HELD', ownerPid, release: () => {} };
+      }
+      // Lock is stale (dead PID, missing metadata, or expired lease) — unlink and retry once.
+      if (attempt === 0) {
+        try {
+          fs.unlinkSync(lockPath);
+        } catch (unlinkErr) {
+          if (unlinkErr?.code !== 'ENOENT') {
+            return { acquired: false, reason: 'LOCK_HELD', ownerPid: ownerPid || null, release: () => {} };
+          }
+        }
+        continue;
+      }
+      return { acquired: false, reason: 'LOCK_HELD', ownerPid: ownerPid || null, release: () => {} };
+    }
+  }
+
+  if (acquiredFd === null) {
+    return { acquired: false, reason: 'LOCK_HELD', ownerPid: null, release: () => {} };
+  }
+
+  try {
+    const payload = Buffer.from(
+      JSON.stringify({ pid: process.pid, token, createdAt: Date.now() }) + '\n',
+      'utf8'
+    );
+    writeAllSync(acquiredFd, payload, fs);
+    fsyncDirectory(lockDir, fs);
+  } finally {
+    try {
+      fs.closeSync(acquiredFd);
+    } catch {
+      /* ignore lock close error */
+    }
+  }
+
+  inProcessApplyLocks.add(lockKey);
+  let released = false;
+  return {
+    acquired: true,
+    reason: null,
+    ownerPid: process.pid,
+    release: () => {
+      if (released) return;
+      released = true;
+      inProcessApplyLocks.delete(lockKey);
+      try {
+        const current = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+        if (current?.token === token) {
+          fs.unlinkSync(lockPath);
+        }
+      } catch {
+        /* lock already cleaned or replaced */
+      }
+    }
+  };
+}
+
+/**
+ * Inspect existing file mode bits (masked to 0o7777), returning null if absent or unsupported.
+ * @param {string} absPath
+ * @param {typeof fs} [fsImpl=fs]
+ * @returns {number | null}
+ */
+function statModeIfExists(absPath, fsImpl = fs) {
+  const statFn =
+    typeof fsImpl?.statSync === 'function'
+      ? fsImpl.statSync.bind(fsImpl)
+      : typeof fsImpl?.lstatSync === 'function'
+        ? fsImpl.lstatSync.bind(fsImpl)
+        : null;
+  if (!statFn) return null;
+  try {
+    const st = statFn(absPath);
+    if (st && typeof st.mode === 'number') {
+      return st.mode & 0o7777;
+    }
+    return null;
+  } catch (err) {
+    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') {
+      return null;
+    }
+    return null;
+  }
+}
+
+function escapeRegexLiteral(str) {
+  return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
 /**
@@ -271,24 +442,44 @@ function writeAllSync(fd, content, pathOrFsImpl, maybeFsImpl) {
 
 /**
  * Atomically stage and fsync a sibling temporary file before renameSync (INV-REC-03).
- * Closes fd in finally and unlinks partial temp file on write/fsync/close failure.
+ * Closes fd in finally, preserves optional permission mode, and unlinks partial temp file on failure.
  * @param {string} absPath
- * @param {string} content
+ * @param {string|Buffer} content
  * @param {typeof fs} [fsImpl=fs]
+ * @param {number|null} [mode=null]
  * @returns {string}
  */
-function atomicWriteTempFile(absPath, content, fsImpl = fs) {
+function atomicWriteTempFile(absPath, content, fsImpl = fs, mode = null) {
   const dirPath = path.dirname(absPath);
   const baseName = path.basename(absPath);
   fsImpl.mkdirSync(dirPath, { recursive: true });
   const rand = crypto.randomBytes(6).toString('hex');
   const tempPath = path.join(dirPath, `.${baseName}.krusch-tmp-${process.pid}-${rand}`);
+  const effectiveMode =
+    typeof mode === 'number' && Number.isInteger(mode) && mode >= 0 && mode <= 0o7777
+      ? mode
+      : 0o600;
 
   let fd = null;
   let succeeded = false;
   try {
-    fd = fsImpl.openSync(tempPath, 'w', 0o600);
+    fd = fsImpl.openSync(tempPath, 'w', effectiveMode);
     writeAllSync(fd, content, fsImpl);
+    if (typeof mode === 'number' && Number.isInteger(mode) && mode >= 0 && mode <= 0o7777) {
+      if (typeof fsImpl?.fchmodSync === 'function') {
+        try {
+          fsImpl.fchmodSync(fd, effectiveMode);
+        } catch {
+          /* ignore fchmod errors on virtual/mock filesystems */
+        }
+      } else if (typeof fsImpl?.chmodSync === 'function') {
+        try {
+          fsImpl.chmodSync(tempPath, effectiveMode);
+        } catch {
+          /* ignore chmod errors on virtual/mock filesystems */
+        }
+      }
+    }
     fsImpl.fsyncSync(fd);
     succeeded = true;
     return tempPath;
@@ -301,29 +492,30 @@ function atomicWriteTempFile(absPath, content, fsImpl = fs) {
         closeErr = err;
       }
     }
-      if (!succeeded || closeErr) {
-        unlinkBestEffort(tempPath, fsImpl);
-      }
-      if (succeeded && closeErr) {
-        throw closeErr;
-      }
+    if (!succeeded || closeErr) {
+      unlinkBestEffort(tempPath, fsImpl);
+    }
+    if (succeeded && closeErr) {
+      throw closeErr;
     }
   }
+}
 
 /**
- * Read a UTF-8 file without `fs.existsSync` so non-ENOENT OS faults (EIO, EACCES, ENOMEM, EMFILE)
- * propagate to compound-recovery handlers instead of silently masquerading as missing files.
+ * Read a file as raw Buffer without `fs.existsSync` so non-ENOENT OS faults (EIO, EACCES, ENOMEM, EMFILE)
+ * propagate to compound-recovery handlers and non-UTF-8 bytes remain lossless.
  * @param {string} absPath
  * @param {typeof fs} [fsImpl=fs]
- * @returns {{ exists: boolean, content: string | null }}
+ * @returns {{ exists: boolean, buffer: Buffer | null }}
  */
-function readTextIfExists(absPath, fsImpl = fs) {
+function readBufferIfExists(absPath, fsImpl = fs) {
   try {
-    const content = fsImpl.readFileSync(absPath, 'utf8');
-    return { exists: true, content };
+    const raw = fsImpl.readFileSync(absPath);
+    const buffer = Buffer.isBuffer(raw) ? raw : Buffer.from(String(raw ?? ''), 'utf8');
+    return { exists: true, buffer };
   } catch (err) {
     if (err?.code === 'ENOENT') {
-      return { exists: false, content: null };
+      return { exists: false, buffer: null };
     }
     throw err;
   }
@@ -345,12 +537,13 @@ function unlinkBestEffort(filePath, fsImpl = fs) {
 /**
  * Crash-atomically restore a file's preimage via temp write + fsync + rename + directory fsync.
  * @param {string} absPath
- * @param {string} baseContent
+ * @param {string|Buffer} baseContent
  * @param {typeof fs} [fsImpl=fs]
+ * @param {number|null} [mode=null]
  */
-function atomicRestoreFile(absPath, baseContent, fsImpl = fs) {
+function atomicRestoreFile(absPath, baseContent, fsImpl = fs, mode = null) {
   const dirPath = path.dirname(absPath);
-  const tempPath = atomicWriteTempFile(absPath, baseContent, fsImpl);
+  const tempPath = atomicWriteTempFile(absPath, baseContent, fsImpl, mode);
   try {
     fsImpl.renameSync(tempPath, absPath);
   } catch (renameErr) {
@@ -361,35 +554,88 @@ function atomicRestoreFile(absPath, baseContent, fsImpl = fs) {
 }
 
 /**
- * Remove leftover sibling `.${basename}.krusch-tmp-*` files in parent directory.
+ * Remove ONLY the exact harness-generated sibling temp file recorded for a specific transaction entry.
+ * Never performs broad prefix deletion against unrelated files.
  * @param {string} absPath
+ * @param {object} [entry]
  * @param {typeof fs} [fsImpl=fs]
  */
-function cleanOrphanedTempFiles(absPath, fsImpl = fs) {
+function cleanTransactionTempFiles(absPath, entry, fsImpl = fs) {
   const dirPath = path.dirname(absPath);
   const baseName = path.basename(absPath);
-  const prefix = `.${baseName}.krusch-tmp-`;
-  let entries = [];
-  try {
-    entries = fsImpl.readdirSync(dirPath);
-  } catch (err) {
-    if (err?.code === 'ENOENT') {
-      return;
+  const recordedName = typeof entry?.temp_name === 'string' ? entry.temp_name.trim() : '';
+  const strictRe = new RegExp(`^\\.${escapeRegexLiteral(baseName)}\\.krusch-tmp-\\d+-[0-9a-f]{12}$`);
+
+  if (recordedName && strictRe.test(recordedName)) {
+    try {
+      fsImpl.unlinkSync(path.join(dirPath, recordedName));
+    } catch (unlinkErr) {
+      if (unlinkErr?.code !== 'ENOENT') {
+        throw unlinkErr;
+      }
     }
-    throw err;
+    return;
   }
-  for (const entry of entries) {
-    const entryName = typeof entry === 'string' ? entry : entry?.name;
-    if (entryName && entryName.startsWith(prefix)) {
-      try {
-        fsImpl.unlinkSync(path.join(dirPath, entryName));
-      } catch (unlinkErr) {
-        if (unlinkErr?.code !== 'ENOENT') {
-          throw unlinkErr;
+
+  // Fallback ONLY for legacy journals carrying an explicit transaction PID (never broad prefix match)
+  const txPid = Number(entry?.tx_pid);
+  if (Number.isInteger(txPid) && txPid > 0) {
+    const pidRe = new RegExp(`^\\.${escapeRegexLiteral(baseName)}\\.krusch-tmp-${txPid}-[0-9a-f]{12}$`);
+    let entries = [];
+    try {
+      entries = fsImpl.readdirSync(dirPath);
+    } catch (err) {
+      if (err?.code === 'ENOENT') {
+        return;
+      }
+      throw err;
+    }
+    for (const dirEntry of entries) {
+      const entryName = typeof dirEntry === 'string' ? dirEntry : dirEntry?.name;
+      if (entryName && pidRe.test(entryName)) {
+        try {
+          fsImpl.unlinkSync(path.join(dirPath, entryName));
+        } catch (unlinkErr) {
+          if (unlinkErr?.code !== 'ENOENT') {
+            throw unlinkErr;
+          }
         }
       }
     }
   }
+}
+
+/**
+ * Decode a journal entry's original preimage bytes losslessly (preferring base64 over legacy UTF-8).
+ * @param {object} entry
+ * @returns {Buffer | null}
+ */
+function decodeJournalPreimage(entry) {
+  if (typeof entry?.base_content_base64 === 'string') {
+    return Buffer.from(entry.base_content_base64, 'base64');
+  }
+  if (typeof entry?.base_content === 'string') {
+    return Buffer.from(entry.base_content, 'utf8');
+  }
+  return null;
+}
+
+/**
+ * Extract the transaction revision nonce from a task row's `files_json`, if present.
+ * @param {object} taskRow
+ * @returns {string | null}
+ */
+function getTaskRevision(taskRow) {
+  if (!taskRow?.files_json) return null;
+  try {
+    const records = JSON.parse(taskRow.files_json);
+    if (Array.isArray(records) && records.length > 0 && typeof records[0]?.tx_revision === 'string') {
+      return records[0].tx_revision;
+    }
+  } catch {
+    /* ignore malformed JSON */
+  }
+  return null;
 }
 
 /**
@@ -471,14 +717,28 @@ export function createHarnessEngine({
     let normalizedEdits;
     const diffChunks = [];
     const stagedRecords = [];
+    const txRevision = crypto.randomBytes(12).toString('hex');
+    const seenRelPaths = new Set();
 
     try {
       normalizedEdits = normalizeStagedEdits(edits, files);
       for (const edit of normalizedEdits) {
         const { absPath, relPath } = resolveSafeWorkspacePath(rootDir, edit.file_path, fsImpl);
-        const { exists: existed, content: rawBeforeText } = readTextIfExists(absPath, fsImpl);
-        const beforeText = existed ? rawBeforeText : '';
+        if (seenRelPaths.has(relPath)) {
+          return okEnvelope(
+            'krusch_run',
+            `Duplicate or aliased edit target rejected: ${relPath}`,
+            { error: 'DUPLICATE_EDIT_TARGET', duplicate_file: relPath },
+            false
+          );
+        }
+        seenRelPaths.add(relPath);
+
+        const { exists: existed, buffer: beforeBuf } = readBufferIfExists(absPath, fsImpl);
+        const beforeText = existed ? beforeBuf.toString('utf8') : '';
+        const baseMode = existed ? statModeIfExists(absPath, fsImpl) : null;
         const afterText = edit.hasContent ? edit.content : beforeText;
+        const afterBuf = Buffer.from(afterText, 'utf8');
 
         const fileDiff = edit.hasContent
           ? buildUnifiedDiff(relPath, beforeText, afterText, existed)
@@ -492,8 +752,10 @@ export function createHarnessEngine({
           content: afterText,
           has_content: edit.hasContent,
           existed_before: existed,
-          base_sha256: existed ? sha256Text(beforeText) : null,
-          staged_sha256: edit.hasContent ? sha256Text(afterText) : null
+          base_mode: baseMode,
+          base_sha256: existed ? sha256Bytes(beforeBuf) : null,
+          staged_sha256: edit.hasContent ? sha256Bytes(afterBuf) : null,
+          tx_revision: txRevision
         });
       }
     } catch (err) {
@@ -558,6 +820,25 @@ export function createHarnessEngine({
       status === 'BLOCKED_INVARIANT'
         ? `Task blocked by ${findings.length} invariant violation(s) during pre-commit gate.`
         : `Task staged cleanly with ${stagedRecords.length} file(s) ready for atomic apply.`;
+
+    const existingJournal = db
+      .prepare('SELECT state FROM harness_apply_journal WHERE task_id = ?')
+      .get(taskId);
+    if (
+      existingJournal &&
+      (existingJournal.state === 'APPLYING' || existingJournal.state === 'RECOVERY_PENDING')
+    ) {
+      return okEnvelope(
+        'krusch_run',
+        `Cannot restage task ${taskId} while its apply journal is ${existingJournal.state}.`,
+        {
+          task_id: taskId,
+          status: existingJournal.state,
+          error: 'TASK_JOURNAL_IN_FLIGHT'
+        },
+        false
+      );
+    }
 
     db.prepare(`
       INSERT INTO harness_tasks (
@@ -645,213 +926,314 @@ export function createHarnessEngine({
    * (INV-REC-02 & INV-REC-03). Preserves strict all-or-nothing atomicity even if recovery
    * itself encounters ENOSPC, EIO, EACCES, SQLITE_FULL, SQLITE_BUSY, or SQLITE_NOMEM.
    */
-  function recoverInFlight() {
-    let journalRows;
-    try {
-      journalRows = db
-        .prepare(
-          "SELECT * FROM harness_apply_journal WHERE state IN ('APPLYING', 'RECOVERY_PENDING') ORDER BY created_at ASC"
-        )
-        .all();
-    } catch (queryErr) {
-      return okEnvelope(
-        'krusch_recover_harness',
-        `Failed to query apply journal during recovery: ${queryErr.message}`,
-        {
-          recovered_count: 0,
-          outcomes: [],
-          pending_errors: [{ task_id: '*', error: String(queryErr?.message || queryErr) }]
-        },
-        false
-      );
+  function recoverInFlight({ lockAlreadyHeld = false } = {}) {
+    let lock = null;
+    if (!lockAlreadyHeld) {
+      lock = acquireWorkspaceApplyLock(rootDir);
+      if (!lock.acquired) {
+        if (lock.reason === 'LOCK_HELD' || lock.reason === 'LOCK_HELD_IN_PROCESS') {
+          return okEnvelope(
+            'krusch_recover_harness',
+            `Skipped crash recovery because workspace apply lock is held by active PID ${lock.ownerPid ?? 'unknown'}.`,
+            {
+              recovered_count: 0,
+              skipped_active_lock: true,
+              owner_pid: lock.ownerPid ?? null,
+              outcomes: [],
+              pending_errors: []
+            },
+            true
+          );
+        }
+        return okEnvelope(
+          'krusch_recover_harness',
+          `Failed to acquire workspace apply lock for recovery: ${lock.error || lock.reason}`,
+          {
+            recovered_count: 0,
+            outcomes: [],
+            pending_errors: [{ task_id: '*', error: String(lock.error || lock.reason) }]
+          },
+          false
+        );
+      }
     }
 
-    const outcomes = [];
-    const pendingErrors = [];
-
-    for (const journalRow of journalRows) {
+    try {
+      let journalRows;
       try {
-        const rawEntries = JSON.parse(journalRow.entries_json || '[]');
-        const allFiles = rawEntries.map((e) => e.file_path || e.rel_path).filter(Boolean);
-        const contentEntries = rawEntries.filter((e) => e && e.has_content !== false);
+        journalRows = db
+          .prepare(
+            "SELECT * FROM harness_apply_journal WHERE state IN ('APPLYING', 'RECOVERY_PENDING') ORDER BY created_at ASC"
+          )
+          .all();
+      } catch (queryErr) {
+        return okEnvelope(
+          'krusch_recover_harness',
+          `Failed to query apply journal during recovery: ${queryErr.message}`,
+          {
+            recovered_count: 0,
+            outcomes: [],
+            pending_errors: [{ task_id: '*', error: String(queryErr?.message || queryErr) }]
+          },
+          false
+        );
+      }
 
-        const inspected = [];
-        for (const entry of contentEntries) {
-          const targetRel = entry.file_path || entry.rel_path;
-          const { absPath, relPath } = resolveSafeWorkspacePath(rootDir, targetRel, fsImpl);
-          cleanOrphanedTempFiles(absPath, fsImpl);
+      const outcomes = [];
+      const pendingErrors = [];
 
-          const { exists: diskExists, content: diskText } = readTextIfExists(absPath, fsImpl);
-          const diskHash = diskExists ? sha256Text(diskText) : null;
+      for (const journalRow of journalRows) {
+        try {
+          const rawEntries = JSON.parse(journalRow.entries_json || '[]');
+          const allFiles = rawEntries.map((e) => e.file_path || e.rel_path).filter(Boolean);
+          const contentEntries = rawEntries.filter((e) => e && e.has_content !== false);
+          const journalTxRevision =
+            rawEntries.find((e) => typeof e?.tx_revision === 'string')?.tx_revision || null;
 
-          const isRenamed = Boolean(diskExists && diskHash === entry.staged_sha256);
-          const isUntouched = Boolean(
-            (!diskExists && !entry.existed_before) ||
-              (diskExists && entry.existed_before && diskHash === entry.base_sha256)
+          const taskRow = db
+            .prepare('SELECT task_id, status, files_json FROM harness_tasks WHERE task_id = ?')
+            .get(journalRow.task_id);
+          const taskTxRevision = getTaskRevision(taskRow);
+          const revisionMismatch = Boolean(
+            journalTxRevision && taskTxRevision && journalTxRevision !== taskTxRevision
           );
-          const isDrift = !isRenamed && !isUntouched;
 
-          inspected.push({
-            ...entry,
-            absPath,
-            relPath,
-            diskExists,
-            diskHash,
-            isRenamed,
-            isUntouched,
-            isDrift
-          });
-        }
+          const inspected = [];
+          for (const entry of contentEntries) {
+            const targetRel = entry.file_path || entry.rel_path;
+            const { absPath, relPath } = resolveSafeWorkspacePath(rootDir, targetRel, fsImpl);
+            cleanTransactionTempFiles(absPath, entry, fsImpl);
 
-        const anyDrift = inspected.some((item) => item.isDrift);
-        const allRenamed = inspected.every((item) => item.isRenamed);
-        const allUntouched = inspected.every((item) => item.isUntouched);
+            const { exists: diskExists, buffer: diskBuf } = readBufferIfExists(absPath, fsImpl);
+            const diskHash = diskExists ? sha256Bytes(diskBuf) : null;
 
-        if (anyDrift) {
-          // Case C: External working-tree drift — never clobber drifted files on disk
-          runInTransaction(db, () => {
+            const isRenamed = Boolean(diskExists && diskHash === entry.staged_sha256);
+            const isUntouched = Boolean(
+              (!diskExists && !entry.existed_before) ||
+                (diskExists && entry.existed_before && diskHash === entry.base_sha256)
+            );
+            const isDrift = !isRenamed && !isUntouched;
+
+            inspected.push({
+              ...entry,
+              absPath,
+              relPath,
+              diskExists,
+              diskHash,
+              isRenamed,
+              isUntouched,
+              isDrift
+            });
+          }
+
+          const anyDrift = inspected.some((item) => item.isDrift);
+          const anyRenamed = inspected.some((item) => item.isRenamed);
+          const allRenamed = inspected.every((item) => item.isRenamed);
+          const allUntouched = inspected.every((item) => item.isUntouched);
+
+          if (anyDrift && anyRenamed) {
+            // Partial rename + external drift: restore safely identifiable renamed files,
+            // preserve drifted files untouched, and keep journal RECOVERY_PENDING (never ROLLED_BACK).
+            const restoredFiles = [];
+            const driftedFiles = inspected.filter((i) => i.isDrift).map((i) => i.relPath);
+            for (let i = inspected.length - 1; i >= 0; i -= 1) {
+              const item = inspected[i];
+              if (!item.isRenamed || item.isUntouched) continue;
+              if (item.existed_before) {
+                const preimageBuf = decodeJournalPreimage(item);
+                if (!preimageBuf || sha256Bytes(preimageBuf) !== item.base_sha256) {
+                  const corruptPreimageErr = new Error(
+                    `Corrupt base preimage in apply journal for ${item.relPath} (task ${journalRow.task_id})`
+                  );
+                  corruptPreimageErr.code = 'CORRUPT_BASE_PREIMAGE';
+                  throw corruptPreimageErr;
+                }
+                atomicRestoreFile(item.absPath, preimageBuf, fsImpl, item.base_mode ?? null);
+              } else {
+                try {
+                  fsImpl.unlinkSync(item.absPath);
+                } catch (unlinkErr) {
+                  if (unlinkErr?.code !== 'ENOENT') {
+                    throw unlinkErr;
+                  }
+                }
+                fsyncDirectory(path.dirname(item.absPath), fsImpl);
+              }
+              restoredFiles.push(item.relPath);
+            }
+
+            const conflictMsg = `WORKING_TREE_DRIFT_CONFLICT: preserved drifted [${driftedFiles.join(', ')}], restored renamed [${restoredFiles.join(', ')}]`;
             db.prepare(`
-              UPDATE harness_tasks
-              SET status = 'REJECTED',
-                  explanation = 'Working tree drift detected during crash recovery',
+              UPDATE harness_apply_journal
+              SET state = 'RECOVERY_PENDING',
+                  last_error = ?,
                   updated_at = datetime('now')
               WHERE task_id = ?
-            `).run(journalRow.task_id);
+            `).run(conflictMsg, journalRow.task_id);
+            pendingErrors.push({
+              task_id: journalRow.task_id,
+              error: conflictMsg,
+              drifted_files: driftedFiles,
+              restored_files: restoredFiles
+            });
+            outcomes.push({
+              task_id: journalRow.task_id,
+              outcome: 'PARTIAL_DRIFT_CONFLICT',
+              files: allFiles,
+              drifted_files: driftedFiles,
+              restored_files: restoredFiles
+            });
+          } else if (anyDrift) {
+            // Case C: External working-tree drift with zero renamed files — never clobber drifted files on disk
+            runInTransaction(db, () => {
+              if (!revisionMismatch) {
+                db.prepare(`
+                  UPDATE harness_tasks
+                  SET status = 'REJECTED',
+                      explanation = 'Working tree drift detected during crash recovery',
+                      updated_at = datetime('now')
+                  WHERE task_id = ?
+                `).run(journalRow.task_id);
+              }
 
+              db.prepare(`
+                UPDATE harness_apply_journal
+                SET state = 'ROLLED_BACK',
+                    last_error = 'WORKING_TREE_DRIFT_DETECTED',
+                    updated_at = datetime('now')
+                WHERE task_id = ?
+              `).run(journalRow.task_id);
+            });
+            outcomes.push({
+              task_id: journalRow.task_id,
+              outcome: 'DRIFT_REJECTED',
+              files: allFiles
+            });
+          } else if (allRenamed && !revisionMismatch) {
+            // Case A: All content files match staged_sha256 on disk — promote DB state to APPLIED
+            runInTransaction(db, () => {
+              db.prepare(`
+                UPDATE harness_tasks
+                SET status = 'APPLIED',
+                    explanation = ?,
+                    updated_at = datetime('now')
+                WHERE task_id = ?
+              `).run(
+                `Recovered and finalized ${allFiles.length} applied file(s) atomically to workspace.`,
+                journalRow.task_id
+              );
+
+              db.prepare(`
+                UPDATE harness_apply_journal
+                SET state = 'APPLIED',
+                    last_error = NULL,
+                    updated_at = datetime('now')
+                WHERE task_id = ?
+              `).run(journalRow.task_id);
+            });
+            outcomes.push({
+              task_id: journalRow.task_id,
+              outcome: 'PROMOTED_APPLIED',
+              files: allFiles,
+              tx_revision: journalTxRevision
+            });
+          } else if (allUntouched) {
+            // Case B: Zero files modified on disk — mark journal ROLLED_BACK while keeping task STAGED
             db.prepare(`
               UPDATE harness_apply_journal
               SET state = 'ROLLED_BACK',
-                  last_error = 'WORKING_TREE_DRIFT_DETECTED',
-                  updated_at = datetime('now')
-              WHERE task_id = ?
-            `).run(journalRow.task_id);
-          });
-          outcomes.push({
-            task_id: journalRow.task_id,
-            outcome: 'DRIFT_REJECTED',
-            files: allFiles
-          });
-        } else if (allRenamed) {
-          // Case A: All content files match staged_sha256 on disk — promote DB state to APPLIED
-          runInTransaction(db, () => {
-            db.prepare(`
-              UPDATE harness_tasks
-              SET status = 'APPLIED',
-                  explanation = ?,
-                  updated_at = datetime('now')
-              WHERE task_id = ?
-            `).run(
-              `Recovered and finalized ${allFiles.length} applied file(s) atomically to workspace.`,
-              journalRow.task_id
-            );
-
-            db.prepare(`
-              UPDATE harness_apply_journal
-              SET state = 'APPLIED',
                   last_error = NULL,
                   updated_at = datetime('now')
               WHERE task_id = ?
             `).run(journalRow.task_id);
-          });
-          outcomes.push({
-            task_id: journalRow.task_id,
-            outcome: 'PROMOTED_APPLIED',
-            files: allFiles
-          });
-        } else if (allUntouched) {
-          // Case B: Zero files modified on disk — mark journal ROLLED_BACK while keeping task STAGED
-          db.prepare(`
-            UPDATE harness_apply_journal
-            SET state = 'ROLLED_BACK',
-                last_error = NULL,
-                updated_at = datetime('now')
-            WHERE task_id = ?
-          `).run(journalRow.task_id);
-          outcomes.push({
-            task_id: journalRow.task_id,
-            outcome: 'REVERTED_STAGED',
-            files: allFiles
-          });
-        } else {
-          // Case D: Partial multi-file crash — roll back every renamed file to verified base preimage
-          for (let i = inspected.length - 1; i >= 0; i--) {
-            const item = inspected[i];
-            if (!item.isRenamed || item.isUntouched) {
-              continue;
-            }
-            if (item.existed_before) {
-              if (
-                typeof item.base_content !== 'string' ||
-                sha256Text(item.base_content) !== item.base_sha256
-              ) {
-                const corruptPreimageErr = new Error(
-                  `Corrupt base preimage in apply journal for ${item.relPath} (task ${journalRow.task_id})`
-                );
-                corruptPreimageErr.code = 'CORRUPT_BASE_PREIMAGE';
-                throw corruptPreimageErr;
+            outcomes.push({
+              task_id: journalRow.task_id,
+              outcome: 'REVERTED_STAGED',
+              files: allFiles
+            });
+          } else {
+            // Case D: Partial multi-file crash (or revision mismatch) — roll back every renamed file to verified base preimage
+            for (let i = inspected.length - 1; i >= 0; i--) {
+              const item = inspected[i];
+              if (!item.isRenamed || item.isUntouched) {
+                continue;
               }
-              atomicRestoreFile(item.absPath, item.base_content, fsImpl);
-            } else {
-              try {
-                fsImpl.unlinkSync(item.absPath);
-              } catch (unlinkErr) {
-                if (unlinkErr?.code !== 'ENOENT') {
-                  throw unlinkErr;
+              if (item.existed_before) {
+                const preimageBuf = decodeJournalPreimage(item);
+                if (!preimageBuf || sha256Bytes(preimageBuf) !== item.base_sha256) {
+                  const corruptPreimageErr = new Error(
+                    `Corrupt base preimage in apply journal for ${item.relPath} (task ${journalRow.task_id})`
+                  );
+                  corruptPreimageErr.code = 'CORRUPT_BASE_PREIMAGE';
+                  throw corruptPreimageErr;
                 }
+                atomicRestoreFile(item.absPath, preimageBuf, fsImpl, item.base_mode ?? null);
+              } else {
+                try {
+                  fsImpl.unlinkSync(item.absPath);
+                } catch (unlinkErr) {
+                  if (unlinkErr?.code !== 'ENOENT') {
+                    throw unlinkErr;
+                  }
+                }
+                fsyncDirectory(path.dirname(item.absPath), fsImpl);
               }
-              fsyncDirectory(path.dirname(item.absPath), fsImpl);
             }
-          }
 
-          db.prepare(`
-            UPDATE harness_apply_journal
-            SET state = 'ROLLED_BACK',
-                last_error = NULL,
-                updated_at = datetime('now')
-            WHERE task_id = ?
-          `).run(journalRow.task_id);
-          outcomes.push({
+            db.prepare(`
+              UPDATE harness_apply_journal
+              SET state = 'ROLLED_BACK',
+                  last_error = ?,
+                  updated_at = datetime('now')
+              WHERE task_id = ?
+            `).run(revisionMismatch ? 'TASK_REVISION_MISMATCH_ROLLED_BACK' : null, journalRow.task_id);
+            outcomes.push({
+              task_id: journalRow.task_id,
+              outcome: 'ROLLED_BACK_TO_STAGED',
+              files: allFiles
+            });
+          }
+        } catch (err) {
+          // Compound-Recovery Guard (INV-REC-02): keep journal in active recovery state!
+          const errMsg = String(err?.message || err);
+          try {
+            db.prepare(`
+              UPDATE harness_apply_journal
+              SET state = 'RECOVERY_PENDING',
+                  last_error = ?,
+                  updated_at = datetime('now')
+              WHERE task_id = ?
+            `).run(errMsg, journalRow.task_id);
+          } catch (journalUpdateErr) {
+            /* SQLite may be SQLITE_FULL / SQLITE_NOMEM; row stays in APPLYING / RECOVERY_PENDING */
+          }
+          pendingErrors.push({
             task_id: journalRow.task_id,
-            outcome: 'ROLLED_BACK_TO_STAGED',
-            files: allFiles
+            error: errMsg
           });
         }
-      } catch (err) {
-        // Compound-Recovery Guard (INV-REC-02): keep journal in active recovery state!
-        const errMsg = String(err?.message || err);
-        try {
-          db.prepare(`
-            UPDATE harness_apply_journal
-            SET state = 'RECOVERY_PENDING',
-                last_error = ?,
-                updated_at = datetime('now')
-            WHERE task_id = ?
-          `).run(errMsg, journalRow.task_id);
-        } catch (journalUpdateErr) {
-          /* SQLite may be SQLITE_FULL / SQLITE_NOMEM; row stays in APPLYING / RECOVERY_PENDING */
-        }
-        pendingErrors.push({
-          task_id: journalRow.task_id,
-          error: errMsg
-        });
+      }
+
+      const ok = pendingErrors.length === 0;
+      const summary = ok
+        ? `Recovered ${outcomes.length} in-flight harness task(s) cleanly.`
+        : `Recovery deferred for ${pendingErrors.length} task(s) due to compound I/O or storage fault.`;
+
+      return okEnvelope(
+        'krusch_recover_harness',
+        summary,
+        {
+          recovered_count: outcomes.length,
+          outcomes,
+          pending_errors: pendingErrors
+        },
+        ok
+      );
+    } finally {
+      if (lock) {
+        lock.release();
       }
     }
-
-    const ok = pendingErrors.length === 0;
-    const summary = ok
-      ? `Recovered ${outcomes.length} in-flight harness task(s) cleanly.`
-      : `Recovery deferred for ${pendingErrors.length} task(s) due to compound I/O or storage fault.`;
-
-    return okEnvelope(
-      'krusch_recover_harness',
-      summary,
-      {
-        recovered_count: outcomes.length,
-        outcomes,
-        pending_errors: pendingErrors
-      },
-      ok
-    );
   }
 
   /**
@@ -861,417 +1243,499 @@ export function createHarnessEngine({
    */
   function applyDiff({ task_id } = {}) {
     const targetTaskId = String(task_id || '');
-
-    // Pre-flight check: resolve any prior in-flight or compound-faulted journal entries first
-    let hasPendingJournal = false;
-    try {
-      hasPendingJournal = Boolean(
-        db
-          .prepare(
-            "SELECT 1 AS pending FROM harness_apply_journal WHERE state IN ('APPLYING', 'RECOVERY_PENDING') LIMIT 1"
-          )
-          .get()
-      );
-    } catch (preflightErr) {
+    const lock = acquireWorkspaceApplyLock(rootDir);
+    if (!lock.acquired) {
       return okEnvelope(
         'krusch_apply_diff',
-        `Failed to inspect apply journal before applying ${targetTaskId}: ${preflightErr.message}`,
+        `Cannot apply ${targetTaskId} because workspace apply lock is held (${lock.reason}${lock.ownerPid ? `, pid=${lock.ownerPid}` : ''}).`,
         {
           task_id: targetTaskId,
-          error: preflightErr.message,
-          recovery_pending: true
-        },
-        false
-      );
-    }
-
-    if (hasPendingJournal) {
-      const rec = recoverInFlight();
-      if (!rec.ok) {
-        return okEnvelope(
-          'krusch_apply_diff',
-          'Cannot apply diff while prior compound recovery is still pending I/O resolution',
-          {
-            task_id: targetTaskId,
-            recovery_pending: true,
-            pending_errors: rec.data.pending_errors
-          },
-          false
-        );
-      }
-
-      const promotedThisTask = rec.data.outcomes.some(
-        (o) => o.task_id === targetTaskId && o.outcome === 'PROMOTED_APPLIED'
-      );
-      if (promotedThisTask) {
-        const promotedRow = db
-          .prepare('SELECT * FROM harness_tasks WHERE task_id = ?')
-          .get(targetTaskId);
-        const promotedRecords = JSON.parse(promotedRow?.files_json || '[]');
-        const promotedFiles = promotedRecords.map((item) =>
-          typeof item === 'string' ? item : item.file_path
-        );
-        return okEnvelope(
-          'krusch_apply_diff',
-          `Recovered and finalized applied task ${targetTaskId}`,
-          {
-            task_id: targetTaskId,
-            status: 'APPLIED',
-            applied_files: promotedFiles,
-            recovered: true
-          },
-          true
-        );
-      }
-    }
-
-    let row;
-    try {
-      row = db.prepare('SELECT * FROM harness_tasks WHERE task_id = ?').get(targetTaskId);
-    } catch (lookupErr) {
-      return okEnvelope(
-        'krusch_apply_diff',
-        `Failed to load task ${targetTaskId}: ${lookupErr.message}`,
-        { task_id: targetTaskId, error: lookupErr.message },
-        false
-      );
-    }
-
-    if (!row) {
-      return okEnvelope('krusch_apply_diff', `Task ${task_id} not found`, { task_id, found: false }, false);
-    }
-    if (row.status !== 'STAGED') {
-      return okEnvelope(
-        'krusch_apply_diff',
-        `Cannot apply task ${row.task_id} because status is ${row.status} (expected STAGED)`,
-        {
-          task_id: row.task_id,
-          status: row.status,
+          error: 'WORKSPACE_APPLY_LOCKED',
+          lock_reason: lock.reason,
+          owner_pid: lock.ownerPid ?? null,
           applied_files: []
         },
         false
       );
     }
 
-    const stagedRecords = JSON.parse(row.files_json || '[]');
-    const resolvedTargets = [];
-
-    // Pre-commit working-tree SHA-256 verification (INV-REC-03.1)
     try {
-      for (const item of stagedRecords) {
-        const filePath = typeof item === 'string' ? item : item.file_path;
-        const hasContent =
-          typeof item === 'object' &&
-          item !== null &&
-          item.has_content !== false &&
-          typeof item.content === 'string';
-        const { absPath, relPath } = resolveSafeWorkspacePath(rootDir, filePath, fsImpl);
-
-        if (hasContent) {
-          cleanOrphanedTempFiles(absPath, fsImpl);
-        }
-
-        const { exists: diskExists, content: baseContent } = readTextIfExists(absPath, fsImpl);
-        const diskHash = diskExists ? sha256Text(baseContent) : null;
-
-        if (
-          typeof item === 'object' &&
-          item !== null &&
-          item.base_sha256 !== undefined &&
-          diskHash !== item.base_sha256
-        ) {
-          return okEnvelope(
-            'krusch_apply_diff',
-            `Working tree drift detected for ${relPath} before applying ${row.task_id}`,
-            {
-              task_id: row.task_id,
-              status: row.status,
-              error: 'WORKING_TREE_DRIFT_DETECTED',
-              drifted_file: relPath,
-              applied_files: []
-            },
-            false
-          );
-        }
-
-        resolvedTargets.push({
-          absPath,
-          relPath,
-          has_content: hasContent,
-          content: hasContent ? item.content : null,
-          existed_before: diskExists,
-          base_content: baseContent,
-          base_sha256: diskHash,
-          staged_sha256: hasContent
-            ? typeof item.staged_sha256 === 'string'
-              ? item.staged_sha256
-              : sha256Text(item.content)
-            : null,
-          tempPath: null
-        });
-      }
-    } catch (inspectErr) {
-      return okEnvelope(
-        'krusch_apply_diff',
-        `Failed to inspect workspace for ${row.task_id}: ${inspectErr.message}`,
-        { task_id: row.task_id, status: row.status, error: inspectErr.message, applied_files: [] },
-        false
-      );
-    }
-
-    const contentTargets = resolvedTargets.filter((t) => t.has_content);
-    const createdTempPaths = [];
-
-    // Phase 1: Stage & fsync all sibling temporary files before any renameSync (INV-REC-03.2)
-    try {
-      for (const target of contentTargets) {
-        target.tempPath = atomicWriteTempFile(target.absPath, target.content, fsImpl);
-        createdTempPaths.push(target.tempPath);
-      }
-    } catch (tempErr) {
-      for (const tmp of createdTempPaths) {
-        unlinkBestEffort(tmp, fsImpl);
-      }
-      return okEnvelope(
-        'krusch_apply_diff',
-        `Failed to stage temporary files for ${row.task_id}: ${tempErr.message}`,
-        { task_id: row.task_id, status: row.status, error: tempErr.message, applied_files: [] },
-        false
-      );
-    }
-
-    // Phase 2: Persist durable preimage journal before mutating target paths (INV-REC-03.3)
-    const journalEntries = resolvedTargets.map((t) => ({
-      file_path: t.relPath,
-      has_content: t.has_content,
-      existed_before: t.existed_before,
-      base_content: t.base_content,
-      base_sha256: t.base_sha256,
-      staged_sha256: t.staged_sha256
-    }));
-
-    try {
-      db.prepare(`
-        INSERT INTO harness_apply_journal (
-          task_id, state, entries_json, last_error, created_at, updated_at
-        ) VALUES (?, 'APPLYING', ?, NULL, datetime('now'), datetime('now'))
-        ON CONFLICT(task_id) DO UPDATE SET
-          state = 'APPLYING',
-          entries_json = excluded.entries_json,
-          last_error = NULL,
-          updated_at = datetime('now')
-      `).run(row.task_id, JSON.stringify(journalEntries));
-    } catch (journalErr) {
-      for (const tmp of createdTempPaths) {
-        unlinkBestEffort(tmp, fsImpl);
-      }
-      return okEnvelope(
-        'krusch_apply_diff',
-        `Failed to persist apply journal for ${row.task_id}: ${journalErr.message}`,
-        { task_id: row.task_id, status: row.status, error: journalErr.message, applied_files: [] },
-        false
-      );
-    }
-
-    // Phase 3: Atomic rename + parent-directory fsync across batch with compound-safe rollback
-    const allowHooks =
-      process.env.NODE_ENV === 'test' ||
-      process.env.KRUSCH_ENABLE_TEST_HOOKS === '1' ||
-      process.env.KRUSCH_ENABLE_TEST_HOOKS === 'true' ||
-      process.env.npm_lifecycle_event === 'test';
-    const renamedSoFar = [];
-    try {
-      for (const target of contentTargets) {
-        const { absPath: verifiedTargetAbs } = resolveSafeWorkspacePath(
-          rootDir,
-          target.relPath,
-          fsImpl
+      // Pre-flight check: resolve any prior in-flight or compound-faulted journal entries under lock
+      let hasPendingJournal = false;
+      try {
+        hasPendingJournal = Boolean(
+          db
+            .prepare(
+              "SELECT 1 AS pending FROM harness_apply_journal WHERE state IN ('APPLYING', 'RECOVERY_PENDING') LIMIT 1"
+            )
+            .get()
         );
-        fsImpl.renameSync(target.tempPath, verifiedTargetAbs);
-        target.tempPath = null;
-        renamedSoFar.push(target);
-        fsyncDirectory(path.dirname(verifiedTargetAbs), fsImpl);
-
-        if (
-          allowHooks &&
-          process.env.KRUSCH_TEST_HOOK_PAUSE_AFTER_FIRST_RENAME === '1' &&
-          renamedSoFar.length === 1
-        ) {
-          const markerPath = process.env.KRUSCH_TEST_HOOK_MARKER_FILE;
-          if (markerPath) {
-            let fd = null;
-            try {
-              fd = fsImpl.openSync(markerPath, 'w', 0o600);
-              writeAllSync(fd, Buffer.from(String(process.pid) + '\n', 'utf8'), markerPath, fsImpl);
-              fsImpl.fsyncSync(fd);
-            } finally {
-              if (fd !== null) {
-                fsImpl.closeSync(fd);
-              }
-            }
-          }
-          if (process.env.KRUSCH_TEST_HOOK_SELF_SIGKILL === '1') {
-            process.kill(process.pid, 'SIGKILL');
-          }
-          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15000);
-        }
-      }
-    } catch (renameOrFsyncErr) {
-      for (const target of contentTargets) {
-        if (target.tempPath) {
-          unlinkBestEffort(target.tempPath, fsImpl);
-          target.tempPath = null;
-        }
-      }
-
-      const rollbackErrors = [];
-      for (let r = renamedSoFar.length - 1; r >= 0; r--) {
-        const appliedTarget = renamedSoFar[r];
-        try {
-          if (appliedTarget.existed_before) {
-            atomicRestoreFile(appliedTarget.absPath, appliedTarget.base_content, fsImpl);
-          } else {
-            try {
-              fsImpl.unlinkSync(appliedTarget.absPath);
-            } catch (unlinkErr) {
-              if (unlinkErr?.code !== 'ENOENT') {
-                throw unlinkErr;
-              }
-            }
-            fsyncDirectory(path.dirname(appliedTarget.absPath), fsImpl);
-          }
-        } catch (rbErr) {
-          rollbackErrors.push({
-            file_path: appliedTarget.relPath,
-            error: String(rbErr?.message || rbErr)
-          });
-        }
-      }
-
-      if (rollbackErrors.length === 0) {
-        let journalUpdateError = null;
-        try {
-          db.prepare(`
-            UPDATE harness_apply_journal
-            SET state = 'ROLLED_BACK',
-                last_error = ?,
-                updated_at = datetime('now')
-            WHERE task_id = ?
-          `).run(String(renameOrFsyncErr?.message || renameOrFsyncErr), row.task_id);
-        } catch (dbErr) {
-          journalUpdateError = String(dbErr?.message || dbErr);
-        }
-
-        if (journalUpdateError) {
-          return okEnvelope(
-            'krusch_apply_diff',
-            `Rolled back disk files for ${row.task_id}, but journal update failed: ${journalUpdateError}`,
-            {
-              task_id: row.task_id,
-              status: row.status,
-              error: renameOrFsyncErr.message,
-              journal_error: journalUpdateError,
-              rolled_back: true,
-              recovery_pending: true
-            },
-            false
-          );
-        }
-
+      } catch (preflightErr) {
         return okEnvelope(
           'krusch_apply_diff',
-          `Failed to apply diff for ${row.task_id} (rolled back ${renamedSoFar.length} file(s)): ${renameOrFsyncErr.message}`,
+          `Failed to inspect apply journal before applying ${targetTaskId}: ${preflightErr.message}`,
           {
-            task_id: row.task_id,
-            status: row.status,
-            error: renameOrFsyncErr.message,
-            rolled_back: true
+            task_id: targetTaskId,
+            error: preflightErr.message,
+            recovery_pending: true
           },
           false
         );
       }
 
-      const compoundSummary = `Primary error: ${renameOrFsyncErr.message}; Rollback errors: ${rollbackErrors
-        .map((e) => `${e.file_path}: ${e.error}`)
-        .join('; ')}`;
+      if (hasPendingJournal) {
+        const rec = recoverInFlight({ lockAlreadyHeld: true });
+        if (!rec.ok) {
+          return okEnvelope(
+            'krusch_apply_diff',
+            'Cannot apply diff while prior compound recovery is still pending I/O resolution',
+            {
+              task_id: targetTaskId,
+              recovery_pending: true,
+              pending_errors: rec.data.pending_errors
+            },
+            false
+          );
+        }
+
+        const preCheckRow = db
+          .prepare('SELECT task_id, status, files_json FROM harness_tasks WHERE task_id = ?')
+          .get(targetTaskId);
+        const currentTaskRevision = getTaskRevision(preCheckRow);
+        const promotedThisTask = rec.data.outcomes.some(
+          (o) =>
+            o.task_id === targetTaskId &&
+            o.outcome === 'PROMOTED_APPLIED' &&
+            (!o.tx_revision || !currentTaskRevision || o.tx_revision === currentTaskRevision)
+        );
+        if (promotedThisTask) {
+          const promotedRecords = JSON.parse(preCheckRow?.files_json || '[]');
+          const promotedFiles = promotedRecords.map((item) =>
+            typeof item === 'string' ? item : item.file_path
+          );
+          return okEnvelope(
+            'krusch_apply_diff',
+            `Recovered and finalized applied task ${targetTaskId}`,
+            {
+              task_id: targetTaskId,
+              status: 'APPLIED',
+              applied_files: promotedFiles,
+              recovered: true
+            },
+            true
+          );
+        }
+      }
+
+      let row;
+      try {
+        row = db.prepare('SELECT * FROM harness_tasks WHERE task_id = ?').get(targetTaskId);
+      } catch (lookupErr) {
+        return okEnvelope(
+          'krusch_apply_diff',
+          `Failed to load task ${targetTaskId}: ${lookupErr.message}`,
+          { task_id: targetTaskId, error: lookupErr.message },
+          false
+        );
+      }
+
+      if (!row) {
+        return okEnvelope('krusch_apply_diff', `Task ${task_id} not found`, { task_id, found: false }, false);
+      }
+      if (row.status !== 'STAGED') {
+        return okEnvelope(
+          'krusch_apply_diff',
+          `Cannot apply task ${row.task_id} because status is ${row.status} (expected STAGED)`,
+          {
+            task_id: row.task_id,
+            status: row.status,
+            applied_files: []
+          },
+          false
+        );
+      }
+
+      const stagedRecords = JSON.parse(row.files_json || '[]');
+      const taskRevision = getTaskRevision(row);
+      const resolvedTargets = [];
+      const seenRelPaths = new Set();
+
+      // Pre-commit working-tree SHA-256 verification under exclusive apply lock (INV-REC-03.1)
+      try {
+        for (const item of stagedRecords) {
+          const filePath = typeof item === 'string' ? item : item.file_path;
+          const hasContent =
+            typeof item === 'object' &&
+            item !== null &&
+            item.has_content !== false &&
+            typeof item.content === 'string';
+          const { absPath, relPath } = resolveSafeWorkspacePath(rootDir, filePath, fsImpl);
+          if (seenRelPaths.has(relPath)) {
+            return okEnvelope(
+              'krusch_apply_diff',
+              `Duplicate or aliased edit target rejected before apply: ${relPath}`,
+              {
+                task_id: row.task_id,
+                status: row.status,
+                error: 'DUPLICATE_EDIT_TARGET',
+                duplicate_file: relPath,
+                applied_files: []
+              },
+              false
+            );
+          }
+          seenRelPaths.add(relPath);
+
+          const { exists: diskExists, buffer: baseBuf } = readBufferIfExists(absPath, fsImpl);
+          const diskHash = diskExists ? sha256Bytes(baseBuf) : null;
+          const diskMode = diskExists
+            ? (statModeIfExists(absPath, fsImpl) ?? (typeof item?.base_mode === 'number' ? item.base_mode : null))
+            : null;
+
+          if (
+            typeof item === 'object' &&
+            item !== null &&
+            item.base_sha256 !== undefined &&
+            diskHash !== item.base_sha256
+          ) {
+            return okEnvelope(
+              'krusch_apply_diff',
+              `Working tree drift detected for ${relPath} before applying ${row.task_id}`,
+              {
+                task_id: row.task_id,
+                status: row.status,
+                error: 'WORKING_TREE_DRIFT_DETECTED',
+                drifted_file: relPath,
+                applied_files: []
+              },
+              false
+            );
+          }
+
+          const stagedBuf = hasContent ? Buffer.from(item.content, 'utf8') : null;
+          resolvedTargets.push({
+            absPath,
+            relPath,
+            has_content: hasContent,
+            content: hasContent ? item.content : null,
+            existed_before: diskExists,
+            base_buffer: baseBuf,
+            base_mode: diskMode,
+            base_sha256: diskHash,
+            staged_sha256: hasContent
+              ? typeof item.staged_sha256 === 'string'
+                ? item.staged_sha256
+                : sha256Bytes(stagedBuf)
+              : null,
+            tempPath: null
+          });
+        }
+      } catch (inspectErr) {
+        return okEnvelope(
+          'krusch_apply_diff',
+          `Failed to inspect workspace for ${row.task_id}: ${inspectErr.message}`,
+          { task_id: row.task_id, status: row.status, error: inspectErr.message, applied_files: [] },
+          false
+        );
+      }
+
+      const contentTargets = resolvedTargets.filter((t) => t.has_content);
+      const createdTempPaths = [];
+
+      // Phase 1: Stage & fsync all sibling temporary files before any renameSync (INV-REC-03.2)
+      try {
+        for (const target of contentTargets) {
+          target.tempPath = atomicWriteTempFile(
+            target.absPath,
+            target.content,
+            fsImpl,
+            target.base_mode
+          );
+          createdTempPaths.push(target.tempPath);
+        }
+      } catch (tempErr) {
+        for (const tmp of createdTempPaths) {
+          unlinkBestEffort(tmp, fsImpl);
+        }
+        return okEnvelope(
+          'krusch_apply_diff',
+          `Failed to stage temporary files for ${row.task_id}: ${tempErr.message}`,
+          { task_id: row.task_id, status: row.status, error: tempErr.message, applied_files: [] },
+          false
+        );
+      }
+
+      // Phase 2: Persist durable lossless preimage journal before mutating target paths (INV-REC-03.3)
+      const journalEntries = resolvedTargets.map((t) => ({
+        file_path: t.relPath,
+        has_content: t.has_content,
+        existed_before: t.existed_before,
+        base_mode: t.base_mode,
+        base_content: t.base_buffer ? bufferToLosslessUtf8(t.base_buffer) : null,
+        base_content_base64: t.base_buffer ? t.base_buffer.toString('base64') : null,
+        base_sha256: t.base_sha256,
+        staged_sha256: t.staged_sha256,
+        temp_name: t.tempPath ? path.basename(t.tempPath) : null,
+        tx_pid: process.pid,
+        tx_revision: taskRevision
+      }));
+
       try {
         db.prepare(`
-          UPDATE harness_apply_journal
-          SET state = 'RECOVERY_PENDING',
-              last_error = ?,
-              updated_at = datetime('now')
-          WHERE task_id = ?
-        `).run(compoundSummary, row.task_id);
+          INSERT INTO harness_apply_journal (
+            task_id, state, entries_json, last_error, created_at, updated_at
+          ) VALUES (?, 'APPLYING', ?, NULL, datetime('now'), datetime('now'))
+          ON CONFLICT(task_id) DO UPDATE SET
+            state = 'APPLYING',
+            entries_json = excluded.entries_json,
+            last_error = NULL,
+            updated_at = datetime('now')
+        `).run(row.task_id, JSON.stringify(journalEntries));
+      } catch (journalErr) {
+        for (const tmp of createdTempPaths) {
+          unlinkBestEffort(tmp, fsImpl);
+        }
+        return okEnvelope(
+          'krusch_apply_diff',
+          `Failed to persist apply journal for ${row.task_id}: ${journalErr.message}`,
+          { task_id: row.task_id, status: row.status, error: journalErr.message, applied_files: [] },
+          false
+        );
+      }
+
+      // Phase 3: Atomic rename + parent-directory fsync across batch with drift-safe, lossless rollback
+      const allowHooks =
+        process.env.NODE_ENV === 'test' ||
+        process.env.KRUSCH_ENABLE_TEST_HOOKS === '1' ||
+        process.env.KRUSCH_ENABLE_TEST_HOOKS === 'true' ||
+        process.env.npm_lifecycle_event === 'test';
+      const renamedSoFar = [];
+      try {
+        for (const target of contentTargets) {
+          const { absPath: verifiedTargetAbs } = resolveSafeWorkspacePath(
+            rootDir,
+            target.relPath,
+            fsImpl
+          );
+          fsImpl.renameSync(target.tempPath, verifiedTargetAbs);
+          target.tempPath = null;
+          renamedSoFar.push(target);
+          fsyncDirectory(path.dirname(verifiedTargetAbs), fsImpl);
+
+          if (
+            allowHooks &&
+            process.env.KRUSCH_TEST_HOOK_PAUSE_AFTER_FIRST_RENAME === '1' &&
+            renamedSoFar.length === 1
+          ) {
+            const markerPath = process.env.KRUSCH_TEST_HOOK_MARKER_FILE;
+            if (markerPath) {
+              let fd = null;
+              try {
+                fd = fsImpl.openSync(markerPath, 'w', 0o600);
+                writeAllSync(fd, Buffer.from(String(process.pid) + '\n', 'utf8'), markerPath, fsImpl);
+                fsImpl.fsyncSync(fd);
+              } finally {
+                if (fd !== null) {
+                  fsImpl.closeSync(fd);
+                }
+              }
+            }
+            if (process.env.KRUSCH_TEST_HOOK_SELF_SIGKILL === '1') {
+              process.kill(process.pid, 'SIGKILL');
+            }
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15000);
+          }
+        }
+      } catch (renameOrFsyncErr) {
+        for (const target of contentTargets) {
+          if (target.tempPath) {
+            unlinkBestEffort(target.tempPath, fsImpl);
+            target.tempPath = null;
+          }
+        }
+
+        const rollbackErrors = [];
+        for (let r = renamedSoFar.length - 1; r >= 0; r--) {
+          const appliedTarget = renamedSoFar[r];
+          try {
+            const { exists: diskExists, buffer: currentBuf } = readBufferIfExists(
+              appliedTarget.absPath,
+              fsImpl
+            );
+            const currentHash = diskExists ? sha256Bytes(currentBuf) : null;
+            if (!diskExists) {
+              if (appliedTarget.existed_before) {
+                rollbackErrors.push({
+                  file_path: appliedTarget.relPath,
+                  drifted: true,
+                  error: 'WORKING_TREE_DRIFT_DURING_ROLLBACK: file was removed externally'
+                });
+                continue;
+              }
+              fsyncDirectory(path.dirname(appliedTarget.absPath), fsImpl);
+              continue;
+            }
+            if (appliedTarget.staged_sha256 && currentHash !== appliedTarget.staged_sha256) {
+              rollbackErrors.push({
+                file_path: appliedTarget.relPath,
+                drifted: true,
+                error: 'WORKING_TREE_DRIFT_DURING_ROLLBACK: preserved intervening manual edit'
+              });
+              continue;
+            }
+
+            if (appliedTarget.existed_before) {
+              atomicRestoreFile(
+                appliedTarget.absPath,
+                appliedTarget.base_buffer,
+                fsImpl,
+                appliedTarget.base_mode
+              );
+            } else {
+              try {
+                fsImpl.unlinkSync(appliedTarget.absPath);
+              } catch (unlinkErr) {
+                if (unlinkErr?.code !== 'ENOENT') {
+                  throw unlinkErr;
+                }
+              }
+              fsyncDirectory(path.dirname(appliedTarget.absPath), fsImpl);
+            }
+          } catch (rbErr) {
+            rollbackErrors.push({
+              file_path: appliedTarget.relPath,
+              error: String(rbErr?.message || rbErr)
+            });
+          }
+        }
+
+        if (rollbackErrors.length === 0) {
+          let journalUpdateError = null;
+          try {
+            db.prepare(`
+              UPDATE harness_apply_journal
+              SET state = 'ROLLED_BACK',
+                  last_error = ?,
+                  updated_at = datetime('now')
+              WHERE task_id = ?
+            `).run(String(renameOrFsyncErr?.message || renameOrFsyncErr), row.task_id);
+          } catch (dbErr) {
+            journalUpdateError = String(dbErr?.message || dbErr);
+          }
+
+          if (journalUpdateError) {
+            return okEnvelope(
+              'krusch_apply_diff',
+              `Rolled back disk files for ${row.task_id}, but journal update failed: ${journalUpdateError}`,
+              {
+                task_id: row.task_id,
+                status: row.status,
+                error: renameOrFsyncErr.message,
+                journal_error: journalUpdateError,
+                rolled_back: true,
+                recovery_pending: true
+              },
+              false
+            );
+          }
+
+          return okEnvelope(
+            'krusch_apply_diff',
+            `Failed to apply diff for ${row.task_id} (rolled back ${renamedSoFar.length} file(s)): ${renameOrFsyncErr.message}`,
+            {
+              task_id: row.task_id,
+              status: row.status,
+              error: renameOrFsyncErr.message,
+              rolled_back: true
+            },
+            false
+          );
+        }
+
+        const compoundSummary = `Primary error: ${renameOrFsyncErr.message}; Rollback errors: ${rollbackErrors
+          .map((e) => `${e.file_path}: ${e.error}`)
+          .join('; ')}`;
+        try {
+          db.prepare(`
+            UPDATE harness_apply_journal
+            SET state = 'RECOVERY_PENDING',
+                last_error = ?,
+                updated_at = datetime('now')
+            WHERE task_id = ?
+          `).run(compoundSummary, row.task_id);
+        } catch (dbErr) {
+          /* Journal remains in 'APPLYING', which recoverInFlight() also processes */
+        }
+
+        return okEnvelope(
+          'krusch_apply_diff',
+          `Compound failure while rolling back ${row.task_id}; recovery pending`,
+          {
+            task_id: row.task_id,
+            status: row.status,
+            error: renameOrFsyncErr.message,
+            compound_error: true,
+            recovery_pending: true,
+            rollback_errors: rollbackErrors
+          },
+          false
+        );
+      }
+
+      // Phase 4: Commit APPLIED state atomically in SQLite (INV-REC-03.5)
+      const appliedFiles = resolvedTargets.map((t) => t.relPath);
+      try {
+        runInTransaction(db, () => {
+          db.prepare(`
+            UPDATE harness_tasks
+            SET status = 'APPLIED',
+                explanation = ?,
+                updated_at = datetime('now')
+            WHERE task_id = ?
+          `).run(`Applied ${appliedFiles.length} file(s) atomically to workspace.`, row.task_id);
+
+          db.prepare(`
+            UPDATE harness_apply_journal
+            SET state = 'APPLIED',
+                last_error = NULL,
+                updated_at = datetime('now')
+            WHERE task_id = ?
+          `).run(row.task_id);
+        });
       } catch (dbErr) {
-        /* Journal remains in 'APPLYING', which recoverInFlight() also processes */
+        try {
+          db.prepare(`
+            UPDATE harness_apply_journal
+            SET state = 'RECOVERY_PENDING',
+                last_error = ?,
+                updated_at = datetime('now')
+            WHERE task_id = ?
+          `).run(String(dbErr?.message || dbErr), row.task_id);
+        } catch (secondaryDbErr) {
+          /* Journal remains in 'APPLYING' with staged_sha256 entries intact */
+        }
+
+        return okEnvelope(
+          'krusch_apply_diff',
+          `Files renamed on disk for ${row.task_id}, but SQLite commit failed (${dbErr.message}); recovery pending`,
+          {
+            task_id: row.task_id,
+            status: row.status,
+            error: dbErr.message,
+            recovery_pending: true
+          },
+          false
+        );
       }
 
-      return okEnvelope(
-        'krusch_apply_diff',
-        `Compound failure while rolling back ${row.task_id}; recovery pending`,
-        {
-          task_id: row.task_id,
-          status: row.status,
-          error: renameOrFsyncErr.message,
-          compound_error: true,
-          recovery_pending: true,
-          rollback_errors: rollbackErrors
-        },
-        false
-      );
-    }
-
-    // Phase 4: Commit APPLIED state atomically in SQLite (INV-REC-03.5)
-    const appliedFiles = resolvedTargets.map((t) => t.relPath);
-    try {
-      runInTransaction(db, () => {
-        db.prepare(`
-          UPDATE harness_tasks
-          SET status = 'APPLIED',
-              explanation = ?,
-              updated_at = datetime('now')
-          WHERE task_id = ?
-        `).run(`Applied ${appliedFiles.length} file(s) atomically to workspace.`, row.task_id);
-
-        db.prepare(`
-          UPDATE harness_apply_journal
-          SET state = 'APPLIED',
-              last_error = NULL,
-              updated_at = datetime('now')
-          WHERE task_id = ?
-        `).run(row.task_id);
+      return okEnvelope('krusch_apply_diff', `Applied ${appliedFiles.length} file(s) for ${row.task_id}`, {
+        task_id: row.task_id,
+        status: 'APPLIED',
+        applied_files: appliedFiles
       });
-    } catch (dbErr) {
-      try {
-        db.prepare(`
-          UPDATE harness_apply_journal
-          SET state = 'RECOVERY_PENDING',
-              last_error = ?,
-              updated_at = datetime('now')
-          WHERE task_id = ?
-        `).run(String(dbErr?.message || dbErr), row.task_id);
-      } catch (secondaryDbErr) {
-        /* Journal remains in 'APPLYING' with staged_sha256 entries intact */
-      }
-
-      return okEnvelope(
-        'krusch_apply_diff',
-        `Files renamed on disk for ${row.task_id}, but SQLite commit failed (${dbErr.message}); recovery pending`,
-        {
-          task_id: row.task_id,
-          status: row.status,
-          error: dbErr.message,
-          recovery_pending: true
-        },
-        false
-      );
+    } finally {
+      lock.release();
     }
-
-    return okEnvelope('krusch_apply_diff', `Applied ${appliedFiles.length} file(s) for ${row.task_id}`, {
-      task_id: row.task_id,
-      status: 'APPLIED',
-      applied_files: appliedFiles
-    });
   }
 
   /**
@@ -1306,14 +1770,48 @@ export function createHarnessEngine({
     if (!row) {
       return okEnvelope('krusch_reject', `Task ${task_id} not found`, { task_id, found: false }, false);
     }
+    if (row.status === 'APPLIED') {
+      return okEnvelope(
+        'krusch_reject',
+        `Cannot reject task ${row.task_id} because it is already APPLIED`,
+        { task_id: row.task_id, status: row.status, error: 'TASK_ALREADY_APPLIED' },
+        false
+      );
+    }
+    const journalRow = db
+      .prepare('SELECT state FROM harness_apply_journal WHERE task_id = ?')
+      .get(row.task_id);
+    if (
+      journalRow &&
+      (journalRow.state === 'APPLYING' || journalRow.state === 'RECOVERY_PENDING')
+    ) {
+      return okEnvelope(
+        'krusch_reject',
+        `Cannot reject task ${row.task_id} while apply journal is ${journalRow.state}`,
+        { task_id: row.task_id, status: journalRow.state, error: 'TASK_IN_FLIGHT_RECOVERY' },
+        false
+      );
+    }
     const cleanReason = String(reason || 'Rejected by operator').trim();
-    db.prepare(`
-      UPDATE harness_tasks
-      SET status = 'REJECTED',
-          explanation = ?,
-          updated_at = datetime('now')
-      WHERE task_id = ?
-    `).run(cleanReason, row.task_id);
+    const res = runInTransaction(db, () =>
+      db
+        .prepare(`
+          UPDATE harness_tasks
+          SET status = 'REJECTED',
+              explanation = ?,
+              updated_at = datetime('now')
+          WHERE task_id = ? AND status != 'APPLIED'
+        `)
+        .run(cleanReason, row.task_id)
+    );
+    if (!res || Number(res.changes || 0) !== 1) {
+      return okEnvelope(
+        'krusch_reject',
+        `Cannot reject task ${row.task_id} because its state changed concurrently`,
+        { task_id: row.task_id, error: 'TASK_STATE_CONFLICT' },
+        false
+      );
+    }
 
     return okEnvelope('krusch_reject', `Rejected task ${row.task_id}: ${cleanReason}`, {
       task_id: row.task_id,
@@ -1332,13 +1830,47 @@ export function createHarnessEngine({
     if (!row) {
       return okEnvelope('krusch_abort', `Task ${task_id} not found`, { task_id, found: false }, false);
     }
-    db.prepare(`
-      UPDATE harness_tasks
-      SET status = 'ABORTED',
-          explanation = 'Aborted by operator',
-          updated_at = datetime('now')
-      WHERE task_id = ?
-    `).run(row.task_id);
+    if (row.status === 'APPLIED') {
+      return okEnvelope(
+        'krusch_abort',
+        `Cannot abort task ${row.task_id} because it is already APPLIED`,
+        { task_id: row.task_id, status: row.status, error: 'TASK_ALREADY_APPLIED' },
+        false
+      );
+    }
+    const journalRow = db
+      .prepare('SELECT state FROM harness_apply_journal WHERE task_id = ?')
+      .get(row.task_id);
+    if (
+      journalRow &&
+      (journalRow.state === 'APPLYING' || journalRow.state === 'RECOVERY_PENDING')
+    ) {
+      return okEnvelope(
+        'krusch_abort',
+        `Cannot abort task ${row.task_id} while apply journal is ${journalRow.state}`,
+        { task_id: row.task_id, status: journalRow.state, error: 'TASK_IN_FLIGHT_RECOVERY' },
+        false
+      );
+    }
+    const res = runInTransaction(db, () =>
+      db
+        .prepare(`
+          UPDATE harness_tasks
+          SET status = 'ABORTED',
+              explanation = 'Aborted by operator',
+              updated_at = datetime('now')
+          WHERE task_id = ? AND status != 'APPLIED'
+        `)
+        .run(row.task_id)
+    );
+    if (!res || Number(res.changes || 0) !== 1) {
+      return okEnvelope(
+        'krusch_abort',
+        `Cannot abort task ${row.task_id} because its state changed concurrently`,
+        { task_id: row.task_id, error: 'TASK_STATE_CONFLICT' },
+        false
+      );
+    }
 
     return okEnvelope('krusch_abort', `Aborted task ${row.task_id}`, {
       task_id: row.task_id,

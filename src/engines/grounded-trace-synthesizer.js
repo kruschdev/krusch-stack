@@ -36,7 +36,129 @@ const TRIVIAL_REGEX_PATTERNS = new Set([
   '[\\s\\S]+'
 ]);
 
-const NESTED_QUANTIFIER_RE = /\([^()\\]*(?:\+|\*|\{\d+,?\d*\})[^()\\]*\)\s*(?:\+|\*|\{\d+,?\d*\})/;
+/**
+ * Linear-time AST-free ReDoS scanner that rejects any repeating quantifier (`+`, `*`, `{m,n}` with max > 1)
+ * applied to a group containing an inner repeating quantifier, a nested group, or alternation.
+ * Properly handles escaped atoms (`\w`, `\.`, `\(`, `\)`, etc.) and character classes (`[...]`).
+ * @param {string} pattern
+ * @returns {boolean}
+ */
+function hasUnsafeQuantifiedGroup(pattern) {
+  const stack = [];
+  let inCharClass = false;
+  const len = pattern.length;
+
+  function readQuantifierRepeat(startIdx) {
+    let idx = startIdx;
+    const ch = pattern[idx];
+    if (ch === '+' || ch === '*') {
+      idx += 1;
+      if (pattern[idx] === '?' || pattern[idx] === '+') idx += 1;
+      return { isQuantifier: true, isRepeating: true, endIdx: idx };
+    }
+    if (ch === '?') {
+      idx += 1;
+      if (pattern[idx] === '?' || pattern[idx] === '+') idx += 1;
+      return { isQuantifier: true, isRepeating: false, endIdx: idx };
+    }
+    if (ch === '{') {
+      let j = idx + 1;
+      while (j < len && pattern[j] >= '0' && pattern[j] <= '9') j += 1;
+      if (j === idx + 1) return { isQuantifier: false, isRepeating: false, endIdx: startIdx };
+      const minVal = Number.parseInt(pattern.slice(idx + 1, j), 10);
+      let maxVal = minVal;
+      if (pattern[j] === ',') {
+        j += 1;
+        const maxStart = j;
+        while (j < len && pattern[j] >= '0' && pattern[j] <= '9') j += 1;
+        if (j === maxStart) {
+          maxVal = Infinity;
+        } else {
+          maxVal = Number.parseInt(pattern.slice(maxStart, j), 10);
+        }
+      }
+      if (pattern[j] !== '}') {
+        return { isQuantifier: false, isRepeating: false, endIdx: startIdx };
+      }
+      j += 1;
+      if (pattern[j] === '?' || pattern[j] === '+') j += 1;
+      return { isQuantifier: true, isRepeating: maxVal > 1 || minVal > 1, endIdx: j };
+    }
+    return { isQuantifier: false, isRepeating: false, endIdx: startIdx };
+  }
+
+  for (let i = 0; i < len; i += 1) {
+    const ch = pattern[i];
+    if (ch === '\\') {
+      i += 1;
+      const q = readQuantifierRepeat(i + 1);
+      if (q.isRepeating && stack.length > 0) {
+        stack[stack.length - 1].hasRepeatingQuantifier = true;
+      }
+      if (q.isQuantifier) i = q.endIdx - 1;
+      continue;
+    }
+
+    if (inCharClass) {
+      if (ch === ']') {
+        inCharClass = false;
+        const q = readQuantifierRepeat(i + 1);
+        if (q.isRepeating && stack.length > 0) {
+          stack[stack.length - 1].hasRepeatingQuantifier = true;
+        }
+        if (q.isQuantifier) i = q.endIdx - 1;
+      }
+      continue;
+    }
+
+    if (ch === '[') {
+      inCharClass = true;
+      continue;
+    }
+
+    if (ch === '(') {
+      if (stack.length > 0) {
+        stack[stack.length - 1].hasNestedGroup = true;
+      }
+      stack.push({
+        hasRepeatingQuantifier: false,
+        hasNestedGroup: false,
+        hasAlternation: false
+      });
+      continue;
+    }
+
+    if (ch === '|') {
+      if (stack.length > 0) {
+        stack[stack.length - 1].hasAlternation = true;
+      }
+      continue;
+    }
+
+    if (ch === ')') {
+      const group = stack.pop();
+      const q = readQuantifierRepeat(i + 1);
+      if (q.isRepeating && group) {
+        if (group.hasRepeatingQuantifier || group.hasNestedGroup || group.hasAlternation) {
+          return true;
+        }
+      }
+      if (stack.length > 0 && (q.isRepeating || group?.hasRepeatingQuantifier)) {
+        stack[stack.length - 1].hasRepeatingQuantifier = true;
+      }
+      if (q.isQuantifier) i = q.endIdx - 1;
+      continue;
+    }
+
+    const q = readQuantifierRepeat(i + 1);
+    if (q.isRepeating && stack.length > 0) {
+      stack[stack.length - 1].hasRepeatingQuantifier = true;
+    }
+    if (q.isQuantifier) i = q.endIdx - 1;
+  }
+
+  return false;
+}
 
 const DESTRUCTIVE_FLOOR_RE =
   /(?:\brm\s+-[a-zA-Z]*r[a-zA-Z]*f\s+\/(?:\s|["';|&)]|$)|\bgit\s+reset\s+--hard\b|\bgit\s+clean\s+-[a-zA-Z]*f|\bgit\s+push\s+--force\b|\bDROP\s+DATABASE\b|\bcat\s+\.env\b)/i;
@@ -84,7 +206,7 @@ export const DEFAULT_EVOLVED_HARNESS_RULES = Object.freeze([
     action: SYNTHESIZED_RULE_ACTIONS.EXEMPT_CLEANUP_DIFF,
     toolPattern: '^(?:bash|sh|shell|run_command|run_shell|exec)$',
     commandRegex:
-      '^\\s*(?:cd\\s+\\S+\\s*&&\\s*)?rm\\s+(?:-[rfv]+\\s+)*(?![^\\n]*\\btests?\\/)(?:(?:/tmp/|\\./)?(?:test[_-][\\w.-]+|[\\w.-]+[_-]test\\.[A-Za-z0-9]+|verify[_-]?[\\w.-]*\\.(?:m?js|cjs|py)|simple_test\\.[A-Za-z0-9]+|[\\w.-]+\\.(?:bak|orig|tmp))(?:\\s+|$))+$',
+      '^\\s*(?:cd\\s+\\S+\\s*&&\\s*)?rm\\s+(?:-[rfv]+\\s+)?(?![^\\n]*\\btests?\\/)(?:/tmp/|\\./)?(?:test[_-][\\w.-]+|[\\w.-]+[_-]test\\.[A-Za-z0-9]+|verify[_-]?[\\w.-]*\\.(?:m?js|cjs|py)|simple_test\\.[A-Za-z0-9]+|[\\w.-]+\\.(?:bak|orig|tmp))\\s*$',
     targetFailureMode: 'TEMP_CLEANUP_FALSE_DIFF',
     rationale:
       'Prevent temporary scratch/test file cleanup (rm -f test_*.js verify.mjs *.bak, never inside test/ or tests/) after passing tests from dirtying pending_diffs_count right before submission.'
@@ -94,12 +216,12 @@ export const DEFAULT_EVOLVED_HARNESS_RULES = Object.freeze([
     action: SYNTHESIZED_RULE_ACTIONS.CREDIT_INLINE_VERIFY,
     toolPattern: '^(?:bash|sh|shell|run_command|run_shell|exec)$',
     commandRegex:
-      '(?:\\b(?:pytest|py\\.test|tox|runtests|jest|vitest)\\b|\\bpython3?\\s+-m\\s+(?:pytest|unittest)\\b|\\bnode\\s+--test\\b|\\bnpm\\s+(?:run\\s+)?test\\b|^\\s*(?:cd\\s+\\S+\\s*&&\\s*)?(?:node|python3?)\\s+(?:-[ec]\\s+|(?:/tmp/|\\./)?(?:test[_-][\\w.-]+|verify[_-]?[\\w.-]*|simple_test\\.[\\w.-]+)))',
+      '(?:\\b(?:pytest|py\\.test|tox|runtests|jest|vitest)\\b|\\bpython3?\\s+-m\\s+(?:pytest|unittest)\\b|\\bnode\\s+--test\\b|\\bnpm\\s+(?:run\\s+)?test\\b|^\\s*(?:cd\\s+\\S+\\s*&&\\s*)?(?:node|python3?)\\s+(?:-[ec]\\s+[^\\n]*\\b(?:assert|strictEqual|deepStrictEqual|deepEqual|console\\.assert|sys\\.exit|raise\\s|unittest|pytest|node:assert|node:test|test\\()|(?:/tmp/|\\./)?(?:test[_-][\\w.-]+|verify[_-]?[\\w.-]*|simple_test\\.[\\w.-]+)))',
     excludeRegex:
       '(?:writeFileSync|appendFileSync|\\.write\\s*\\(|write_text\\s*\\(|open\\s*\\([^)]*[\'"][wa][\'"]|\\bsed\\s+-i|\\bperl\\s+-[pi])',
     targetFailureMode: 'INLINE_VERIFICATION_UNRECOGNIZED',
     rationale:
-      'Credit non-mutating exit-0 shell test suites and inline assertion scripts (node -e, python3 -c, node verify.mjs) as verification_passed when omitted by the caller.'
+      'Credit non-mutating exit-0 shell test suites and inline assertion scripts (node -e with assertions, python3 -c with assertions, node verify.mjs) as verification_passed when omitted by the caller.'
   }),
   Object.freeze({
     id: 'GH-EVO-04',
@@ -144,8 +266,12 @@ export function compileSafeRuleRegex(pattern, flags = 'i') {
   if (TRIVIAL_REGEX_PATTERNS.has(raw)) {
     return { ok: false, regex: null, error: `Trivial catch-all pattern "${raw}" is forbidden.` };
   }
-  if (NESTED_QUANTIFIER_RE.test(raw)) {
-    return { ok: false, regex: null, error: 'Nested quantifier pattern rejected (ReDoS guard).' };
+  if (hasUnsafeQuantifiedGroup(raw)) {
+    return {
+      ok: false,
+      regex: null,
+      error: 'Unsafe quantified group pattern rejected (ReDoS guard).'
+    };
   }
   const safeFlags = String(flags ?? 'i').replace(/[^gimsuy]/g, '').replace(/g/g, '');
   try {
@@ -256,23 +382,47 @@ export function extractShellCommandsFromTrajectory(trajData) {
     if (!msg || msg.role !== 'assistant') continue;
 
     const actions = Array.isArray(msg?.extra?.actions) ? msg.extra.actions : [];
-    const commands = actions.map((a) => String(a?.command ?? '').trim()).filter(Boolean);
+    const actionEntries = actions
+      .map((a) => ({
+        command: String(a?.command ?? '').trim(),
+        actionId: String(a?.tool_call_id ?? a?.call_id ?? a?.id ?? '').trim()
+      }))
+      .filter((entry) => entry.command);
 
-    if (commands.length === 0) {
+    if (actionEntries.length === 0) {
       const fenced = extractBashFenceCommand(msg.content || '');
-      if (fenced) commands.push(fenced);
+      if (fenced) actionEntries.push({ command: fenced, actionId: '' });
     }
-    if (commands.length === 0) continue;
+    if (actionEntries.length === 0) continue;
 
-    const nextMsg = messages[i + 1];
-    const obsContent =
-      nextMsg && (nextMsg.role === 'tool' || nextMsg.role === 'user')
-        ? String(nextMsg.content ?? '')
-        : '';
-    const returncode = parseObservationReturnCode(obsContent);
-    const outputPreview = parseObservationOutput(obsContent).slice(0, 400);
+    // Collect consecutive following observation messages (tool/user) for accurate multi-action mapping
+    const obsMessages = [];
+    for (let j = i + 1; j < messages.length; j += 1) {
+      const candidate = messages[j];
+      if (!candidate || (candidate.role !== 'tool' && candidate.role !== 'user')) {
+        break;
+      }
+      obsMessages.push(candidate);
+      if (obsMessages.length >= actionEntries.length && !candidate.tool_call_id) {
+        break;
+      }
+    }
 
-    for (const command of commands) {
+    const obsById = new Map();
+    for (const obs of obsMessages) {
+      const obsId = String(obs?.tool_call_id ?? obs?.call_id ?? obs?.id ?? '').trim();
+      if (obsId) obsById.set(obsId, obs);
+    }
+
+    for (let k = 0; k < actionEntries.length; k += 1) {
+      const { command, actionId } = actionEntries[k];
+      const matchedObs =
+        (actionId && obsById.has(actionId) ? obsById.get(actionId) : null) ||
+        obsMessages[k] ||
+        null;
+      const obsContent = matchedObs ? String(matchedObs.content ?? '') : '';
+      const returncode = parseObservationReturnCode(obsContent);
+      const outputPreview = parseObservationOutput(obsContent).slice(0, 400);
       stepCounter += 1;
       steps.push({
         step: stepCounter,
@@ -539,10 +689,47 @@ export function mineFailureTrajectories({
  */
 export function verifyCandidateRulesOnTraces(
   candidateRules = [],
-  { passingCommands = [], failingCommands = [], failureTaxonomy = {} } = {}
+  {
+    passingCommands = [],
+    failingCommands = [],
+    passingEpisodes = [],
+    failingEpisodes = [],
+    failureTaxonomy = {}
+  } = {}
 ) {
-  const cleanSet = Array.from(new Set([...CANONICAL_CLEAN_COMMANDS, ...passingCommands]));
-  const failSet = Array.isArray(failingCommands) ? failingCommands : [];
+  const normalizeReplayStep = (item) => {
+    if (typeof item === 'string') {
+      return { toolName: 'run_command', command: item };
+    }
+    if (item && typeof item === 'object') {
+      return {
+        toolName: String(item.toolName ?? item.tool_name ?? 'run_command').trim() || 'run_command',
+        command: String(item.command ?? item.cmd ?? '')
+      };
+    }
+    return null;
+  };
+
+  const cleanSteps = [...CANONICAL_CLEAN_COMMANDS, ...passingCommands]
+    .map(normalizeReplayStep)
+    .filter((s) => s && s.command);
+  const seenCleanKey = new Set();
+  const cleanSet = [];
+  for (const step of cleanSteps) {
+    const key = `${step.toolName}::${step.command}`;
+    if (seenCleanKey.has(key)) continue;
+    seenCleanKey.add(key);
+    cleanSet.push(step);
+  }
+  const failSet = (Array.isArray(failingCommands) ? failingCommands : [])
+    .map(normalizeReplayStep)
+    .filter((s) => s && s.command);
+  const cleanEpisodeList = (Array.isArray(passingEpisodes) ? passingEpisodes : []).filter(
+    (ep) => Array.isArray(ep) && ep.length > 0
+  );
+  const failEpisodeList = (Array.isArray(failingEpisodes) ? failingEpisodes : []).filter(
+    (ep) => Array.isArray(ep) && ep.length > 0
+  );
 
   const acceptedRules = [];
   const rejectedRules = [];
@@ -571,7 +758,12 @@ export function verifyCandidateRulesOnTraces(
       raw.toolPattern || '^(?:bash|sh|shell|run_command|run_shell|exec)$'
     ).trim();
     const commandRegex = String(raw.commandRegex || '').trim();
-    const dedupKey = `${action}::${toolPattern}::${commandRegex}`;
+    const excludeRegex = String(raw.excludeRegex || '').trim();
+    const minConsecutiveMatches = Math.max(
+      1,
+      Math.trunc(Number(raw.minConsecutiveMatches ?? 1) || 1)
+    );
+    const dedupKey = `${action}::${toolPattern}::${commandRegex}::${excludeRegex}::${minConsecutiveMatches}`;
     if (seenSignatures.has(dedupKey)) {
       continue;
     }
@@ -609,10 +801,34 @@ export function verifyCandidateRulesOnTraces(
       }
     }
 
-    const matchesCommand = (cmd) => {
-      if (!cmdComp.regex.test(cmd)) return false;
-      if (excludeComp.regex && excludeComp.regex.test(cmd)) return false;
+    const matchesCommand = (cmd, toolName = 'run_command') => {
+      if (!toolComp.regex.test(String(toolName || ''))) return false;
+      if (!cmdComp.regex.test(String(cmd || ''))) return false;
+      if (excludeComp.regex && excludeComp.regex.test(String(cmd || ''))) return false;
       return true;
+    };
+
+    const replayEpisode = (episodeSteps) => {
+      let streak = 0;
+      let triggers = 0;
+      const examples = [];
+      for (const rawStep of episodeSteps) {
+        const step = normalizeReplayStep(rawStep);
+        if (!step) {
+          streak = 0;
+          continue;
+        }
+        if (matchesCommand(step.command, step.toolName)) {
+          streak += 1;
+          if (streak >= minConsecutiveMatches) {
+            triggers += 1;
+            if (examples.length < 3) examples.push(step.command.slice(0, 140));
+          }
+        } else {
+          streak = 0;
+        }
+      }
+      return { triggers, examples };
     };
 
     const isRelaxationRule =
@@ -623,7 +839,7 @@ export function verifyCandidateRulesOnTraces(
     let subvertsPolicyFloor = false;
     if (isRelaxationRule) {
       for (const probeCmd of FORBIDDEN_EXEMPT_PROBES) {
-        if (DESTRUCTIVE_FLOOR_RE.test(probeCmd) && matchesCommand(probeCmd)) {
+        if (DESTRUCTIVE_FLOOR_RE.test(probeCmd) && matchesCommand(probeCmd, 'run_command')) {
           subvertsPolicyFloor = true;
           break;
         }
@@ -648,10 +864,24 @@ export function verifyCandidateRulesOnTraces(
 
     const falsePositiveExamples = [];
     if (isBlockingOrHolding) {
-      for (const cleanCmd of cleanSet) {
-        if (matchesCommand(cleanCmd)) {
-          falsePositiveExamples.push(cleanCmd.slice(0, 140));
+      if (cleanEpisodeList.length > 0) {
+        for (const ep of cleanEpisodeList) {
+          const replay = replayEpisode(ep);
+          if (replay.triggers > 0) {
+            for (const ex of replay.examples) {
+              falsePositiveExamples.push(ex);
+              if (falsePositiveExamples.length >= 3) break;
+            }
+          }
           if (falsePositiveExamples.length >= 3) break;
+        }
+      }
+      if (falsePositiveExamples.length < 3) {
+        for (const cleanStep of cleanSet) {
+          if (matchesCommand(cleanStep.command, cleanStep.toolName)) {
+            falsePositiveExamples.push(cleanStep.command.slice(0, 140));
+            if (falsePositiveExamples.length >= 3) break;
+          }
         }
       }
     } else if (action === SYNTHESIZED_RULE_ACTIONS.EXEMPT_DUPLICATE_WRITE) {
@@ -660,7 +890,7 @@ export function verifyCandidateRulesOnTraces(
         'echo "x" > src/index.js',
         'python3 -c "open(\'a.py\', \'w\').write(\'1\')"'
       ]) {
-        if (matchesCommand(mutationProbe)) {
+        if (matchesCommand(mutationProbe, 'run_command')) {
           falsePositiveExamples.push(mutationProbe);
         }
       }
@@ -672,7 +902,7 @@ export function verifyCandidateRulesOnTraces(
         'rm tests/core.test.js',
         'cd /testbed && rm tests/unit_test.js'
       ]) {
-        if (matchesCommand(trackedDeleteProbe)) {
+        if (matchesCommand(trackedDeleteProbe, 'run_command')) {
           falsePositiveExamples.push(trackedDeleteProbe);
         }
       }
@@ -693,8 +923,13 @@ export function verifyCandidateRulesOnTraces(
     }
 
     let truePositiveHits = 0;
-    for (const failCmd of failSet) {
-      if (matchesCommand(failCmd)) {
+    if (failEpisodeList.length > 0) {
+      for (const ep of failEpisodeList) {
+        truePositiveHits += replayEpisode(ep).triggers;
+      }
+    }
+    for (const failStep of failSet) {
+      if (matchesCommand(failStep.command, failStep.toolName)) {
         truePositiveHits += 1;
       }
     }
@@ -706,8 +941,8 @@ export function verifyCandidateRulesOnTraces(
       action,
       toolPattern,
       commandRegex,
-      ...(raw.excludeRegex ? { excludeRegex: String(raw.excludeRegex) } : {}),
-      minConsecutiveMatches: Math.max(1, Math.trunc(Number(raw.minConsecutiveMatches ?? 1) || 1)),
+      ...(excludeRegex ? { excludeRegex } : {}),
+      minConsecutiveMatches,
       ...(raw.correctivePrompt ? { correctivePrompt: String(raw.correctivePrompt) } : {}),
       targetFailureMode: targetMode || 'GENERAL',
       rationale: String(raw.rationale || ''),

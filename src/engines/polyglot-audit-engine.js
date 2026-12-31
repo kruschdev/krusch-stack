@@ -1801,25 +1801,62 @@ export function scoreLegoBrickCoverage(files = [], options = {}) {
  */
 function stripCommentsPreservingLines(source = '') {
   const text = String(source || '');
-  let withoutBlock = '';
-  let idx = 0;
   const len = text.length;
-  while (idx < len) {
-    const openIdx = text.indexOf('/*', idx);
-    if (openIdx === -1) {
-      withoutBlock += text.slice(idx);
-      break;
+  let out = '';
+  let quote = null;
+
+  for (let i = 0; i < len; i += 1) {
+    const ch = text[i];
+    const next = text[i + 1] || '';
+
+    if (quote) {
+      out += ch;
+      if (ch === '\\' && i + 1 < len) {
+        out += next;
+        i += 1;
+        continue;
+      }
+      if (ch === quote) {
+        quote = null;
+      }
+      continue;
     }
-    withoutBlock += text.slice(idx, openIdx);
-    const closeIdx = text.indexOf('*/', openIdx + 2);
-    if (closeIdx === -1) {
-      withoutBlock += text.slice(openIdx).replace(/[^\r\n]/g, ' ');
-      break;
+
+    if (ch === '"' || ch === "'" || ch === '`') {
+      quote = ch;
+      out += ch;
+      continue;
     }
-    withoutBlock += text.slice(openIdx, closeIdx + 2).replace(/[^\r\n]/g, ' ');
-    idx = closeIdx + 2;
+
+    if (ch === '/' && next === '*') {
+      out += '  ';
+      i += 2;
+      while (i < len) {
+        if (text[i] === '*' && text[i + 1] === '/') {
+          out += '  ';
+          i += 1;
+          break;
+        }
+        out += text[i] === '\n' || text[i] === '\r' ? text[i] : ' ';
+        i += 1;
+      }
+      continue;
+    }
+
+    if ((ch === '/' && next === '/') || ch === '#') {
+      while (i < len && text[i] !== '\n' && text[i] !== '\r') {
+        i += 1;
+      }
+      if (i < len) {
+        out += text[i];
+      }
+      continue;
+    }
+
+    out += ch;
   }
-  return withoutBlock.replace(/(?:\/\/|#).*$/gm, '');
+
+  return out;
 }
 
 /**

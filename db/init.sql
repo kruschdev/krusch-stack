@@ -206,6 +206,7 @@ CREATE TABLE IF NOT EXISTS action_harness_events (
   is_memory_search INTEGER NOT NULL DEFAULT 0,
   canonical_args_json TEXT NOT NULL,
   call_signature TEXT NOT NULL,
+  pre_outcome_signature TEXT,
   decision TEXT NOT NULL,
   status TEXT NOT NULL,
   issues_json TEXT NOT NULL DEFAULT '[]',

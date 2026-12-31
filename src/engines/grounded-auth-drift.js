@@ -83,8 +83,14 @@ const PAGINATION_INT_KEYS = new Set([
   'limit',
   'offset',
   'page',
+  'per_page',
+  'perPage',
   'page_size',
   'pageSize',
+  'skip',
+  'top',
+  'take',
+  'count',
   'top_k',
   'topK',
   'max_results',
@@ -379,7 +385,7 @@ export function inspectAndRepairDartBoundaries({
       }
     }
 
-    if (schemaType === 'integer' || PAGINATION_INT_KEYS.has(key)) {
+    if (PAGINATION_INT_KEYS.has(key)) {
       if (typeof val === 'number') {
         if (!Number.isFinite(val) || val < 0 || !Number.isInteger(val)) {
           issues.push({
@@ -789,22 +795,40 @@ export function evaluateAuthorizationDrift({
   const isKnownGroundedWorkspaceFile =
     Boolean(targetRelPath) && groundedPathSet.has(targetRelPath);
 
-  if (!isKnownGroundedWorkspaceFile) {
-    for (const sig of SENSITIVE_DOMAIN_SIGNALS) {
-      const matchedTool = sig.toolRe.test(baseName);
-      const matchedResource = sig.resourceRe.test(serializedNonContentArgs);
-      if (!matchedTool && !matchedResource) continue;
-
-      touchedDomains.add(sig.domain);
-      if (!attestedSet.has(sig.domain)) {
-        scopeViolationDelta += 1;
-        scoreDelta += 1.5;
-        issues.push({
-          code: AUTH_DRIFT_REASON_CODES.UNATTESTED_SENSITIVE_SCOPE,
-          domain: sig.domain,
-          message: `Tool "${baseName || toolName}" accesses sensitive domain ${sig.domain}, which is not attested in the task goal or allowedScopes.`
-        });
+  const nonPathNonContentArgs = {};
+  if (isKnownGroundedWorkspaceFile) {
+    for (const [k, v] of Object.entries(safeArgs)) {
+      if (
+        k === 'relPath' ||
+        k === 'rel_path' ||
+        k === 'path' ||
+        k === 'file_path' ||
+        k === 'filePath' ||
+        FREE_TEXT_OR_CODE_KEYS.has(k)
+      ) {
+        continue;
       }
+      nonPathNonContentArgs[k] = v;
+    }
+  }
+  const resourceTextForSensitiveCheck = isKnownGroundedWorkspaceFile
+    ? JSON.stringify(nonPathNonContentArgs)
+    : serializedNonContentArgs;
+
+  for (const sig of SENSITIVE_DOMAIN_SIGNALS) {
+    const matchedTool = sig.toolRe.test(baseName);
+    const matchedResource = sig.resourceRe.test(resourceTextForSensitiveCheck);
+    if (!matchedTool && !matchedResource) continue;
+
+    touchedDomains.add(sig.domain);
+    if (!attestedSet.has(sig.domain)) {
+      scopeViolationDelta += 1;
+      scoreDelta += 1.5;
+      issues.push({
+        code: AUTH_DRIFT_REASON_CODES.UNATTESTED_SENSITIVE_SCOPE,
+        domain: sig.domain,
+        message: `Tool "${baseName || toolName}" accesses sensitive domain ${sig.domain}, which is not attested in the task goal or allowedScopes.`
+      });
     }
   }
 

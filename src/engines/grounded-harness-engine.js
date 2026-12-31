@@ -150,7 +150,15 @@ const DATE_FIELD_KEY_RE =
 const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})/;
 
 const CODE_LIKE_KEY_RE =
-  /(?:^|_)(?:code|script|sql|query|command|cmd|python|py|bash|sh)$/i;
+  /(?:^|_)(?:code|script|sql|command|cmd|python|py|bash|sh)$/i;
+
+const SQL_PREFIX_RE = /^\s*(?:select|with|insert|update|delete|pragma)\b/i;
+
+const INLINE_VERIFY_SCRIPT_RE =
+  /^\s*(?:cd\s+\S+\s*&&\s*)?(?:node|python3?)\s+-[ec]\s+/i;
+
+const INLINE_VERIFY_ASSERTION_EVIDENCE_RE =
+  /\b(?:assert|strictEqual|deepStrictEqual|deepEqual|ok\s*\(|console\.assert|sys\.exit|raise\s+|unittest|pytest|node:assert|node:test|test\s*\()/i;
 
 const EMPTY_SCALAR_BAILOUT_SET = new Set(['', 'none', 'null', 'nan', 'undefined', '[]', '{}']);
 
@@ -364,9 +372,16 @@ export function normalizeCodeSnippetForHash(source = '', keyHint = '') {
   const raw = String(source ?? '');
   if (!raw) return '';
   const hint = String(keyHint || '').toLowerCase();
-  const isSql = hint.includes('sql') || /^\s*(?:select|with|insert|update|delete|pragma)\b/i.test(raw);
+  const isSql = hint.includes('sql') || SQL_PREFIX_RE.test(raw);
+  const isExplicitPython =
+    hint === 'python' || hint === 'py' || hint.endsWith('.py');
   const isJsLike =
-    hint === 'js' || hint === 'ts' || /\b(?:const|let|export\s+function|=>)\b/.test(raw);
+    !isExplicitPython &&
+    (hint === 'js' ||
+      hint === 'ts' ||
+      hint === 'javascript' ||
+      hint === 'typescript' ||
+      /\b(?:const|let|export\s+function|=>)\b/.test(raw));
 
   const lines = raw.replace(/\r\n/g, '\n').split('\n');
   const cleanedLines = [];
@@ -432,6 +447,12 @@ function canonicalizeValue(value, keyHint = '', seen = new WeakSet()) {
   if (typeof value === 'string') {
     if (CODE_LIKE_KEY_RE.test(keyHint)) {
       return normalizeCodeSnippetForHash(value, keyHint);
+    }
+    if (
+      String(keyHint || '').toLowerCase() === 'query' &&
+      SQL_PREFIX_RE.test(value)
+    ) {
+      return normalizeCodeSnippetForHash(value, 'sql');
     }
     return value;
   }
@@ -613,17 +634,39 @@ export function execCommandWithPartialStdout(command, args = [], options = {}) {
     const child = spawn(command, args, {
       cwd: options.cwd || process.cwd(),
       env: options.env || process.env,
-      stdio: ['ignore', 'pipe', 'pipe']
+      stdio: ['ignore', 'pipe', 'pipe'],
+      detached: process.platform !== 'win32'
     });
 
     const timer = setTimeout(() => {
       timedOut = true;
       try {
-        child.kill('SIGKILL');
+        if (process.platform !== 'win32' && child.pid) {
+          process.kill(-child.pid, 'SIGKILL');
+        } else {
+          child.kill('SIGKILL');
+        }
+      } catch {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          /* ignore */
+        }
+      }
+      try {
+        child.stdout?.destroy();
+        child.stderr?.destroy();
       } catch {
         /* ignore */
       }
+      try {
+        child.unref?.();
+      } catch {
+        /* ignore */
+      }
+      finish(1);
     }, timeoutMs);
+    timer.unref?.();
 
     child.stdout?.on('data', (chunk) => {
       if (stdout.length < maxStdoutChars) {
@@ -642,6 +685,14 @@ export function execCommandWithPartialStdout(command, args = [], options = {}) {
       settled = true;
       clearTimeout(timer);
       if (timedOut) {
+        try {
+          child.stdout?.removeAllListeners('data');
+          child.stderr?.removeAllListeners('data');
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+        } catch {
+          /* ignore */
+        }
         resolve(
           formatTimeoutWithPartialStdout({
             timeoutMs,
@@ -674,14 +725,30 @@ export function execCommandWithPartialStdout(command, args = [], options = {}) {
   });
 }
 
-function parseDelimitedLine(line, delimiter = ',') {
-  const cells = [];
+function parseDelimitedRecords(text, delimiter = ',', maxSampleRecords = 201) {
+  const input = String(text ?? '');
+  const sample = [];
+  let row = [];
   let cur = '';
   let inQuotes = false;
-  for (let i = 0; i < line.length; i += 1) {
-    const ch = line[i];
+  let totalRecords = 0;
+
+  const pushRow = () => {
+    const isBlankSingleCell = row.length === 1 && row[0] === '';
+    if (!isBlankSingleCell) {
+      totalRecords += 1;
+      if (sample.length < maxSampleRecords) {
+        sample.push(row);
+      }
+    }
+    row = [];
+    cur = '';
+  };
+
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i];
     if (inQuotes) {
-      if (ch === '"' && line[i + 1] === '"') {
+      if (ch === '"' && input[i + 1] === '"') {
         cur += '"';
         i += 1;
       } else if (ch === '"') {
@@ -694,14 +761,24 @@ function parseDelimitedLine(line, delimiter = ',') {
     if (ch === '"') {
       inQuotes = true;
     } else if (ch === delimiter) {
-      cells.push(cur);
+      row.push(cur);
       cur = '';
+    } else if (ch === '\r') {
+      row.push(cur);
+      pushRow();
+      if (input[i + 1] === '\n') i += 1;
+    } else if (ch === '\n') {
+      row.push(cur);
+      pushRow();
     } else {
       cur += ch;
     }
   }
-  cells.push(cur);
-  return cells;
+  if (cur.length > 0 || row.length > 0) {
+    row.push(cur);
+    pushRow();
+  }
+  return { sample, totalRecords };
 }
 
 function inferColumnProfile(name, values) {
@@ -782,9 +859,9 @@ export function introspectWorkspaceSchemas(workspaceDir, options = {}) {
       if (ext === '.csv' || ext === '.tsv') {
         const delimiter = ext === '.tsv' ? '\t' : ',';
         const text = rawBuf.toString('utf8');
-        const lines = text.replace(/\r\n/g, '\n').split('\n').filter((l) => l.length > 0);
-        const headers = lines.length > 0 ? parseDelimitedLine(lines[0], delimiter) : [];
-        const sampleRows = lines.slice(1, 201).map((l) => parseDelimitedLine(l, delimiter));
+        const { sample: parsedRecords, totalRecords } = parseDelimitedRecords(text, delimiter, 201);
+        const headers = parsedRecords.length > 0 ? parsedRecords[0] : [];
+        const sampleRows = parsedRecords.slice(1);
         const columns = headers.map((h, colIdx) =>
           inferColumnProfile(
             h,
@@ -793,10 +870,11 @@ export function introspectWorkspaceSchemas(workspaceDir, options = {}) {
         );
         const naHazardColumns = columns.filter((c) => c.hasLiteralNaString).map((c) => c.name);
         const hasLiteralNaHazard = naHazardColumns.length > 0;
+        const rowEstimate = Math.max(0, totalRecords - 1);
         files.push({
           relPath,
           kind: 'tabular',
-          rowCountEstimate: Math.max(0, lines.length - 1),
+          rowCountEstimate: rowEstimate,
           columns,
           hasLiteralNaHazard,
           naHazardColumns
@@ -804,7 +882,7 @@ export function introspectWorkspaceSchemas(workspaceDir, options = {}) {
         const colSummary = columns
           .map((c) => `${c.name}:${c.inferredType}(e.g. ${c.sampleValues.slice(0, 2).join('|')})`)
           .join(', ');
-        summaryLines.push(`- [TABULAR] ${relPath} (~${Math.max(0, lines.length - 1)} rows): ${colSummary}`);
+        summaryLines.push(`- [TABULAR] ${relPath} (~${rowEstimate} rows): ${colSummary}`);
         if (hasLiteralNaHazard) {
           summaryLines.push(
             `  ⚠️ CSV LITERAL "NA" HAZARD in ${relPath} [${naHazardColumns.join(', ')}]: Load with keep_default_na=False (or na_filter=False) so "NA" codes are not coerced to NaN!`
@@ -1047,7 +1125,7 @@ function deferToolsForTurnZero(tools = [], pinnedToolNames = [], deferThreshold 
 export function compileTurnZeroGrounding(options = {}) {
   const goal = String(options.goal || '').trim();
   const workspaceDir = options.workspaceDir || process.cwd();
-  const maxGroundingTokens = Math.max(256, Number(options.maxGroundingTokens || 3200));
+  const maxGroundingTokens = Math.max(1, Number(options.maxGroundingTokens || 3200));
   const standingInvariants = Array.isArray(options.standingInvariants)
     ? options.standingInvariants.map((s) => String(s).trim()).filter(Boolean)
     : [];
@@ -1073,32 +1151,46 @@ export function compileTurnZeroGrounding(options = {}) {
   const workspace = introspectWorkspaceSchemas(workspaceDir, { maxFiles: options.maxFiles });
   const toolGate = deferToolsForTurnZero(tools, options.pinnedToolNames || [], deferThreshold);
 
+  const boundedMaxGroundingTokens = Math.max(
+    1,
+    Math.floor(Number(maxGroundingTokens) || 0) || 1200
+  );
+  const rawSchemaSummaryText = String(workspace.schemaSummaryText || '');
+  const rawChunks = chunkAndRankRawDocs(workspace.docFiles, goal, 6);
+  const schemaBudgetCap =
+    rawChunks.length > 0 && estimateTokens(rawSchemaSummaryText) > boundedMaxGroundingTokens
+      ? Math.max(1, Math.floor(boundedMaxGroundingTokens * 0.7))
+      : boundedMaxGroundingTokens;
+  const boundedSchemaText =
+    estimateTokens(rawSchemaSummaryText) > schemaBudgetCap
+      ? rawSchemaSummaryText.slice(0, schemaBudgetCap * 4)
+      : rawSchemaSummaryText;
+  const schemaTokensUsed = estimateTokens(boundedSchemaText);
+
   const staticPrefixParts = [
     options.systemPrompt ? String(options.systemPrompt).trim() : 'You are a grounded autonomous engineering & analytics agent.',
     standingInvariants.length > 0
       ? `[STANDING INVARIANTS]\n${standingInvariants.map((inv, idx) => `${idx + 1}. ${inv}`).join('\n')}`
       : '',
     scaleDirective,
-    workspace.schemaSummaryText ? `[WORKSPACE SCHEMAS & HAZARDS]\n${workspace.schemaSummaryText}` : ''
+    boundedSchemaText ? `[WORKSPACE SCHEMAS & HAZARDS]\n${boundedSchemaText}` : ''
   ].filter(Boolean);
 
   const compiledSystemPrompt = staticPrefixParts.join('\n\n');
   const canonicalToolNames = toolGate.exposedTools.map((t) => t.name).sort().join(',');
   const prefixHash = sha256Hex(`${compiledSystemPrompt}\n[TOOLS:${canonicalToolNames}]`);
 
-  const schemaTokens = estimateTokens(workspace.schemaSummaryText);
-  const remainingChunkBudget = Math.max(128, maxGroundingTokens - Math.min(schemaTokens, maxGroundingTokens - 128));
-  const rawChunks = chunkAndRankRawDocs(workspace.docFiles, goal, 6);
+  const remainingChunkBudget = Math.max(0, boundedMaxGroundingTokens - schemaTokensUsed);
 
   const retrievedChunks = [];
   let chunkTokensUsed = 0;
   for (const ch of rawChunks) {
+    if (remainingChunkBudget - chunkTokensUsed <= 0) break;
+    const room = remainingChunkBudget - chunkTokensUsed;
     const t = estimateTokens(ch.text);
-    if (retrievedChunks.length > 0 && chunkTokensUsed + t > remainingChunkBudget) break;
-    const boundedText =
-      chunkTokensUsed + t > remainingChunkBudget
-        ? ch.text.slice(0, remainingChunkBudget * 4)
-        : ch.text;
+    if (retrievedChunks.length > 0 && t > room) break;
+    const boundedText = t > room ? ch.text.slice(0, room * 4) : ch.text;
+    if (!boundedText) break;
     retrievedChunks.push({
       chunkId: ch.chunkId,
       file: ch.file,
@@ -1117,10 +1209,7 @@ export function compileTurnZeroGrounding(options = {}) {
     .filter(Boolean)
     .join('\n\n');
 
-  const totalGroundingTokens = Math.min(
-    maxGroundingTokens,
-    estimateTokens(workspace.schemaSummaryText) + chunkTokensUsed
-  );
+  const totalGroundingTokens = schemaTokensUsed + chunkTokensUsed;
 
   return okEnvelope(
     'krusch_ground_turn_zero',
@@ -1133,7 +1222,7 @@ export function compileTurnZeroGrounding(options = {}) {
         workspaceDir: workspace.workspaceDir,
         fileCount: workspace.fileCount,
         files: workspace.files,
-        schemaSummaryText: workspace.schemaSummaryText
+        schemaSummaryText: boundedSchemaText
       },
       retrievedChunks,
       seenChunkIds: retrievedChunks.map((c) => c.chunkId),
@@ -1143,10 +1232,10 @@ export function compileTurnZeroGrounding(options = {}) {
       exposedTools: toolGate.exposedTools,
       toolSavings: toolGate.savings,
       tokenStats: {
-        schemaTokens,
+        schemaTokens: schemaTokensUsed,
         chunkTokens: chunkTokensUsed,
         totalGroundingTokens,
-        maxGroundingTokens
+        maxGroundingTokens: boundedMaxGroundingTokens
       },
       llmIngestionCalls: 0
     }
@@ -1375,9 +1464,14 @@ export function evaluateMutationStallGuard(options = {}) {
       stalledStreak = 0;
       bestPassedCases = numericPassed;
       mutationsSinceLastEval = 0;
-    } else if (prevBest === null && prevMutations === 0 && isMutating !== true) {
-      bestPassedCases = numericPassed ?? 0;
-      stalledStreak = 0;
+    } else if (prevMutations === 0 && isMutating !== true) {
+      bestPassedCases =
+        prevBest === null
+          ? (numericPassed ?? 0)
+          : numericPassed !== null
+            ? Math.max(prevBest, numericPassed)
+            : prevBest;
+      stalledStreak = prevStreak;
       mutationsSinceLastEval = 0;
     } else {
       stalledStreak = prevStreak + 1;
@@ -2018,19 +2112,25 @@ export function auditInfallibleAssertions(options = {}) {
     langHint === 'ts' ||
     langHint === 'tsx' ||
     langHint === 'jsx' ||
-    langHint === 'typescript'
+    langHint === 'typescript' ||
+    extHint === '.js' ||
+    extHint === '.mjs' ||
+    extHint === '.cjs' ||
+    extHint === '.ts' ||
+    extHint === '.tsx' ||
+    extHint === '.jsx'
   ) {
     detectedLanguage = 'javascript';
   } else if (
     extHint === '.rs' ||
-    /\bfn\s+[A-Za-z0-9_]+\s*(?:<[^>]*>)?\s*\([^)]*\)\s*->\s*Result\b|\bpub\s+(?:fn|struct|enum|mod|trait)\b|#\[\s*cfg\s*\(|\b(?:unimplemented|todo|panic)!\s*[([]/.test(
+    /\bfn\s+[A-Za-z0-9_]+\s*(?:<[^>]*>)?\s*\([^)]*\)\s*->\s*Result\b|\bpub\s+(?:fn|struct|enum|mod|trait)\b|#\[\s*cfg\s*\(|\b(?:unimplemented|todo|panic)!\s*[({[]/.test(
       normalizedCode
     )
   ) {
     detectedLanguage = 'rust';
   }
 
-  const { rawLines, strippedCode, strippedLines, lineHasInfallible } =
+  const { rawLines, strippedCode, lineHasInfallible } =
     stripCodeForInfallibleAudit(normalizedCode, detectedLanguage);
 
   const fallibleContractDetected =
@@ -2066,19 +2166,19 @@ export function auditInfallibleAssertions(options = {}) {
           },
           {
             kind: 'panic!',
-            re: /\bpanic!\s*[([]/g,
+            re: /\bpanic!\s*[({[]/g,
             allowInfallibleComment: true,
             fix: 'Return Err(...) instead of panicking or annotate unreachable invariant with // INFALLIBLE: <reason>.'
           },
           {
             kind: 'unimplemented!',
-            re: /\bunimplemented!\s*[([]/g,
+            re: /\bunimplemented!\s*[({[]/g,
             allowInfallibleComment: false,
             fix: 'Replace unimplemented! stub with a complete fallible implementation.'
           },
           {
             kind: 'todo!',
-            re: /\btodo!\s*[([]/g,
+            re: /\btodo!\s*[({[]/g,
             allowInfallibleComment: false,
             fix: 'Replace todo! stub with a complete fallible implementation.'
           }
@@ -2092,26 +2192,41 @@ export function auditInfallibleAssertions(options = {}) {
           }
         ];
 
-  const findings = [];
-  for (let idx = 0; idx < strippedLines.length; idx += 1) {
-    const lineText = strippedLines[idx];
-    if (!lineText.trim()) continue;
-    const hasAnnotation =
-      Boolean(lineHasInfallible[idx]) || (idx > 0 && Boolean(lineHasInfallible[idx - 1]));
+  const lineStartOffsets = [0];
+  for (let i = 0; i < strippedCode.length; i += 1) {
+    if (strippedCode[i] === '\n') {
+      lineStartOffsets.push(i + 1);
+    }
+  }
+  const offsetToLineCol = (offset) => {
+    let lo = 0;
+    let hi = lineStartOffsets.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (lineStartOffsets[mid] <= offset) lo = mid;
+      else hi = mid - 1;
+    }
+    return { lineIdx: lo, column: offset - lineStartOffsets[lo] + 1 };
+  };
 
-    for (const rule of rules) {
+  const findings = [];
+  for (const rule of rules) {
+    rule.re.lastIndex = 0;
+    for (const m of strippedCode.matchAll(rule.re)) {
+      const matchOffset = m.index ?? 0;
+      const { lineIdx, column } = offsetToLineCol(matchOffset);
+      const hasAnnotation =
+        Boolean(lineHasInfallible[lineIdx]) ||
+        (lineIdx > 0 && Boolean(lineHasInfallible[lineIdx - 1]));
       if (rule.allowInfallibleComment && hasAnnotation) continue;
-      rule.re.lastIndex = 0;
-      for (const m of lineText.matchAll(rule.re)) {
-        findings.push({
-          line: idx + 1,
-          column: (m.index ?? 0) + 1,
-          kind: rule.kind,
-          snippet: String(rawLines[idx] || '').trim().slice(0, 160),
-          filePath: safeFilePath,
-          fix: rule.fix
-        });
-      }
+      findings.push({
+        line: lineIdx + 1,
+        column,
+        kind: rule.kind,
+        snippet: String(rawLines[lineIdx] || '').trim().slice(0, 160),
+        filePath: safeFilePath,
+        fix: rule.fix
+      });
     }
   }
 
@@ -2403,6 +2518,7 @@ export function createGroundedHarnessEngine({
     const grounding = groundWorkspace(params);
     const started = startSession({
       ...params,
+      workspace_dir: grounding.data.workspace.workspaceDir,
       prefix_hash: grounding.data.prefixHash,
       seen_chunk_ids: grounding.data.seenChunkIds,
       file_digests: grounding.data.fileDigests,
@@ -2485,6 +2601,14 @@ export function createGroundedHarnessEngine({
         'krusch_grounded_intercept',
         `Grounded session "${sessionId}" not found.`,
         { decision: 'BLOCK', reason: 'SESSION_NOT_FOUND' },
+        false
+      );
+    }
+    if (session.status === 'COMPLETED') {
+      return okEnvelope(
+        'krusch_grounded_intercept',
+        `Grounded session "${sessionId}" is COMPLETED and cannot accept further calls.`,
+        { decision: 'BLOCK', reason: 'SESSION_COMPLETED', status: 'SESSION_COMPLETED' },
         false
       );
     }
@@ -2824,10 +2948,25 @@ export function createGroundedHarnessEngine({
     // 3. Read-only path: Turn-0 digest suppression + post-mutation re-read allowance + MEMOIZED -> BLOCK_SPIN_LOOP
     if (!isMutating) {
       if (suppress_turn0_reads && effectiveArgs && typeof effectiveArgs === 'object') {
-        const relPath = String(effectiveArgs.relPath || effectiveArgs.path || '').replace(/\\/g, '/');
+        const relPath = String(effectiveArgs.relPath || effectiveArgs.path || '').replace(/\\/g, '/').replace(/^\.\//, '');
         const reqDigest = String(effectiveArgs.fileDigest || '');
         const digests = safeParseJsonObject(session.file_digests_json);
-        if (relPath && reqDigest && digests[relPath] && digests[relPath] === reqDigest) {
+        const mutatedPaths = new Set(
+          (Array.isArray(storedDriftState.sessionMutatedPaths)
+            ? storedDriftState.sessionMutatedPaths
+            : []
+          ).map((p) => normalizeDigestRelPath(p, storedDriftState.workspaceDir || workspaceRoot))
+        );
+        const isMutatedInSession = Boolean(
+          relPath && mutatedPaths.has(normalizeDigestRelPath(relPath, storedDriftState.workspaceDir || workspaceRoot))
+        );
+        if (
+          relPath &&
+          reqDigest &&
+          !isMutatedInSession &&
+          digests[relPath] &&
+          digests[relPath] === reqDigest
+        ) {
           insertEventStmt.run(
             eventId,
             sessionId,
@@ -3197,6 +3336,55 @@ export function createGroundedHarnessEngine({
 
     const isTimeout = Boolean(timed_out ?? timedOut ?? false);
     const finalStatus = !isTimeout && ok !== false ? 'COMMITTED' : 'FAILED';
+
+    if (
+      event.status === 'BLOCKED' ||
+      event.status === 'HELD' ||
+      event.status === 'MEMOIZED'
+    ) {
+      return okEnvelope(
+        'krusch_grounded_outcome',
+        `Cannot finalize event "${event.event_id}" (${event.tool_name}) from status "${event.status}".`,
+        {
+          status: 'INVALID_EVENT_STATE',
+          session_id: sessionId,
+          event_id: event.event_id,
+          current_status: event.status
+        },
+        false
+      );
+    }
+
+    if (event.status === finalStatus) {
+      return okEnvelope(
+        'krusch_grounded_outcome',
+        `Event ${event.event_id} already recorded as ${finalStatus} (idempotent replay).`,
+        {
+          session_id: sessionId,
+          event_id: event.event_id,
+          status: finalStatus,
+          idempotent: true,
+          pending_diffs_count: Number(session.pending_diffs_count || 0),
+          latest_verification_passed: Boolean(session.latest_verification_passed),
+          committed_reads: Number(session.committed_reads || 0),
+          committed_mutations: Number(session.committed_mutations || 0)
+        }
+      );
+    }
+
+    if (event.status !== 'STAGED') {
+      return okEnvelope(
+        'krusch_grounded_outcome',
+        `Cannot transition event "${event.event_id}" from "${event.status}" to "${finalStatus}".`,
+        {
+          status: 'INVALID_EVENT_STATE',
+          session_id: sessionId,
+          event_id: event.event_id,
+          current_status: event.status
+        },
+        false
+      );
+    }
     const rawPreview = result_preview ?? resultPreview ?? '';
     const rawPartial = partial_stdout ?? partialStdout ?? '';
     const preview = isTimeout
@@ -3239,11 +3427,16 @@ export function createGroundedHarnessEngine({
       }
 
       if (effectiveVerificationPassed === undefined && deltaNum <= 0) {
-        const creditInlineVerify = activeEvolvedRules.some(
-          (rule) =>
-            rule.action === SYNTHESIZED_RULE_ACTIONS.CREDIT_INLINE_VERIFY &&
-            matchesEvolvedRule(rule, eventToolName, eventCommandText)
-        );
+        const isInlineScript = INLINE_VERIFY_SCRIPT_RE.test(eventCommandText);
+        const hasInlineAssertion =
+          !isInlineScript || INLINE_VERIFY_ASSERTION_EVIDENCE_RE.test(eventCommandText);
+        const creditInlineVerify =
+          hasInlineAssertion &&
+          activeEvolvedRules.some(
+            (rule) =>
+              rule.action === SYNTHESIZED_RULE_ACTIONS.CREDIT_INLINE_VERIFY &&
+              matchesEvolvedRule(rule, eventToolName, eventCommandText)
+          );
         if (creditInlineVerify) {
           creditedInlineVerify = true;
           nextVerifyPassed = 1;
@@ -3254,30 +3447,34 @@ export function createGroundedHarnessEngine({
       }
     }
 
-    if (effectiveVerificationPassed === true) {
-      nextVerifyPassed = 1;
-      if (effectiveClearPendingDiffs !== false) {
-        nextDiffs = 0;
-      }
-    } else if (effectiveVerificationPassed === false) {
-      nextVerifyPassed = 0;
-    } else if (
-      effectivePassedCases !== undefined &&
-      effectivePassedCases !== null &&
-      effectiveTotalCases !== undefined &&
-      effectiveTotalCases !== null &&
-      Number.isFinite(Number(effectivePassedCases)) &&
-      Number.isFinite(Number(effectiveTotalCases)) &&
-      Number(effectiveTotalCases) > 0
-    ) {
-      if (Number(effectivePassedCases) >= Number(effectiveTotalCases)) {
+    if (finalStatus === 'COMMITTED') {
+      if (effectiveVerificationPassed === true) {
         nextVerifyPassed = 1;
         if (effectiveClearPendingDiffs !== false) {
           nextDiffs = 0;
         }
-      } else {
+      } else if (effectiveVerificationPassed === false) {
         nextVerifyPassed = 0;
+      } else if (
+        effectivePassedCases !== undefined &&
+        effectivePassedCases !== null &&
+        effectiveTotalCases !== undefined &&
+        effectiveTotalCases !== null &&
+        Number.isFinite(Number(effectivePassedCases)) &&
+        Number.isFinite(Number(effectiveTotalCases)) &&
+        Number(effectiveTotalCases) > 0
+      ) {
+        if (Number(effectivePassedCases) >= Number(effectiveTotalCases)) {
+          nextVerifyPassed = 1;
+          if (effectiveClearPendingDiffs !== false) {
+            nextDiffs = 0;
+          }
+        } else {
+          nextVerifyPassed = 0;
+        }
       }
+    } else if (effectiveVerificationPassed === false) {
+      nextVerifyPassed = 0;
     }
 
     // Hydrate & evolve drift_state_json (sessionMutatedPaths + mutationStall)
@@ -3364,36 +3561,43 @@ export function createGroundedHarnessEngine({
 
     db.exec('BEGIN IMMEDIATE');
     try {
-      db.prepare(
-        'UPDATE grounded_events SET status = ?, result_preview = ?, updated_at_ms = ? WHERE event_id = ? AND session_id = ?'
+      const updateRes = db.prepare(
+        "UPDATE grounded_events SET status = ?, result_preview = ?, updated_at_ms = ? WHERE event_id = ? AND session_id = ? AND status = 'STAGED'"
       ).run(finalStatus, preview, now, event.event_id, sessionId);
 
-      const addRead = finalStatus === 'COMMITTED' && !event.is_mutating ? 1 : 0;
-      const addMut = finalStatus === 'COMMITTED' && event.is_mutating ? 1 : 0;
-      const addTimeout = isTimeout ? 1 : 0;
+      if (Number(updateRes?.changes || 0) === 1) {
+        const totalsRow = db.prepare(`
+          SELECT
+            COALESCE(SUM(CASE WHEN status = 'COMMITTED' AND is_mutating = 0 THEN 1 ELSE 0 END), 0) AS committed_reads,
+            COALESCE(SUM(CASE WHEN status = 'COMMITTED' AND is_mutating = 1 THEN 1 ELSE 0 END), 0) AS committed_mutations
+          FROM grounded_events
+          WHERE session_id = ?
+        `).get(sessionId);
+        const addTimeout = isTimeout ? 1 : 0;
 
-      db.prepare(`
-        UPDATE grounded_sessions
-        SET committed_reads = committed_reads + ?,
-            committed_mutations = committed_mutations + ?,
-            timeouts_with_partial_stdout = timeouts_with_partial_stdout + ?,
-            pending_diffs_count = ?,
-            latest_verification_passed = ?,
-            drift_state_json = ?,
-            file_digests_json = COALESCE(?, file_digests_json),
-            updated_at_ms = ?
-        WHERE session_id = ?
-      `).run(
-        addRead,
-        addMut,
-        addTimeout,
-        nextDiffs,
-        nextVerifyPassed,
-        nextDriftStateJson,
-        nextFileDigestsJson,
-        now,
-        sessionId
-      );
+        db.prepare(`
+          UPDATE grounded_sessions
+          SET committed_reads = ?,
+              committed_mutations = ?,
+              timeouts_with_partial_stdout = timeouts_with_partial_stdout + ?,
+              pending_diffs_count = ?,
+              latest_verification_passed = ?,
+              drift_state_json = ?,
+              file_digests_json = COALESCE(?, file_digests_json),
+              updated_at_ms = ?
+          WHERE session_id = ?
+        `).run(
+          Number(totalsRow?.committed_reads || 0),
+          Number(totalsRow?.committed_mutations || 0),
+          addTimeout,
+          nextDiffs,
+          nextVerifyPassed,
+          nextDriftStateJson,
+          nextFileDigestsJson,
+          now,
+          sessionId
+        );
+      }
       db.exec('COMMIT');
     } catch (err) {
       try {
@@ -3595,12 +3799,60 @@ export function createGroundedHarnessEngine({
           const itemPath = String(item.filePath ?? item.file_path ?? item.path ?? item.file ?? '');
           let itemCode = item.code ?? item.content ?? item.source;
           if (itemCode === undefined && itemPath && resolvedVerifyWorkspace) {
-            const fullPath = path.resolve(resolvedVerifyWorkspace, itemPath);
-            const relCheck = path.relative(resolvedVerifyWorkspace, fullPath);
-            if (relCheck && !relCheck.startsWith('..') && !path.isAbsolute(relCheck)) {
+            const normItemPath = itemPath.replace(/\\/g, '/').replace(/^\.\//, '');
+            const segments = normItemPath.split('/');
+            const safeSegments =
+              Boolean(normItemPath) &&
+              !path.isAbsolute(itemPath) &&
+              !segments.some((seg) => seg === '..' || seg === '');
+            if (safeSegments) {
               try {
-                if (fs.existsSync(fullPath) && fs.lstatSync(fullPath).isFile()) {
-                  itemCode = fs.readFileSync(fullPath, 'utf8');
+                const realRoot = fs.realpathSync(resolvedVerifyWorkspace);
+                const fullPath = path.resolve(resolvedVerifyWorkspace, normItemPath);
+                const relCheck = path.relative(resolvedVerifyWorkspace, fullPath);
+                let contained = Boolean(
+                  relCheck &&
+                    relCheck !== '..' &&
+                    !relCheck.startsWith('../') &&
+                    !relCheck.startsWith('..\\') &&
+                    !path.isAbsolute(relCheck)
+                );
+                if (contained) {
+                  let probeDir = path.dirname(fullPath);
+                  while (probeDir.length >= resolvedVerifyWorkspace.length) {
+                    if (fs.existsSync(probeDir)) {
+                      const realAncestor = fs.realpathSync(probeDir);
+                      const ancRel = path.relative(realRoot, realAncestor);
+                      if (
+                        realAncestor !== realRoot &&
+                        (!ancRel ||
+                          ancRel.startsWith('..') ||
+                          path.isAbsolute(ancRel))
+                      ) {
+                        contained = false;
+                      }
+                      break;
+                    }
+                    const nextParent = path.dirname(probeDir);
+                    if (nextParent === probeDir) break;
+                    probeDir = nextParent;
+                  }
+                }
+                if (contained) {
+                  const lst = fs.lstatSync(fullPath);
+                  if (!lst.isSymbolicLink() && lst.isFile() && lst.size <= 16 * 1024 * 1024) {
+                    const realTarget = fs.realpathSync(fullPath);
+                    const targetRel = path.relative(realRoot, realTarget);
+                    if (
+                      targetRel &&
+                      targetRel !== '..' &&
+                      !targetRel.startsWith('../') &&
+                      !targetRel.startsWith('..\\') &&
+                      !path.isAbsolute(targetRel)
+                    ) {
+                      itemCode = fs.readFileSync(realTarget, 'utf8');
+                    }
+                  }
                 }
               } catch {
                 itemCode = '';
@@ -3676,6 +3928,16 @@ export function createGroundedHarnessEngine({
       toolCalls: effectiveToolCalls,
       expectNonEmptyAnswer: effectiveExpectNonEmpty
     });
+    const isObjectiveTruncation =
+      TRUNCATED_FINISH_REASONS.has(String(effectiveFinishReason || '')) ||
+      effectiveTruncatedToolCalls ||
+      (defectCheck.hasDefect &&
+        defectCheck.defects.some(
+          (d) =>
+            d.code === 'TRUNCATED_OUTPUT' ||
+            d.code === 'TRUNCATED_TOOL_CALL' ||
+            d.code === 'MAX_TOKENS'
+        ));
     if (defectCheck.hasDefect && Number(session.output_defects_caught || 0) < 1) {
       db.prepare(
         'UPDATE grounded_sessions SET output_defects_caught = output_defects_caught + 1, updated_at_ms = ? WHERE session_id = ?'
@@ -3691,6 +3953,25 @@ export function createGroundedHarnessEngine({
           defects: defectCheck.defects,
           correctivePrompt: defectCheck.correctivePrompt
         }
+      );
+    }
+    if (defectCheck.hasDefect && isObjectiveTruncation) {
+      db.prepare(
+        'UPDATE grounded_sessions SET output_defects_caught = output_defects_caught + 1, updated_at_ms = ? WHERE session_id = ?'
+      ).run(now, sessionId);
+      return okEnvelope(
+        'krusch_grounded_verify_stop',
+        `Refusing ALLOW_STOP for objectively truncated output (${defectCheck.primaryDefect.code}) after retry budget exhausted.`,
+        {
+          allowStop: false,
+          shouldNudge: false,
+          action: 'UNRESOLVED_OUTPUT_DEFECT',
+          reason: defectCheck.primaryDefect.code,
+          retriesExhausted: true,
+          defects: defectCheck.defects,
+          correctivePrompt: defectCheck.correctivePrompt
+        },
+        false
       );
     }
 

@@ -76,8 +76,11 @@ const LOCAL_MODEL_PATTERNS = [
   /^llama/i,
   /^mistral/i,
   /^spectralquant/i,
-  /:(7b|8b|9b|14b|27b|30b|32b|70b|120b|e2b|e4b|latest)$/i
+  /:(7b|8b|9b|14b|27b|30b|32b|70b|120b|e2b|e4b)$/i
 ];
+
+const LOCAL_BARE_LATEST_FAMILY_RE =
+  /^(?:ollama\/|local\/|inkling|qwen|gemma|hermes|gpt-oss|snowflake-arctic-embed|deepseek-r1:|llama|mistral|spectralquant)/i;
 
 export const DEFAULT_LOCAL_FALLBACK_MODEL = 'inkling-2-mini:ud-iq4_xs-dspark';
 export const DEFAULT_FALLBACK_MAX_CONTEXT_TOKENS = 32768;
@@ -149,8 +152,21 @@ function truncateToTokenBudget(text = '', maxTokens = 0) {
 export function isLocalZeroCostModel(model = '') {
   const clean = String(model || '').trim();
   if (!clean) return false;
-  if (Object.prototype.hasOwnProperty.call(FRONTIER_MODEL_PRICING_PER_1M, clean.toLowerCase())) {
+  const lower = clean.toLowerCase();
+  const withoutTag = lower.replace(/:latest$/i, '');
+  const baseName = withoutTag.includes('/') ? withoutTag.split('/').pop() : withoutTag;
+  if (
+    Object.prototype.hasOwnProperty.call(FRONTIER_MODEL_PRICING_PER_1M, lower) ||
+    Object.prototype.hasOwnProperty.call(FRONTIER_MODEL_PRICING_PER_1M, withoutTag) ||
+    Object.prototype.hasOwnProperty.call(FRONTIER_MODEL_PRICING_PER_1M, baseName)
+  ) {
     return false;
+  }
+  if (/:latest$/i.test(lower)) {
+    if (lower.includes('/') && !/^(?:ollama|local)\//i.test(lower)) {
+      return false;
+    }
+    return LOCAL_BARE_LATEST_FAMILY_RE.test(lower);
   }
   return LOCAL_MODEL_PATTERNS.some((re) => re.test(clean));
 }
@@ -288,9 +304,20 @@ function normalizePrecedenceEdge(edge) {
 
 function formatMessageForBudget(msg) {
   if (typeof msg === 'string') return msg;
+  if (!msg || typeof msg !== 'object') return String(msg ?? '');
   const role = msg?.role || 'user';
   const rawContent =
     typeof msg?.content === 'string' ? msg.content : JSON.stringify(msg?.content ?? '');
+  const extra = {};
+  for (const [key, val] of Object.entries(msg)) {
+    if (key === 'role' || key === 'content' || key === 'pinned') continue;
+    if (val !== undefined) {
+      extra[key] = val;
+    }
+  }
+  if (Object.keys(extra).length > 0) {
+    return `${role}: ${rawContent}\n${JSON.stringify(extra)}`;
+  }
   return `${role}: ${rawContent}`;
 }
 
@@ -554,32 +581,73 @@ export function createResilienceEngine({ db = null } = {}) {
       }
     }
 
-    const olderHistorySoftCap =
-      latestUserEntry && latestUserEntry.tokens > historySoftCap
-        ? Math.floor(historySoftCap * 0.4)
-        : historySoftCap;
+    // Reserve the latest user objective BEFORE competing pinned history or system expansion
+    const maxMessageBudgetNow = Math.max(0, availableTokens - (queryTokens + systemTokens + toolTokens + docTokens));
+    let objectiveReserve = 0;
+    if (latestUserEntry) {
+      if (latestUserEntry.tokens <= Math.max(historySoftCap, maxMessageBudgetNow)) {
+        const reserveAgainstSoft = latestUserEntry.tokens <= historySoftCap;
+        if (reserveAgainstSoft) {
+          chosenMessages.add(latestUserEntry.index);
+          messageTokens += latestUserEntry.tokens;
+        } else {
+          objectiveReserve = Math.min(historySoftCap, latestUserEntry.tokens);
+        }
+      } else {
+        objectiveReserve = Math.min(historySoftCap, maxMessageBudgetNow);
+      }
+    }
 
+    const historyRemainingAfterObjective = Math.max(0, historySoftCap - objectiveReserve);
     for (const entry of recencyOrderedMessages) {
-      const effectiveCap =
-        latestUserEntry && entry.index !== latestUserEntry.index && !entry.pinned
-          ? olderHistorySoftCap
-          : historySoftCap;
-      if (messageTokens + entry.tokens <= effectiveCap) {
+      if (chosenMessages.has(entry.index)) continue;
+      if (latestUserEntry && entry.index === latestUserEntry.index) continue;
+      if (messageTokens + entry.tokens <= historyRemainingAfterObjective) {
         chosenMessages.add(entry.index);
         messageTokens += entry.tokens;
       }
     }
 
-    // Reserve unused history quota for the oversized latest user objective before docs/tools consume spillover
-    const objectiveReserve =
-      latestUserEntry && !chosenMessages.has(latestUserEntry.index)
-        ? Math.max(0, historySoftCap - messageTokens)
-        : 0;
+    // If the latest user objective is oversized relative to historySoftCap, reserve space
+    // before system expansion / spillover docs / spillover tools consume it.
+    if (latestUserEntry && !chosenMessages.has(latestUserEntry.index)) {
+      const freeForObjective = Math.max(
+        0,
+        availableTokens - (queryTokens + systemTokens + toolTokens + docTokens + messageTokens)
+      );
+      objectiveReserve = Math.min(latestUserEntry.tokens, freeForObjective);
+    } else {
+      objectiveReserve = 0;
+    }
 
     // Pass 2: Work-conserving spillover of unused tokens without exceeding availableTokens
     let spareTokens =
       availableTokens -
       (queryTokens + systemTokens + toolTokens + docTokens + messageTokens + objectiveReserve);
+
+    // Admit reserved latest user objective BEFORE system expansion or doc/tool spillover
+    spareTokens += objectiveReserve;
+    objectiveReserve = 0;
+
+    if (latestUserEntry && !chosenMessages.has(latestUserEntry.index) && spareTokens > 0) {
+      if (latestUserEntry.tokens <= spareTokens) {
+        chosenMessages.add(latestUserEntry.index);
+        messageTokens += latestUserEntry.tokens;
+        spareTokens -= latestUserEntry.tokens;
+      } else {
+        const truncatedObj = truncateMessageToBudget(latestUserEntry.item, spareTokens);
+        if (truncatedObj) {
+          indexedMessages[latestUserEntry.index] = {
+            ...latestUserEntry,
+            item: truncatedObj.item,
+            tokens: truncatedObj.tokens
+          };
+          chosenMessages.add(latestUserEntry.index);
+          messageTokens += truncatedObj.tokens;
+          spareTokens -= truncatedObj.tokens;
+        }
+      }
+    }
 
     if (spareTokens > 0 && allocatedSystem.length < rawSystem.length) {
       const expandedSystem = truncateToTokenBudget(rawSystem, systemTokens + spareTokens);
@@ -601,28 +669,6 @@ export function createResilienceEngine({ db = null } = {}) {
         chosenTools.add(entry.index);
         toolTokens += entry.tokens;
         spareTokens -= entry.tokens;
-      }
-    }
-
-    spareTokens += objectiveReserve;
-
-    if (latestUserEntry && !chosenMessages.has(latestUserEntry.index) && spareTokens > 0) {
-      if (latestUserEntry.tokens <= spareTokens) {
-        chosenMessages.add(latestUserEntry.index);
-        messageTokens += latestUserEntry.tokens;
-        spareTokens -= latestUserEntry.tokens;
-      } else {
-        const truncatedObj = truncateMessageToBudget(latestUserEntry.item, spareTokens);
-        if (truncatedObj) {
-          indexedMessages[latestUserEntry.index] = {
-            ...latestUserEntry,
-            item: truncatedObj.item,
-            tokens: truncatedObj.tokens
-          };
-          chosenMessages.add(latestUserEntry.index);
-          messageTokens += truncatedObj.tokens;
-          spareTokens -= truncatedObj.tokens;
-        }
       }
     }
 
@@ -767,15 +813,48 @@ export function createResilienceEngine({ db = null } = {}) {
   } = {}) {
     const session = getOrCreateSession(sessionId);
     const limitUsd = Number(hardLimitUsd);
-    const maxDepth = Math.floor(Number(maxLoopDepth));
+    const rawMaxDepth = Number(maxLoopDepth);
+    const maxDepth = Number.isFinite(rawMaxDepth) ? Math.floor(rawMaxDepth) : NaN;
+    const rawPromptTokens = Number(promptTokens);
+    const rawProjectedCompletionTokens = Number(projectedCompletionTokens);
     const normalizedTurnMode =
       String(turnMode || 'write').trim().toLowerCase() === 'read_only' ? 'read_only' : 'write';
     const maxFallbackCtx = Math.max(
       1,
       Math.floor(Number(fallbackMaxContextTokens) || DEFAULT_FALLBACK_MAX_CONTEXT_TOKENS)
     );
-    const projectedTotalTokens =
-      Math.max(0, Number(promptTokens) || 0) + Math.max(0, Number(projectedCompletionTokens) || 0);
+
+    if (
+      !Number.isFinite(limitUsd) ||
+      limitUsd < 0 ||
+      !Number.isFinite(maxDepth) ||
+      maxDepth <= 0 ||
+      !Number.isFinite(rawPromptTokens) ||
+      rawPromptTokens < 0 ||
+      !Number.isFinite(rawProjectedCompletionTokens) ||
+      rawProjectedCompletionTokens < 0
+    ) {
+      return attachStatusAccessor(
+        okEnvelope(
+          'krusch_cost_kill_switch',
+          `Invalid budget config for session '${session.sessionId}': hardLimitUsd must be finite >= 0, maxLoopDepth must be finite positive integer, and token counts must be finite >= 0.`,
+          {
+            status: 'INVALID_BUDGET_CONFIG',
+            reason: 'INVALID_BUDGET_CONFIG',
+            sessionId: session.sessionId,
+            selectedModel: null,
+            downgraded: false,
+            hardLimitUsd,
+            maxLoopDepth,
+            promptTokens,
+            projectedCompletionTokens
+          },
+          false
+        )
+      );
+    }
+
+    const projectedTotalTokens = rawPromptTokens + rawProjectedCompletionTokens;
 
     session.loopDepth += 1;
     session.pendingEvalStep = true;
@@ -783,8 +862,8 @@ export function createResilienceEngine({ db = null } = {}) {
     const requestedModel = String(model || 'gemini-4-argon');
     const rawProjectedCostUsd = computeModelCostUsd(
       requestedModel,
-      promptTokens,
-      projectedCompletionTokens
+      rawPromptTokens,
+      rawProjectedCompletionTokens
     );
 
     if (session.cumulativeUsd >= limitUsd) {
@@ -994,7 +1073,9 @@ export function createResilienceEngine({ db = null } = {}) {
       } else if (typeof step?.success === 'boolean') {
         passed = step.success;
       } else if (typeof step?.status === 'string') {
-        passed = !/^(fail|failed|error|blocked|halted|rejected|aborted)$/i.test(step.status.trim());
+        passed = /^(ok|pass|passed|success|succeeded|done|complete|completed|committed|applied|resolved)$/i.test(
+          step.status.trim()
+        );
       } else if (step?.error) {
         passed = false;
       }
@@ -1490,7 +1571,18 @@ export function createResilienceEngine({ db = null } = {}) {
       String(summary || '').trim() ||
       `HITL approval required for ${cleanActionType} on task ${cleanTaskId}`;
     const gateId = `hitl_${crypto.randomUUID().replace(/-/g, '')}`;
-    const createdAtMs = Math.floor(Number(nowMs));
+    const rawCreatedAt = Number(nowMs);
+    if (!Number.isFinite(rawCreatedAt) || rawCreatedAt < 0) {
+      return attachStatusAccessor(
+        okEnvelope(
+          'krusch_draft_hitl_gate',
+          'Invalid nowMs timestamp: must be a finite non-negative number.',
+          { status: 'INVALID_TIMESTAMP', nowMs },
+          false
+        )
+      );
+    }
+    const createdAtMs = Math.floor(rawCreatedAt);
     const expiresAtMs = createdAtMs + leaseTtlMs;
     const payloadStr =
       typeof stagedPayload === 'string' ? stagedPayload : JSON.stringify(stagedPayload ?? {});
@@ -1600,7 +1692,18 @@ export function createResilienceEngine({ db = null } = {}) {
     nowMs = Date.now()
   } = {}) {
     const cleanGateId = String(gateId || '').trim();
-    const evalNowMs = Math.floor(Number(nowMs));
+    const rawEvalNow = Number(nowMs);
+    if (!Number.isFinite(rawEvalNow) || rawEvalNow < 0) {
+      return attachStatusAccessor(
+        okEnvelope(
+          'krusch_resolve_hitl_gate',
+          'Invalid nowMs timestamp: must be a finite non-negative number.',
+          { status: 'INVALID_TIMESTAMP', gateId: cleanGateId, nowMs },
+          false
+        )
+      );
+    }
+    const evalNowMs = Math.floor(rawEvalNow);
     const secret = String(signingSecret || '').trim();
 
     // Slack `v0=` HMAC-SHA256 + 5m replay protection check (mandatory when requireSignature=true)
@@ -1704,13 +1807,32 @@ export function createResilienceEngine({ db = null } = {}) {
       );
     }
 
-    if (evalNowMs >= Number(row.expires_at_ms)) {
+    const expiresAtNumeric = Number(row.expires_at_ms);
+    if (!Number.isFinite(expiresAtNumeric) || evalNowMs >= expiresAtNumeric) {
       if (db && typeof db.prepare === 'function') {
-        db.prepare(
+        const expRes = db.prepare(
           `UPDATE stack_hitl_gates
            SET status = 'EXPIRED', decided_at_ms = ?, decision_reason = 'TTL_LEASE_EXPIRED'
-           WHERE gate_id = ?`
+           WHERE gate_id = ? AND status IN ('PENDING_APPROVAL', 'PENDING')`
         ).run(evalNowMs, cleanGateId);
+        if (Number(expRes?.changes || 0) !== 1) {
+          const latest = db.prepare('SELECT * FROM stack_hitl_gates WHERE gate_id = ?').get(cleanGateId);
+          return attachStatusAccessor(
+            okEnvelope(
+              'krusch_resolve_hitl_gate',
+              `HITL gate '${cleanGateId}' was already resolved with status ${latest?.status || 'UNKNOWN'}`,
+              {
+                status: latest?.status || 'UNKNOWN',
+                gateId: cleanGateId,
+                taskId: latest?.task_id ?? row.task_id,
+                alreadyDecided: true,
+                reviewer: latest?.reviewer ?? null,
+                decidedAtMs: latest?.decided_at_ms ?? null
+              },
+              false
+            )
+          );
+        }
       } else {
         row.status = 'EXPIRED';
         row.decided_at_ms = evalNowMs;
@@ -1758,12 +1880,47 @@ export function createResilienceEngine({ db = null } = {}) {
     const cleanReason = String(reason || '').trim();
 
     if (db && typeof db.prepare === 'function') {
-      db.prepare(
+      const updRes = db.prepare(
         `UPDATE stack_hitl_gates
          SET status = ?, decided_at_ms = ?, reviewer = ?, decision_reason = ?
-         WHERE gate_id = ?`
+         WHERE gate_id = ? AND status IN ('PENDING_APPROVAL', 'PENDING')`
       ).run(finalStatus, evalNowMs, cleanReviewer, cleanReason, cleanGateId);
+      if (Number(updRes?.changes || 0) !== 1) {
+        const latest = db.prepare('SELECT * FROM stack_hitl_gates WHERE gate_id = ?').get(cleanGateId);
+        return attachStatusAccessor(
+          okEnvelope(
+            'krusch_resolve_hitl_gate',
+            `HITL gate '${cleanGateId}' was already resolved with status ${latest?.status || 'UNKNOWN'}`,
+            {
+              status: latest?.status || 'UNKNOWN',
+              gateId: cleanGateId,
+              taskId: latest?.task_id ?? row.task_id,
+              alreadyDecided: true,
+              reviewer: latest?.reviewer ?? null,
+              decidedAtMs: latest?.decided_at_ms ?? null
+            },
+            false
+          )
+        );
+      }
     } else {
+      if (row.status !== 'PENDING_APPROVAL' && row.status !== 'PENDING') {
+        return attachStatusAccessor(
+          okEnvelope(
+            'krusch_resolve_hitl_gate',
+            `HITL gate '${cleanGateId}' was already resolved with status ${row.status}`,
+            {
+              status: row.status,
+              gateId: cleanGateId,
+              taskId: row.task_id,
+              alreadyDecided: true,
+              reviewer: row.reviewer,
+              decidedAtMs: row.decided_at_ms
+            },
+            false
+          )
+        );
+      }
       row.status = finalStatus;
       row.decided_at_ms = evalNowMs;
       row.reviewer = cleanReviewer;
