@@ -1879,4 +1879,426 @@ describe('Dual-Audit Lens 3 Remediation (40 P0/P1 Findings)', () => {
       fs.rmSync(ws, { recursive: true, force: true });
     }
   });
+
+  test('R04 Lens 3 Remediation (5 P0/P1 findings)', async () => {
+    const ws = makeTempDir('krusch-l3-r04-');
+    const db = makeDb();
+    try {
+      const harness = createHarnessEngine({ db, workspaceRoot: ws });
+
+      // --- R04 #1 [P0]: External file preserved when recorded temp_name still exists (Phase 2->3 crash) ---
+      const extNewPath = path.join(ws, 'r04_ext_new.txt');
+      const extNewContent = 'externally-created-matching-staged\n';
+      const extNewHash = crypto.createHash('sha256').update(Buffer.from(extNewContent)).digest('hex');
+      const extNewTmp = path.join(ws, '.r04_ext_new.txt.krusch-tmp-55555-0123456789ab');
+      fs.writeFileSync(extNewPath, extNewContent, 'utf8');
+      fs.writeFileSync(extNewTmp, extNewContent, 'utf8');
+      harness.run({
+        goal: 'Phase 2->3 single-file collision',
+        task_id: 'r04-p23-single',
+        edits: [{ file_path: 'r04_ext_new.txt', content: extNewContent }]
+      });
+      db.prepare(`
+        INSERT OR REPLACE INTO harness_apply_journal (task_id, state, entries_json)
+        VALUES ('r04-p23-single', 'APPLYING', ?)
+      `).run(
+        JSON.stringify([
+          {
+            file_path: 'r04_ext_new.txt',
+            has_content: true,
+            phase: 'APPLYING',
+            rename_capable: true,
+            existed_before: false,
+            base_content: null,
+            base_content_base64: null,
+            base_sha256: null,
+            staged_sha256: extNewHash,
+            temp_name: path.basename(extNewTmp)
+          }
+        ])
+      );
+      const singleRec = harness.recoverInFlight();
+      assert.equal(singleRec.ok, true);
+      assert.equal(singleRec.data.outcomes[0].outcome, 'DRIFT_REJECTED');
+      assert.equal(fs.existsSync(extNewPath), true, 'externally created file must NOT be deleted');
+      assert.equal(fs.readFileSync(extNewPath, 'utf8'), extNewContent);
+      assert.equal(fs.existsSync(extNewTmp), false, 'recorded temp cleaned after terminal drift outcome');
+
+      // Partial-rename case: entry 1 has tempStillExists=true with matching external bytes,
+      // entry 2 was genuinely renamed. Must restore entry 2, preserve entry 1 AND its temp file across retries.
+      const p1Path = path.join(ws, 'r04_p1.txt');
+      const p2Path = path.join(ws, 'r04_p2.txt');
+      const p1Content = 'p1-external-staged\n';
+      const p1Hash = crypto.createHash('sha256').update(Buffer.from(p1Content)).digest('hex');
+      const p1Tmp = path.join(ws, '.r04_p1.txt.krusch-tmp-55556-abcdefabcdef');
+      const p2Base = 'p2-base\n';
+      const p2Staged = 'p2-staged\n';
+      const p2BaseHash = crypto.createHash('sha256').update(Buffer.from(p2Base)).digest('hex');
+      const p2StagedHash = crypto.createHash('sha256').update(Buffer.from(p2Staged)).digest('hex');
+      fs.writeFileSync(p1Path, p1Content, 'utf8');
+      fs.writeFileSync(p1Tmp, p1Content, 'utf8');
+      fs.writeFileSync(p2Path, p2Staged, 'utf8');
+      harness.run({
+        goal: 'Phase 2->3 partial rename + external collision',
+        task_id: 'r04-p23-partial',
+        edits: [
+          { file_path: 'r04_p1.txt', content: p1Content },
+          { file_path: 'r04_p2.txt', content: p2Staged }
+        ]
+      });
+      db.prepare(`
+        INSERT OR REPLACE INTO harness_apply_journal (task_id, state, entries_json)
+        VALUES ('r04-p23-partial', 'APPLYING', ?)
+      `).run(
+        JSON.stringify([
+          {
+            file_path: 'r04_p1.txt',
+            has_content: true,
+            phase: 'APPLYING',
+            rename_capable: true,
+            existed_before: false,
+            base_content: null,
+            base_content_base64: null,
+            base_sha256: null,
+            staged_sha256: p1Hash,
+            temp_name: path.basename(p1Tmp)
+          },
+          {
+            file_path: 'r04_p2.txt',
+            has_content: true,
+            phase: 'APPLYING',
+            rename_capable: true,
+            existed_before: true,
+            base_content: p2Base,
+            base_content_base64: Buffer.from(p2Base).toString('base64'),
+            base_sha256: p2BaseHash,
+            staged_sha256: p2StagedHash,
+            temp_name: '.r04_p2.txt.krusch-tmp-55556-111122223333'
+          }
+        ])
+      );
+
+      // Simulate EIO on entry 2 during inspection: entry 1's temp file MUST remain intact for retry!
+      const eioP2Fs = {
+        ...fs,
+        readFileSync(p, ...rest) {
+          if (path.basename(String(p)) === 'r04_p2.txt') {
+            const err = new Error('EIO reading r04_p2.txt');
+            err.code = 'EIO';
+            throw err;
+          }
+          return fs.readFileSync(p, ...rest);
+        }
+      };
+      const eioP2Harness = createHarnessEngine({ db, workspaceRoot: ws, fsOps: eioP2Fs });
+      const firstTry = eioP2Harness.recoverInFlight();
+      assert.equal(firstTry.ok, false);
+      assert.equal(fs.existsSync(p1Tmp), true, 'temp file must survive failed inspection before outcome');
+      assert.equal(fs.existsSync(p1Path), true);
+
+      const secondTry = harness.recoverInFlight();
+      assert.equal(secondTry.ok, false);
+      assert.equal(secondTry.data.outcomes[0].outcome, 'PARTIAL_DRIFT_CONFLICT');
+      assert.equal(fs.existsSync(p1Path), true, 'external p1 must survive partial drift recovery');
+      assert.equal(fs.readFileSync(p1Path, 'utf8'), p1Content);
+      assert.equal(fs.readFileSync(p2Path, 'utf8'), p2Base, 'genuinely renamed p2 must be restored');
+      assert.equal(fs.existsSync(p1Tmp), true, 'drifted entry temp marker preserved while RECOVERY_PENDING');
+
+      const thirdTry = harness.recoverInFlight();
+      assert.equal(thirdTry.ok, false);
+      assert.equal(thirdTry.data.outcomes[0].outcome, 'PARTIAL_DRIFT_CONFLICT');
+      assert.equal(fs.existsSync(p1Path), true, 'external p1 must survive repeated recovery');
+      assert.equal(
+        db.prepare("SELECT state FROM harness_apply_journal WHERE task_id = 'r04-p23-partial'").get()
+          .state,
+        'RECOVERY_PENDING'
+      );
+      db.prepare("DELETE FROM harness_apply_journal WHERE task_id = 'r04-p23-partial'").run();
+      fs.rmSync(p1Tmp, { force: true });
+
+      // Existing file with tempStillExists=true and staged bytes must NOT be overwritten with base_content
+      const existPath = path.join(ws, 'r04_exist.txt');
+      const existTmp = path.join(ws, '.r04_exist.txt.krusch-tmp-55557-999988887777');
+      const existBase = 'exist-base\n';
+      const existStaged = 'exist-external-matching-staged\n';
+      fs.writeFileSync(existPath, existStaged, 'utf8');
+      fs.writeFileSync(existTmp, existStaged, 'utf8');
+      harness.run({
+        goal: 'Phase 2->3 existing file external edit',
+        task_id: 'r04-p23-exist',
+        edits: [{ file_path: 'r04_exist.txt', content: existStaged }]
+      });
+      db.prepare(`
+        INSERT OR REPLACE INTO harness_apply_journal (task_id, state, entries_json)
+        VALUES ('r04-p23-exist', 'APPLYING', ?)
+      `).run(
+        JSON.stringify([
+          {
+            file_path: 'r04_exist.txt',
+            has_content: true,
+            phase: 'APPLYING',
+            rename_capable: true,
+            existed_before: true,
+            base_content: existBase,
+            base_content_base64: Buffer.from(existBase).toString('base64'),
+            base_sha256: crypto.createHash('sha256').update(Buffer.from(existBase)).digest('hex'),
+            staged_sha256: crypto.createHash('sha256').update(Buffer.from(existStaged)).digest('hex'),
+            temp_name: path.basename(existTmp)
+          }
+        ])
+      );
+      const existRec = harness.recoverInFlight();
+      assert.equal(existRec.ok, true);
+      assert.equal(existRec.data.outcomes[0].outcome, 'DRIFT_REJECTED');
+      assert.equal(fs.readFileSync(existPath, 'utf8'), existStaged);
+      assert.equal(fs.existsSync(existTmp), false);
+
+      // --- R04 #2 [P1]: Abandoned .harness-apply.lock.reclaim is reclaimed safely ---
+      const lockDir = path.join(ws, '.krusch-stack');
+      const lockPath = path.join(lockDir, '.harness-apply.lock');
+      const reclaimPath = path.join(lockDir, '.harness-apply.lock.reclaim');
+      fs.mkdirSync(lockDir, { recursive: true });
+      fs.writeFileSync(
+        lockPath,
+        JSON.stringify({ pid: 999997, token: 'dead-main-lock', createdAt: Date.now() - 60000 })
+      );
+      fs.writeFileSync(
+        reclaimPath,
+        JSON.stringify({ pid: 999996, token: 'abandoned-reclaim', createdAt: Date.now() - 60000 })
+      );
+      const stagedAfterAbandoned = harness.run({
+        goal: 'Apply after abandoned reclaim lock',
+        edits: [{ file_path: 'r04_reclaim_ok.txt', content: 'unwedged\n' }]
+      });
+      const applyAfterAbandoned = harness.applyDiff({ task_id: stagedAfterAbandoned.data.task_id });
+      assert.equal(applyAfterAbandoned.ok, true, 'abandoned .reclaim must not wedge apply');
+      assert.equal(fs.readFileSync(path.join(ws, 'r04_reclaim_ok.txt'), 'utf8'), 'unwedged\n');
+      assert.equal(fs.existsSync(lockPath), false);
+      assert.equal(fs.existsSync(reclaimPath), false);
+      const leftoverDead = fs
+        .readdirSync(lockDir)
+        .filter((f) => f.includes('.reclaim.dead-'));
+      assert.deepEqual(leftoverDead, [], 'dead reclaim rename artifacts must be unlinked in finally');
+
+      // Malformed/expired .reclaim file also reclaimed
+      fs.writeFileSync(
+        lockPath,
+        JSON.stringify({ pid: 999995, token: 'dead-main-2', createdAt: Date.now() - 60000 })
+      );
+      fs.writeFileSync(reclaimPath, '{corrupt', 'utf8');
+      const oldDate = new Date(Date.now() - 60_000);
+      fs.utimesSync(reclaimPath, oldDate, oldDate);
+      const recAfterCorruptReclaim = harness.recoverInFlight();
+      assert.equal(recAfterCorruptReclaim.ok, true);
+      assert.equal(Boolean(recAfterCorruptReclaim.data.skipped_active_lock), false);
+      assert.equal(fs.existsSync(lockPath), false);
+      assert.equal(fs.existsSync(reclaimPath), false);
+
+      // Live .reclaim guard is STILL respected
+      fs.writeFileSync(
+        lockPath,
+        JSON.stringify({ pid: 999994, token: 'dead-main-3', createdAt: Date.now() - 60000 })
+      );
+      fs.writeFileSync(
+        reclaimPath,
+        JSON.stringify({ pid: process.pid, token: 'live-reclaimer', createdAt: Date.now() })
+      );
+      const blockedByLiveReclaim = harness.recoverInFlight();
+      assert.equal(blockedByLiveReclaim.ok, true);
+      assert.equal(blockedByLiveReclaim.data.skipped_active_lock, true);
+      assert.equal(fs.existsSync(lockPath), true);
+      assert.equal(fs.existsSync(reclaimPath), true);
+      fs.unlinkSync(reclaimPath);
+      fs.unlinkSync(lockPath);
+
+      // --- R04 #3 [P1]: Lock read EIO / EACCES returns ERROR (never STALE) ---
+      const origReadFileSync = fs.readFileSync;
+      try {
+        fs.writeFileSync(
+          lockPath,
+          JSON.stringify({ pid: 999993, token: 'eio-lock', createdAt: Date.now() - 60000 })
+        );
+        fs.utimesSync(lockPath, oldDate, oldDate);
+        fs.readFileSync = (p, ...rest) => {
+          if (path.resolve(String(p)) === path.resolve(lockPath)) {
+            const err = new Error('EIO reading lockfile');
+            err.code = 'EIO';
+            throw err;
+          }
+          return origReadFileSync.call(fs, p, ...rest);
+        };
+        const eioLockRec = harness.recoverInFlight();
+        assert.equal(eioLockRec.ok, true);
+        assert.equal(eioLockRec.data.skipped_active_lock, true, 'EIO lock read must not reclaim as STALE');
+        assert.equal(fs.existsSync(lockPath), true, 'lockfile must survive EIO read');
+
+        // EACCES on .reclaim guard also fails closed
+        fs.readFileSync = (p, ...rest) => {
+          if (path.resolve(String(p)) === path.resolve(reclaimPath)) {
+            const err = new Error('EACCES reading reclaim lock');
+            err.code = 'EACCES';
+            throw err;
+          }
+          return origReadFileSync.call(fs, p, ...rest);
+        };
+        fs.writeFileSync(
+          reclaimPath,
+          JSON.stringify({ pid: 999992, token: 'eacces-reclaim', createdAt: Date.now() - 60000 })
+        );
+        fs.utimesSync(reclaimPath, oldDate, oldDate);
+        const eaccesReclaimRec = harness.recoverInFlight();
+        assert.equal(eaccesReclaimRec.ok, true);
+        assert.equal(eaccesReclaimRec.data.skipped_active_lock, true);
+        assert.equal(fs.existsSync(reclaimPath), true, 'reclaim guard must survive EACCES read');
+      } finally {
+        fs.readFileSync = origReadFileSync;
+        fs.rmSync(reclaimPath, { force: true });
+        fs.rmSync(lockPath, { force: true });
+      }
+
+      // --- R04 #4 [P1]: SQL prose collision, PG #>/#>> preservation, and --note1 no-space comments ---
+      const gh = createGroundedHarnessEngine({ db, workspaceRoot: ws });
+      gh.startSession({ session_id: 'r04-sql-prose', goal: 'Search tickets', model: 'gemini-4-argon' });
+      for (const noun of ['ticket', 'issue', 'item', 'order', 'case', 'bug', 'pr']) {
+        const a1 = gh.interceptToolCall({
+          session_id: 'r04-sql-prose',
+          step: 1,
+          tool_name: 'search_records',
+          args: { query: `Select account, email from ${noun} #1` }
+        });
+        gh.recordToolOutcome({ session_id: 'r04-sql-prose', event_id: a1.data.event_id, ok: true });
+        const a2 = gh.interceptToolCall({
+          session_id: 'r04-sql-prose',
+          step: 2,
+          tool_name: 'search_records',
+          args: { query: `Select account, email from ${noun} #2` }
+        });
+        assert.equal(a2.data.decision, 'ALLOW', `prose collision for noun=${noun}`);
+      }
+
+      // PostgreSQL #> / #>> operators preserved (not stripped as comments)
+      assert.notEqual(
+        normalizeCodeSnippetForHash("SELECT payload #> '{a,b}' FROM docs", 'sql'),
+        normalizeCodeSnippetForHash("SELECT payload #>> '{a,b}' FROM docs", 'sql')
+      );
+      assert.notEqual(
+        normalizeCodeSnippetForHash('Select account, email from ticket #1', 'sql'),
+        normalizeCodeSnippetForHash('Select account, email from ticket #2', 'sql')
+      );
+      const pg1 = gh.interceptToolCall({
+        session_id: 'r04-sql-prose',
+        step: 3,
+        tool_name: 'run_sql',
+        args: { query: "SELECT payload #> '{a,b}' FROM docs" }
+      });
+      gh.recordToolOutcome({ session_id: 'r04-sql-prose', event_id: pg1.data.event_id, ok: true });
+      const pg2 = gh.interceptToolCall({
+        session_id: 'r04-sql-prose',
+        step: 4,
+        tool_name: 'run_sql',
+        args: { query: "SELECT payload #>> '{a,b}' FROM docs" }
+      });
+      assert.equal(pg2.data.decision, 'ALLOW');
+
+      // No-space --note1 vs --note2 and /*...*/ block comments normalize identically
+      assert.equal(
+        normalizeCodeSnippetForHash('SELECT id FROM users --note1'),
+        normalizeCodeSnippetForHash('SELECT id FROM users --note2')
+      );
+      assert.equal(
+        normalizeCodeSnippetForHash('SELECT id FROM users /*c1*/ WHERE a = 1', 'sql'),
+        normalizeCodeSnippetForHash('SELECT id FROM users /*c2*/ WHERE a = 1', 'sql')
+      );
+      assert.equal(
+        normalizeCodeSnippetForHash('SELECT id FROM users\n/* line 1\n line 2 */\nWHERE a = 1', 'sql'),
+        normalizeCodeSnippetForHash('SELECT id FROM users\nWHERE a = 1', 'sql')
+      );
+      assert.equal(
+        normalizeCodeSnippetForHash("SELECT id, email FROM users WHERE note = 'ticket #1' --note1", 'sql'),
+        normalizeCodeSnippetForHash("SELECT id, email FROM users WHERE note = 'ticket #1' --note2", 'sql')
+      );
+
+      // --- R04 #5 [P1]: Short-circuit ||, bare __ASSERT_MODULE__, and non-executing test flags ---
+      const shouldBeFalse = [
+        'node -e \'console.log("hi")\' || npm test',
+        'echo hi || node -e \'require("node:assert")(true)\'',
+        'node -e \'require("node:assert")(false)\' || true',
+        'node -e \'console.log("hi")\' && npm test || true',
+        'node -e \'typeof require("node:assert")\'',
+        'node -e \'require("node:assert")\'',
+        'node -e \'require("node:assert").toString()\'',
+        'node -e \'typeof require("node:assert").strictEqual\'',
+        'node -e \'console.log("ready")\' && npm test --help',
+        'node -e \'console.log("ready")\' && npm test -h',
+        'node -e \'console.log("ready")\' && npm test --version',
+        'node -e \'console.log("ready")\' && npm test -v',
+        'node -e \'console.log("ready")\' && npm test -V',
+        'node -e \'console.log("ready")\' && node --test --list-tests',
+        'node -e \'console.log("ready")\' && npm test -- --help'
+      ];
+      for (const cmd of shouldBeFalse) {
+        assert.equal(
+          hasInlineVerifyAssertionEvidence(cmd),
+          false,
+          `expected false for non-verifying command: ${cmd}`
+        );
+      }
+
+      const shouldBeTrue = [
+        'node -e \'require("node:assert")(true)\'',
+        'node -e \'require("node:assert").strictEqual(1, 1)\'',
+        'node -e \'require("node:assert").strict.strictEqual(1, 1)\'',
+        'node -e \'require("node:assert").ok(true)\'',
+        'node -e \'assert(true)\'',
+        'node -e \'expect(1).toBe(1)\'',
+        'node -e \'console.log("ready")\' && npm test'
+      ];
+      for (const cmd of shouldBeTrue) {
+        assert.equal(
+          hasInlineVerifyAssertionEvidence(cmd),
+          true,
+          `expected true for verifying command: ${cmd}`
+        );
+      }
+
+      // End-to-end grounded harness check for R04 #5
+      gh.startSession({ session_id: 'r04-verify-bypass', goal: 'Verify fix', model: 'gemini-4-argon' });
+      const dirtyEv = gh.interceptToolCall({
+        session_id: 'r04-verify-bypass',
+        step: 1,
+        tool_name: 'write_file',
+        is_mutating: true,
+        args: { path: 'src/x.js', content: 'export const x = 1;\n' }
+      });
+      gh.recordToolOutcome({
+        session_id: 'r04-verify-bypass',
+        event_id: dirtyEv.data.event_id,
+        ok: true,
+        pending_diffs_delta: 1
+      });
+      for (const cmd of [
+        'node -e \'console.log("hi")\' || npm test',
+        'node -e \'require("node:assert")(false)\' || true',
+        'node -e \'typeof require("node:assert")\'',
+        'node -e \'console.log("ready")\' && npm test --help'
+      ]) {
+        const ev = gh.interceptToolCall({
+          session_id: 'r04-verify-bypass',
+          step: 2,
+          tool_name: 'run_command',
+          args: { command: cmd }
+        });
+        const out = gh.recordToolOutcome({
+          session_id: 'r04-verify-bypass',
+          event_id: ev.data.event_id,
+          ok: true
+        });
+        assert.equal(out.data.latest_verification_passed, 0, `false verification credit for: ${cmd}`);
+        assert.equal(out.data.pending_diffs_count, 1);
+      }
+    } finally {
+      db.close();
+      fs.rmSync(ws, { recursive: true, force: true });
+    }
+  });
 });

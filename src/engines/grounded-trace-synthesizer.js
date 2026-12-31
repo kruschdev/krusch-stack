@@ -249,7 +249,16 @@ export const DEFAULT_EVOLVED_HARNESS_RULES = Object.freeze([
 ]);
 
 const INLINE_JS_ASSERTION_EVIDENCE_RE =
-  /(?:__ASSERT_MODULE__|\b(?:assert|expect|console\.assert)\s*(?:\(|\.)|\b(?:strictEqual|deepStrictEqual|deepEqual|test\s*\())/;
+  /(?:__ASSERT_MODULE__\s*\)\s*(?:\(|(?:\.\s*(?:strict|default))*\s*\.\s*(?:ok|equal|notEqual|strictEqual|notStrictEqual|deepEqual|notDeepEqual|deepStrictEqual|notDeepStrictEqual|throws|doesNotThrow|rejects|doesNotReject|fail|match|doesNotMatch|ifError|partialDeepStrictEqual|test|strict|default)\s*\()|\b(?:assert|expect|console\.assert)\s*(?:\(|\.)|\b(?:strictEqual|deepStrictEqual|deepEqual|test)\s*\()/;
+
+const NON_EXEC_TEST_FLAGS = new Set([
+  '--help',
+  '-h',
+  '--version',
+  '-v',
+  '-V',
+  '--list-tests'
+]);
 
 const INLINE_PY_ASSERTION_EVIDENCE_RE =
   /\b(?:assert\b|sys\.exit\b|raise\s+|unittest\b|pytest\b)/;
@@ -263,6 +272,7 @@ function splitShellSegments(commandText = '') {
   const raw = String(commandText ?? '');
   const segments = [];
   let current = '';
+  let prevOp = null;
   let quote = null;
   for (let i = 0; i < raw.length; i += 1) {
     const ch = raw[i];
@@ -293,22 +303,25 @@ function splitShellSegments(commandText = '') {
       continue;
     }
     if ((ch === '&' && next === '&') || (ch === '|' && next === '|')) {
+      const op = ch + next;
       const trimmed = current.trim();
-      if (trimmed) segments.push(trimmed);
+      if (trimmed) segments.push({ text: trimmed, prevOp, nextOp: op });
       current = '';
+      prevOp = op;
       i += 1;
       continue;
     }
     if (ch === ';' || ch === '|') {
       const trimmed = current.trim();
-      if (trimmed) segments.push(trimmed);
+      if (trimmed) segments.push({ text: trimmed, prevOp, nextOp: ch });
       current = '';
+      prevOp = ch;
       continue;
     }
     current += ch;
   }
   const trimmed = current.trim();
-  if (trimmed) segments.push(trimmed);
+  if (trimmed) segments.push({ text: trimmed, prevOp, nextOp: null });
   return segments;
 }
 
@@ -388,6 +401,9 @@ function stripLeadingEnvPrefix(tokens) {
 function isStandaloneTestSegment(rawTokens) {
   const tokens = stripLeadingEnvPrefix(rawTokens);
   if (tokens.length === 0) return false;
+  if (tokens.slice(1).some((t) => NON_EXEC_TEST_FLAGS.has(t))) {
+    return false;
+  }
   const bin = path.basename(tokens[0]).toLowerCase();
   if (['pytest', 'py.test', 'tox', 'runtests', 'jest', 'vitest'].includes(bin)) {
     return true;
@@ -534,7 +550,7 @@ export function stripInlineScriptStringLiterals(commandText = '') {
   const raw = String(commandText ?? '');
   const segments = splitShellSegments(raw);
   for (const seg of segments) {
-    const tokens = tokenizeShellSegment(seg);
+    const tokens = tokenizeShellSegment(seg.text);
     const info = extractInlineScriptInfo(tokens);
     if (info) {
       return stripScriptStringLiterals(info.script, info.lang === 'python');
@@ -555,14 +571,19 @@ export function hasInlineVerifyAssertionEvidence(commandText = '') {
   const segments = splitShellSegments(raw);
   let sawInlineScript = false;
   for (const seg of segments) {
-    const tokens = tokenizeShellSegment(seg);
+    const tokens = tokenizeShellSegment(seg.text);
     if (tokens.length === 0) continue;
-    if (isStandaloneTestSegment(tokens)) {
-      return true;
-    }
     const inlineInfo = extractInlineScriptInfo(tokens);
     if (inlineInfo) {
       sawInlineScript = true;
+    }
+    if (seg.prevOp === '||' || seg.nextOp === '||') {
+      continue;
+    }
+    if (isStandaloneTestSegment(tokens)) {
+      return true;
+    }
+    if (inlineInfo) {
       const stripped = stripScriptStringLiterals(inlineInfo.script, inlineInfo.lang === 'python');
       const re =
         inlineInfo.lang === 'python'

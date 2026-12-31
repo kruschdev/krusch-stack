@@ -156,6 +156,11 @@ const CODE_LIKE_KEY_RE =
 const SQL_STRONG_CLAUSE_RE =
   /\b(?:WHERE|INNER\s+JOIN|LEFT\s+JOIN|RIGHT\s+JOIN|FULL\s+JOIN|CROSS\s+JOIN|JOIN|GROUP\s+BY|ORDER\s+BY|HAVING|LIMIT|OFFSET|UNION|INTERSECT|EXCEPT)\b/i;
 
+const TICKET_REF_PROSE_RE = /\b(?:ticket|issue|item|order|case|bug|pr)\s*#\d+\b/i;
+
+const SQL_DEFINITIVE_CLAUSE_RE =
+  /(?:\bWHERE\s+["'`\[]?[a-zA-Z_][\w."'`\[\]]*\s*(?:=|!=|<>|<|>|\bIN\b|\bIS\b|\bLIKE\b|\bILIKE\b|\bBETWEEN\b)|\b(?:INNER\s+JOIN|LEFT\s+JOIN|RIGHT\s+JOIN|FULL\s+JOIN|CROSS\s+JOIN|JOIN|GROUP\s+BY|ORDER\s+BY|HAVING|LIMIT\s+\d+|OFFSET\s+\d+|UNION|INTERSECT|EXCEPT)\b|;\s*$)/i;
+
 function isLikelySqlQuery(value) {
   const raw = String(value ?? '').trim();
   if (!raw) return false;
@@ -185,6 +190,15 @@ function isLikelySqlQuery(value) {
   const fromTail = selectMatch[2].trim();
   if (!selectList || !fromTail) return false;
 
+  const hasStrongSqlFrom =
+    /^(?:["'`\[][a-zA-Z_][\w.-]*["'`\]]|[a-zA-Z_][\w]*\.[a-zA-Z_][\w]*)/.test(fromTail);
+  const hasQuotedSelectIdent = /[`"]/.test(selectList);
+  const hasStrongSql =
+    SQL_DEFINITIVE_CLAUSE_RE.test(raw) || hasStrongSqlFrom || hasQuotedSelectIdent;
+
+  // Reject ticket-reference prose (e.g., "Select account, email from ticket #1") lacking strong SQL clauses.
+  if (TICKET_REF_PROSE_RE.test(raw) && !hasStrongSql) return false;
+
   // Strong SQL syntax indicators (reject plain prose like "Select account from ticket #1").
   if (selectList === '*' || /^\*(?:\s|$)|^(?:DISTINCT|ALL)\s+\*/i.test(selectList)) return true;
   if (selectList.includes(',')) return true;
@@ -196,15 +210,13 @@ function isLikelySqlQuery(value) {
   if (/\s+AS\s+["'`\[]?[a-zA-Z_][\w]*["'`\]]?/i.test(selectList)) return true;
   if (SQL_STRONG_CLAUSE_RE.test(fromTail)) return true;
   if (/;\s*$/.test(fromTail)) return true;
-  if (
-    /^(?:["'`\[][a-zA-Z_][\w.-]*["'`\]]|[a-zA-Z_][\w]*\.[a-zA-Z_][\w]*)/.test(fromTail)
-  ) {
+  if (hasStrongSqlFrom) {
     return true;
   }
-  if (/[`"]/.test(selectList) || /\b[a-zA-Z_][\w]*\.[a-zA-Z_][\w]*\b/.test(selectList)) {
+  if (hasQuotedSelectIdent || /\b[a-zA-Z_][\w]*\.[a-zA-Z_][\w]*\b/.test(selectList)) {
     return true;
   }
-  if (/\s--(?:\s|$)|\/\*[\s\S]*?\*\//.test(raw)) return true;
+  if (/\s--\S|\s--(?:\s|$)|\/\*[\s\S]*?\*\//.test(raw)) return true;
   return false;
 }
 
@@ -434,6 +446,7 @@ export function normalizeCodeSnippetForHash(source = '', keyHint = '') {
   const lines = raw.replace(/\r\n/g, '\n').split('\n');
   const cleanedLines = [];
 
+  let inBlockComment = false;
   for (const line of lines) {
     let out = '';
     let inSingle = false;
@@ -443,6 +456,18 @@ export function normalizeCodeSnippetForHash(source = '', keyHint = '') {
     for (let i = 0; i < line.length; i += 1) {
       const ch = line[i];
       const next = line[i + 1] || '';
+
+      if (inBlockComment) {
+        if (ch === '*' && next === '/') {
+          inBlockComment = false;
+          i += 1;
+          const after = line[i + 1] || '';
+          if (out.length > 0 && !/\s$/.test(out) && after && !/\s/.test(after)) {
+            out += ' ';
+          }
+        }
+        continue;
+      }
 
       if ((inSingle || inDouble || inBacktick) && ch === '\\') {
         out += ch + next;
@@ -469,7 +494,12 @@ export function normalizeCodeSnippetForHash(source = '', keyHint = '') {
         if (isSql && ch === '-' && next === '-') {
           break;
         }
-        if (!isJsLike && ch === '#') {
+        if (isSql && ch === '/' && next === '*') {
+          inBlockComment = true;
+          i += 1;
+          continue;
+        }
+        if (!isSql && !isJsLike && ch === '#') {
           break;
         }
         if (isJsLike && ch === '/' && next === '/') {

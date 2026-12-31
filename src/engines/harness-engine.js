@@ -258,13 +258,19 @@ function evaluateLockFile(lockPath) {
     }
     return { state: 'ERROR', ownerPid: null, stat: null, error: statErr };
   }
-  let owner = null;
+  let raw;
   try {
-    owner = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+    raw = fs.readFileSync(lockPath, 'utf8');
   } catch (readErr) {
     if (readErr?.code === 'ENOENT') {
       return { state: 'MISSING', ownerPid: null, stat: null };
     }
+    return { state: 'ERROR', ownerPid: null, stat, error: readErr };
+  }
+  let owner = null;
+  try {
+    owner = raw ? JSON.parse(raw) : null;
+  } catch {
     owner = null;
   }
   const ownerPid = Number(owner?.pid);
@@ -333,10 +339,113 @@ function acquireWorkspaceApplyLock(rootDir) {
       // Serialize stale-lock reclamation via exclusive .reclaim guard and re-verify PID/age/inode inside.
       if (attempt === 0) {
         let reclaimFd = null;
+        let deadReclaimPath = null;
+        let wroteReclaimMetadata = false;
         try {
-          reclaimFd = fs.openSync(reclaimLockPath, 'wx', 0o600);
-        } catch (reclaimErr) {
-          if (reclaimErr?.code === 'EEXIST') {
+          for (let reclaimAttempt = 0; reclaimAttempt < 2; reclaimAttempt += 1) {
+            try {
+              reclaimFd = fs.openSync(reclaimLockPath, 'wx', 0o600);
+              break;
+            } catch (reclaimErr) {
+              if (reclaimErr?.code !== 'EEXIST') {
+                return {
+                  acquired: false,
+                  reason: 'LOCK_IO_ERROR',
+                  error: reclaimErr.message,
+                  release: () => {}
+                };
+              }
+              if (reclaimAttempt > 0) {
+                return {
+                  acquired: false,
+                  reason: 'LOCK_HELD',
+                  ownerPid: check.ownerPid || null,
+                  release: () => {}
+                };
+              }
+              const reclaimCheck = evaluateLockFile(reclaimLockPath);
+              if (reclaimCheck.state === 'MISSING') {
+                continue;
+              }
+              if (reclaimCheck.state !== 'STALE' || !reclaimCheck.stat) {
+                return {
+                  acquired: false,
+                  reason: 'LOCK_HELD',
+                  ownerPid: reclaimCheck.ownerPid || check.ownerPid || null,
+                  release: () => {}
+                };
+              }
+              let currentReclaimStat;
+              try {
+                currentReclaimStat = fs.statSync(reclaimLockPath);
+              } catch (reStatErr) {
+                if (reStatErr?.code === 'ENOENT') {
+                  continue;
+                }
+                return {
+                  acquired: false,
+                  reason: 'LOCK_HELD',
+                  ownerPid: check.ownerPid || null,
+                  release: () => {}
+                };
+              }
+              if (
+                currentReclaimStat.ino !== reclaimCheck.stat.ino ||
+                currentReclaimStat.dev !== reclaimCheck.stat.dev
+              ) {
+                return {
+                  acquired: false,
+                  reason: 'LOCK_HELD',
+                  ownerPid: check.ownerPid || null,
+                  release: () => {}
+                };
+              }
+              const candidateDeadPath = path.join(
+                lockDir,
+                `.harness-apply.lock.reclaim.dead-${crypto.randomBytes(8).toString('hex')}`
+              );
+              try {
+                fs.renameSync(reclaimLockPath, candidateDeadPath);
+                deadReclaimPath = candidateDeadPath;
+              } catch (renameErr) {
+                if (renameErr?.code === 'ENOENT') {
+                  continue;
+                }
+                return {
+                  acquired: false,
+                  reason: 'LOCK_IO_ERROR',
+                  error: renameErr.message,
+                  release: () => {}
+                };
+              }
+              let movedStat = null;
+              try {
+                movedStat = fs.statSync(candidateDeadPath);
+              } catch {
+                movedStat = null;
+              }
+              if (
+                movedStat &&
+                (movedStat.ino !== reclaimCheck.stat.ino ||
+                  movedStat.dev !== reclaimCheck.stat.dev)
+              ) {
+                try {
+                  fs.linkSync(candidateDeadPath, reclaimLockPath);
+                  fs.unlinkSync(candidateDeadPath);
+                  deadReclaimPath = null;
+                } catch {
+                  /* restore best effort; do not treat as acquired */
+                }
+                return {
+                  acquired: false,
+                  reason: 'LOCK_HELD',
+                  ownerPid: check.ownerPid || null,
+                  release: () => {}
+                };
+              }
+            }
+          }
+          if (reclaimFd === null) {
             return {
               acquired: false,
               reason: 'LOCK_HELD',
@@ -344,14 +453,6 @@ function acquireWorkspaceApplyLock(rootDir) {
               release: () => {}
             };
           }
-          return {
-            acquired: false,
-            reason: 'LOCK_IO_ERROR',
-            error: reclaimErr.message,
-            release: () => {}
-          };
-        }
-        try {
           try {
             writeAllSync(
               reclaimFd,
@@ -361,6 +462,7 @@ function acquireWorkspaceApplyLock(rootDir) {
               ),
               fs
             );
+            wroteReclaimMetadata = true;
           } catch {
             /* best-effort diagnostic metadata inside reclaim guard */
           }
@@ -404,15 +506,31 @@ function acquireWorkspaceApplyLock(rootDir) {
             }
           }
         } finally {
-          try {
-            fs.closeSync(reclaimFd);
-          } catch {
-            /* ignore reclaim guard close error */
+          if (reclaimFd !== null) {
+            try {
+              fs.closeSync(reclaimFd);
+            } catch {
+              /* ignore reclaim guard close error */
+            }
+            try {
+              if (!wroteReclaimMetadata) {
+                fs.unlinkSync(reclaimLockPath);
+              } else {
+                const currentReclaim = JSON.parse(fs.readFileSync(reclaimLockPath, 'utf8'));
+                if (currentReclaim?.token === token) {
+                  fs.unlinkSync(reclaimLockPath);
+                }
+              }
+            } catch {
+              /* ignore reclaim guard unlink error */
+            }
           }
-          try {
-            fs.unlinkSync(reclaimLockPath);
-          } catch {
-            /* ignore reclaim guard unlink error */
+          if (deadReclaimPath) {
+            try {
+              fs.unlinkSync(deadReclaimPath);
+            } catch {
+              /* ignore dead reclaim guard unlink error */
+            }
           }
         }
         continue;
@@ -1155,16 +1273,37 @@ export function createHarnessEngine({
             continue;
           }
 
+          const lstatFn =
+            typeof fsImpl?.lstatSync === 'function' ? fsImpl.lstatSync.bind(fsImpl) : fs.lstatSync;
           const inspected = [];
           for (const entry of contentEntries) {
             const targetRel = entry.file_path || entry.rel_path;
             const { absPath, relPath } = resolveSafeWorkspacePath(rootDir, targetRel, fsImpl);
-            cleanTransactionTempFiles(absPath, entry, fsImpl);
+            const recordedTempName =
+              typeof entry?.temp_name === 'string' ? entry.temp_name.trim() : '';
+            const baseName = path.basename(absPath);
+            const strictTempRe = new RegExp(
+              `^\\.${escapeRegexLiteral(baseName)}\\.krusch-tmp-\\d+-[0-9a-f]{12}$`
+            );
+            let tempStillExists = false;
+            if (recordedTempName && strictTempRe.test(recordedTempName)) {
+              const recordedTempPath = path.join(path.dirname(absPath), recordedTempName);
+              try {
+                lstatFn(recordedTempPath);
+                tempStillExists = true;
+              } catch (tempStatErr) {
+                if (tempStatErr?.code !== 'ENOENT') {
+                  throw tempStatErr;
+                }
+              }
+            }
 
             const { exists: diskExists, buffer: diskBuf } = readBufferIfExists(absPath, fsImpl);
             const diskHash = diskExists ? sha256Bytes(diskBuf) : null;
 
-            const isRenamed = Boolean(diskExists && diskHash === entry.staged_sha256);
+            const isRenamed = Boolean(
+              !tempStillExists && diskExists && diskHash === entry.staged_sha256
+            );
             const isUntouched = Boolean(
               (!diskExists && !entry.existed_before) ||
                 (diskExists && entry.existed_before && diskHash === entry.base_sha256)
@@ -1175,6 +1314,7 @@ export function createHarnessEngine({
               ...entry,
               absPath,
               relPath,
+              tempStillExists,
               diskExists,
               diskHash,
               isRenamed,
@@ -1182,6 +1322,12 @@ export function createHarnessEngine({
               isDrift
             });
           }
+
+          const cleanupTempFilesForItems = (items) => {
+            for (const item of items) {
+              cleanTransactionTempFiles(item.absPath, item, fsImpl);
+            }
+          };
 
           const anyDrift = inspected.some((item) => item.isDrift);
           const anyRenamed = inspected.some((item) => item.isRenamed);
@@ -1227,6 +1373,7 @@ export function createHarnessEngine({
                   updated_at = datetime('now')
               WHERE task_id = ?
             `).run(conflictMsg, journalRow.task_id);
+            cleanupTempFilesForItems(inspected.filter((item) => !item.isDrift));
             pendingErrors.push({
               task_id: journalRow.task_id,
               error: conflictMsg,
@@ -1278,6 +1425,7 @@ export function createHarnessEngine({
                   WHERE task_id = ?
                 `).run(journalRow.task_id);
               });
+              cleanupTempFilesForItems(inspected);
               outcomes.push({
                 task_id: journalRow.task_id,
                 outcome: 'DRIFT_REJECTED',
@@ -1328,6 +1476,7 @@ export function createHarnessEngine({
               `).run(journalRow.task_id);
               return true;
             });
+            cleanupTempFilesForItems(inspected);
             outcomes.push({
               task_id: journalRow.task_id,
               outcome: promoted ? 'PROMOTED_APPLIED' : 'REVISION_MISMATCH_SKIPPED',
@@ -1343,6 +1492,7 @@ export function createHarnessEngine({
                   updated_at = datetime('now')
               WHERE task_id = ?
             `).run(journalRow.task_id);
+            cleanupTempFilesForItems(inspected);
             outcomes.push({
               task_id: journalRow.task_id,
               outcome: 'REVERTED_STAGED',
@@ -1384,6 +1534,7 @@ export function createHarnessEngine({
                   updated_at = datetime('now')
               WHERE task_id = ?
             `).run(revisionMismatch ? 'TASK_REVISION_MISMATCH_ROLLED_BACK' : null, journalRow.task_id);
+            cleanupTempFilesForItems(inspected);
             outcomes.push({
               task_id: journalRow.task_id,
               outcome: 'ROLLED_BACK_TO_STAGED',
