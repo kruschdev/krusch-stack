@@ -298,10 +298,56 @@ const VERSION_FLAG_V_RUNNERS = new Set([
   'vitest',
   'mocha',
   'cargo',
-  'go'
+  'go',
+  'rspec'
 ]);
 
-const VERBOSE_FLAG_V_RUNNERS = new Set(['pytest', 'py.test', 'rspec']);
+const VERBOSE_FLAG_V_RUNNERS = new Set(['pytest', 'py.test']);
+
+const NON_CALL_PRECEDING_KEYWORDS = new Set([
+  'function',
+  'async',
+  'get',
+  'set',
+  'class',
+  'new'
+]);
+
+function findMatchingCloseParen(src, openParenIdx) {
+  let depth = 0;
+  for (let i = openParenIdx; i < src.length; i += 1) {
+    if (src[i] === '(') depth += 1;
+    else if (src[i] === ')') {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function isPrecededByNonCallToken(src, identStartIdx) {
+  let i = identStartIdx - 1;
+  while (i >= 0 && /\s/.test(src[i])) i -= 1;
+  if (i < 0) return false;
+  if (src[i] === '.') return true;
+  if (/[A-Za-z0-9_$]/.test(src[i])) {
+    const end = i + 1;
+    while (i >= 0 && /[A-Za-z0-9_$]/.test(src[i])) i -= 1;
+    if (NON_CALL_PRECEDING_KEYWORDS.has(src.slice(i + 1, end))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isRealAssertCallMatch(src, identStartIdx, openParenIdx) {
+  if (isPrecededByNonCallToken(src, identStartIdx)) return false;
+  const closeIdx = findMatchingCloseParen(src, openParenIdx);
+  if (closeIdx === -1) return false;
+  let afterIdx = closeIdx + 1;
+  while (afterIdx < src.length && /\s/.test(src[afterIdx])) afterIdx += 1;
+  return src[afterIdx] !== '{';
+}
 
 function escapeRegexIdent(ident) {
   return String(ident || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -380,16 +426,25 @@ function hasAliasedAssertInvocation(stripped) {
   }
 
   for (const fnName of methodBindings) {
-    const callRe = new RegExp(`(?:^|[^\\w$.])${escapeRegexIdent(fnName)}\\s*\\(`);
-    if (callRe.test(src)) return true;
+    const callRe = new RegExp(`(?:^|[^\\w$.])(${escapeRegexIdent(fnName)})\\s*\\(`, 'g');
+    for (const m of src.matchAll(callRe)) {
+      const identStartIdx = m.index + m[0].indexOf(m[1]);
+      const openParenIdx = m.index + m[0].length - 1;
+      if (isRealAssertCallMatch(src, identStartIdx, openParenIdx)) return true;
+    }
   }
 
   for (const nsName of namespaceBindings) {
     const escaped = escapeRegexIdent(nsName);
     const callRe = new RegExp(
-      `(?:^|[^\\w$.])${escaped}\\s*(?:\\.\\s*(?:strict|default)\\s*)*(?:\\(|\\.\\s*(?:${ASSERT_CALL_METHOD_PATTERN})\\s*\\()`
+      `(?:^|[^\\w$.])(${escaped})\\s*(?:\\.\\s*(?:strict|default)\\s*)*(?:\\(|\\.\\s*(?:${ASSERT_CALL_METHOD_PATTERN})\\s*\\()`,
+      'g'
     );
-    if (callRe.test(src)) return true;
+    for (const m of src.matchAll(callRe)) {
+      const identStartIdx = m.index + m[0].indexOf(m[1]);
+      const openParenIdx = m.index + m[0].length - 1;
+      if (isRealAssertCallMatch(src, identStartIdx, openParenIdx)) return true;
+    }
   }
 
   return false;
@@ -400,11 +455,38 @@ function hasNonExecTestFlag(tokens) {
   const bin = path.basename(tokens[0]).toLowerCase();
   const a1 = (tokens[1] || '').toLowerCase();
   const a2 = (tokens[2] || '').toLowerCase();
-  const rest = tokens.slice(1);
-  if (rest.some((t) => GLOBAL_NON_EXEC_TEST_FLAGS.has(t))) {
+  const isNode = bin === 'node';
+  const isPython = bin === 'python' || bin === 'python3';
+  const isInline = extractInlineScriptInfo(tokens) !== null;
+
+  let hasGlobalFlag = false;
+  let hasDashV = false;
+  for (let i = 1; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    if (tok === '--' && isInline) {
+      break;
+    }
+    if (isNode && (tok === '-e' || tok === '--eval' || tok === '-p' || tok === '--print')) {
+      i += 1;
+      continue;
+    }
+    if (isPython && tok === '-c') {
+      i += 1;
+      continue;
+    }
+    if (GLOBAL_NON_EXEC_TEST_FLAGS.has(tok)) {
+      hasGlobalFlag = true;
+      break;
+    }
+    if (tok === '-v') {
+      hasDashV = true;
+    }
+  }
+
+  if (hasGlobalFlag) {
     return true;
   }
-  if (!rest.includes('-v')) {
+  if (!hasDashV) {
     return false;
   }
   if (VERBOSE_FLAG_V_RUNNERS.has(bin)) {
@@ -471,6 +553,12 @@ function splitShellSegments(commandText = '') {
       current = '';
       prevOp = op;
       i += 1;
+      while (
+        i + 1 < raw.length &&
+        (raw[i + 1] === ' ' || raw[i + 1] === '\t' || raw[i + 1] === '\n' || raw[i + 1] === '\r')
+      ) {
+        i += 1;
+      }
       continue;
     }
     if (ch === '&') {
@@ -488,6 +576,14 @@ function splitShellSegments(commandText = '') {
       if (trimmed) segments.push({ text: trimmed, prevOp, nextOp: ch });
       current = '';
       prevOp = ch;
+      if (ch === '|') {
+        while (
+          i + 1 < raw.length &&
+          (raw[i + 1] === ' ' || raw[i + 1] === '\t' || raw[i + 1] === '\n' || raw[i + 1] === '\r')
+        ) {
+          i += 1;
+        }
+      }
       continue;
     }
     current += ch;
@@ -731,7 +827,7 @@ export function stripInlineScriptStringLiterals(commandText = '') {
   return raw;
 }
 
-function updatePipefailState(tokens, currentState) {
+function updatePipefailState(tokens, currentState, allowEnable = true) {
   const stripped = stripLeadingEnvPrefix(tokens);
   if (stripped.length < 2 || stripped[0] !== 'set') return currentState;
   let state = currentState;
@@ -740,7 +836,7 @@ function updatePipefailState(tokens, currentState) {
     const next = stripped[i + 1] || '';
     if (tok === '--') break;
     if (/^-[a-zA-Z]*o$/.test(tok) && next === 'pipefail') {
-      state = true;
+      if (allowEnable) state = true;
       i += 1;
     } else if (/^\+[a-zA-Z]*o$/.test(tok) && next === 'pipefail') {
       state = false;
@@ -780,6 +876,20 @@ export function hasInlineVerifyAssertionEvidence(commandText = '') {
   let pipefailActive = false;
 
   for (const list of lists) {
+    const inBackgroundList = list[list.length - 1]?.nextOp === '&';
+    if (inBackgroundList) {
+      continue;
+    }
+
+    const inOrPipeline = new Array(list.length).fill(false);
+    for (let i = 0; i < list.length; i += 1) {
+      if (list[i].prevOp === '||') {
+        inOrPipeline[i] = true;
+      } else if (list[i].prevOp === '|' && i > 0 && inOrPipeline[i - 1]) {
+        inOrPipeline[i] = true;
+      }
+    }
+
     const hasOr = list.map((s) => s.nextOp === '||');
     const downstreamOr = new Array(list.length).fill(false);
     let seenOrAhead = false;
@@ -793,20 +903,27 @@ export function hasInlineVerifyAssertionEvidence(commandText = '') {
       const tokens = tokenizeShellSegment(seg.text);
       if (tokens.length === 0) continue;
 
-      if (seg.prevOp !== '||' && !downstreamOr[i] && seg.nextOp !== '|' && seg.prevOp !== '|') {
-        pipefailActive = updatePipefailState(tokens, pipefailActive);
+      const inConditionalOr = seg.prevOp === '||' || inOrPipeline[i] || downstreamOr[i];
+      const inPipeline = seg.prevOp === '|' || seg.nextOp === '|';
+      if (!inPipeline) {
+        const allowEnable = !inConditionalOr && seg.prevOp !== '&&';
+        pipefailActive = updatePipefailState(tokens, pipefailActive, allowEnable);
       }
 
-      if (seg.prevOp === '||' || downstreamOr[i]) {
+      if (inConditionalOr) {
         continue;
       }
       if (seg.nextOp === '|' && !pipefailActive) {
         continue;
       }
-      if (isStandaloneTestSegment(tokens)) {
+      const execTokens = stripLeadingEnvPrefix(tokens);
+      if (execTokens.length === 0 || hasNonExecTestFlag(execTokens)) {
+        continue;
+      }
+      if (isStandaloneTestSegment(execTokens)) {
         return true;
       }
-      const inlineInfo = extractInlineScriptInfo(tokens);
+      const inlineInfo = extractInlineScriptInfo(execTokens);
       if (inlineInfo) {
         const isPy = inlineInfo.lang === 'python';
         const stripped = stripScriptStringLiterals(inlineInfo.script, isPy);

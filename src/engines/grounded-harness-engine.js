@@ -163,14 +163,23 @@ const SQL_DEFINITIVE_CLAUSE_RE =
 
 function matchDollarQuoteTag(str, pos) {
   if (str[pos] !== '$') return null;
+  if (pos > 0 && /[A-Za-z0-9_$]/.test(str[pos - 1])) return null;
   const match = /^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/.exec(str.slice(pos));
   return match ? match[0] : null;
+}
+
+function isSqlEscapeStringQuote(str, pos) {
+  if (pos < 1 || str[pos] !== "'") return false;
+  const prev = str[pos - 1];
+  if (prev !== 'E' && prev !== 'e') return false;
+  return pos === 1 || !/[A-Za-z0-9_$]/.test(str[pos - 2]);
 }
 
 function stripSqlCommentsAndLiterals(raw) {
   const src = String(raw ?? '');
   let out = '';
   let inSingle = false;
+  let inSqlEscapeString = false;
   let inLineComment = false;
   let inBlockComment = false;
   let dollarQuoteTag = null;
@@ -203,12 +212,17 @@ function stripSqlCommentsAndLiterals(raw) {
       continue;
     }
     if (inSingle) {
+      if (inSqlEscapeString && ch === '\\' && i + 1 < src.length) {
+        i += 1;
+        continue;
+      }
       if (ch === "'" && next === "'") {
         i += 1;
         continue;
       }
       if (ch === "'") {
         inSingle = false;
+        inSqlEscapeString = false;
         out += ' ';
       }
       continue;
@@ -227,6 +241,7 @@ function stripSqlCommentsAndLiterals(raw) {
     }
     if (ch === "'") {
       inSingle = true;
+      inSqlEscapeString = isSqlEscapeStringQuote(src, i);
       out += ' ';
       continue;
     }
@@ -531,12 +546,15 @@ export function normalizeCodeSnippetForHash(source = '', keyHint = '') {
 
   let inBlockComment = false;
   let inSingle = false;
+  let inSqlEscapeString = false;
   let dollarQuoteTag = null;
   for (const line of lines) {
     let out = '';
     if (!isSql) {
       inSingle = false;
+      inSqlEscapeString = false;
     }
+    const inLitAtStart = isSql && (inSingle || dollarQuoteTag !== null);
     let inDouble = false;
     let inBacktick = false;
 
@@ -568,6 +586,11 @@ export function normalizeCodeSnippetForHash(source = '', keyHint = '') {
       }
 
       if (isSql && inSingle) {
+        if (inSqlEscapeString && ch === '\\' && i + 1 < line.length) {
+          out += ch + next;
+          i += 1;
+          continue;
+        }
         if (ch === "'" && next === "'") {
           out += "''";
           i += 1;
@@ -575,6 +598,7 @@ export function normalizeCodeSnippetForHash(source = '', keyHint = '') {
         }
         if (ch === "'") {
           inSingle = false;
+          inSqlEscapeString = false;
         }
         out += ch;
         continue;
@@ -587,6 +611,11 @@ export function normalizeCodeSnippetForHash(source = '', keyHint = '') {
       }
       if (!inDouble && !inBacktick && ch === "'") {
         inSingle = !inSingle;
+        if (isSql && inSingle && isSqlEscapeStringQuote(line, i)) {
+          inSqlEscapeString = true;
+        } else {
+          inSqlEscapeString = false;
+        }
         out += ch;
         continue;
       }
@@ -629,9 +658,16 @@ export function normalizeCodeSnippetForHash(source = '', keyHint = '') {
       out += ch;
     }
 
-    const trimmedRight = out.replace(/[ \t]+$/g, '');
-    if (trimmedRight.trim().length > 0) {
-      cleanedLines.push(trimmedRight);
+    const inLitAtEnd = isSql && (inSingle || dollarQuoteTag !== null);
+    if (inLitAtEnd) {
+      cleanedLines.push(out);
+    } else if (inLitAtStart) {
+      cleanedLines.push(out.replace(/[ \t]+$/g, ''));
+    } else {
+      const trimmedRight = out.replace(/[ \t]+$/g, '');
+      if (trimmedRight.trim().length > 0) {
+        cleanedLines.push(trimmedRight);
+      }
     }
   }
 

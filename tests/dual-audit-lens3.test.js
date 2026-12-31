@@ -2803,6 +2803,9 @@ describe('Dual-Audit Lens 3 Remediation (40 P0/P1 Findings)', () => {
         'yarn test -v',
         'deno test -v',
         'npx jest -v',
+        'rspec -v',
+        'npx rspec -v',
+        'bunx rspec -v',
         // Astra #8: bare/uninvoked/non-assert bindings rejected
         'import a from \'node:assert\';',
         'import { ok } from \'node:assert\';',
@@ -2841,7 +2844,6 @@ describe('Dual-Audit Lens 3 Remediation (40 P0/P1 Findings)', () => {
         'go test -v',
         'go test -v ./...',
         'cargo test -v',
-        'rspec -v',
         'npx pytest -v',
         // Astra #8: aliased node:assert / assert bindings invoked
         'node -e \'const { ok, strictEqual: eq } = require("node:assert"); ok(true);\'',
@@ -2860,6 +2862,283 @@ describe('Dual-Audit Lens 3 Remediation (40 P0/P1 Findings)', () => {
           hasInlineVerifyAssertionEvidence(cmd),
           true,
           `R05 expected true for: ${cmd}`
+        );
+      }
+    } finally {
+      db.close();
+      fs.rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  test('R06 P1 Remediation (Astra #1-#9 & Carbon #1-#4): unified lock mutex + inode-verified writeErr cleanup, PG E-strings/dollar boundary/blank lines, rspec -v, shell continuations/background/pipefail/inline flags/method defs', () => {
+    const ws = makeTempDir('krusch-r06-p1-');
+    const db = makeDb();
+    try {
+      const harness = createHarnessEngine({ db, workspaceRoot: ws });
+      const lockDir = path.join(ws, '.krusch-stack');
+      const lockPath = path.join(lockDir, '.harness-apply.lock');
+      const mutexPath = path.join(lockDir, '.harness-apply-reclaim.sqlite');
+      fs.mkdirSync(lockDir, { recursive: true });
+
+      // --- Astra #1 [P1]: Initial lock creation serialized under BEGIN EXCLUSIVE + inode-checked writeErr cleanup ---
+      const task1 = harness.run({
+        goal: 'Initial lock serialized by kernel mutex',
+        edits: [{ file_path: 'r06_mutex.txt', content: 'ok\n' }]
+      });
+      const holderDb = new DatabaseSync(mutexPath);
+      try {
+        holderDb.exec('BEGIN EXCLUSIVE');
+        const blockedInit = harness.applyDiff({ task_id: task1.data.task_id });
+        assert.equal(blockedInit.ok, false);
+        assert.equal(blockedInit.data.lock_reason, 'LOCK_HELD');
+        assert.equal(
+          fs.existsSync(lockPath),
+          false,
+          'initial .harness-apply.lock must not be created while BEGIN EXCLUSIVE mutex is held'
+        );
+      } finally {
+        try {
+          holderDb.exec('ROLLBACK');
+        } catch {
+          /* ignore */
+        }
+        holderDb.close();
+      }
+
+      // writeErr cleanup MUST NOT unlink a successor lock whose ino/dev no longer matches fd
+      const origWriteSync = fs.writeSync;
+      let swapped = false;
+      fs.writeSync = function patchedWriteSync(fd, ...args) {
+        if (!swapped) {
+          try {
+            const fdStat = fs.fstatSync(fd);
+            const pathStat = fs.statSync(lockPath);
+            if (fdStat.ino === pathStat.ino && fdStat.dev === pathStat.dev) {
+              swapped = true;
+              const tmpSuccessor = `${lockPath}.successor`;
+              fs.writeFileSync(
+                tmpSuccessor,
+                JSON.stringify({ pid: process.pid, token: 'successor', createdAt: Date.now() }) + '\n',
+                'utf8'
+              );
+              fs.renameSync(tmpSuccessor, lockPath);
+              const err = new Error('simulated EIO during lock metadata write');
+              err.code = 'EIO';
+              throw err;
+            }
+          } catch (innerErr) {
+            if (innerErr?.code === 'EIO') throw innerErr;
+          }
+        }
+        return origWriteSync.call(this, fd, ...args);
+      };
+      let failedInit;
+      try {
+        failedInit = harness.applyDiff({ task_id: task1.data.task_id });
+      } finally {
+        fs.writeSync = origWriteSync;
+      }
+      assert.equal(swapped, true);
+      assert.equal(failedInit.ok, false);
+      assert.equal(failedInit.data.lock_reason, 'LOCK_IO_ERROR');
+      assert.equal(
+        fs.existsSync(lockPath),
+        true,
+        'failed initializer must not unlink successor lock with different inode'
+      );
+      assert.equal(JSON.parse(fs.readFileSync(lockPath, 'utf8')).token, 'successor');
+      fs.unlinkSync(lockPath);
+
+      // writeErr cleanup DOES unlink lockPath when ino/dev matches fd
+      const origWriteSync2 = fs.writeSync;
+      let failedOwn = false;
+      fs.writeSync = function patchedWriteSyncOwn(fd, ...args) {
+        if (!failedOwn) {
+          try {
+            const fdStat = fs.fstatSync(fd);
+            const pathStat = fs.statSync(lockPath);
+            if (fdStat.ino === pathStat.ino && fdStat.dev === pathStat.dev) {
+              failedOwn = true;
+              const err = new Error('simulated EIO on owned lock');
+              err.code = 'EIO';
+              throw err;
+            }
+          } catch (innerErr) {
+            if (innerErr?.code === 'EIO') throw innerErr;
+          }
+        }
+        return origWriteSync2.call(this, fd, ...args);
+      };
+      let failedOwnInit;
+      try {
+        failedOwnInit = harness.applyDiff({ task_id: task1.data.task_id });
+      } finally {
+        fs.writeSync = origWriteSync2;
+      }
+      assert.equal(failedOwn, true);
+      assert.equal(failedOwnInit.ok, false);
+      assert.equal(
+        fs.existsSync(lockPath),
+        false,
+        'failed initializer must unlink its own lock when inode/dev match'
+      );
+
+      // --- Astra #2 / Carbon #4 [P1]: PG E'...' escape strings remain distinct ---
+      assert.notEqual(
+        normalizeCodeSnippetForHash("UPDATE docs SET note = E'it\\'s -- red'", 'sql'),
+        normalizeCodeSnippetForHash("UPDATE docs SET note = E'it\\'s -- blue'", 'sql')
+      );
+      assert.notEqual(
+        normalizeCodeSnippetForHash("SELECT E'it\\'s /*1*/' FROM docs", 'sql'),
+        normalizeCodeSnippetForHash("SELECT E'it\\'s /*2*/' FROM docs", 'sql')
+      );
+      assert.notEqual(
+        normalizeCodeSnippetForHash("SELECT e'it\\'s -- red' FROM docs", 'sql'),
+        normalizeCodeSnippetForHash("SELECT e'it\\'s -- blue' FROM docs", 'sql')
+      );
+      assert.notEqual(
+        normalizeCodeSnippetForHash("SELECT E'it''s -- red' FROM docs", 'sql'),
+        normalizeCodeSnippetForHash("SELECT E'it''s -- blue' FROM docs", 'sql')
+      );
+      assert.equal(
+        normalizeCodeSnippetForHash("SELECT E'slash\\\\' -- ticket #1", 'sql'),
+        normalizeCodeSnippetForHash("SELECT E'slash\\\\' -- ticket #2", 'sql')
+      );
+
+      // Verify end-to-end grounded intercept does NOT falsely duplicate-block distinct E'...' queries
+      const grounded = createGroundedHarnessEngine({ db, workspaceRoot: ws });
+      grounded.startSession({
+        session_id: 'r06-sql-sess',
+        goal: 'test SQL E-string normalization',
+        model: 'gemini-4-argon'
+      });
+      const eRed = grounded.interceptToolCall({
+        session_id: 'r06-sql-sess',
+        step: 1,
+        tool_name: 'run_sql',
+        args: { query: "UPDATE docs SET note = E'it\\'s -- red'" }
+      });
+      assert.equal(eRed.data.decision, 'ALLOW');
+      grounded.recordToolOutcome({ session_id: 'r06-sql-sess', event_id: eRed.data.event_id, ok: true });
+      const eBlue = grounded.interceptToolCall({
+        session_id: 'r06-sql-sess',
+        step: 2,
+        tool_name: 'run_sql',
+        args: { query: "UPDATE docs SET note = E'it\\'s -- blue'" }
+      });
+      assert.equal(eBlue.data.decision, 'ALLOW');
+      grounded.recordToolOutcome({ session_id: 'r06-sql-sess', event_id: eBlue.data.event_id, ok: true });
+
+      // --- Astra #3 [P1]: Dollar-quote tag requires PG token boundary ---
+      assert.equal(
+        normalizeCodeSnippetForHash('UPDATE docs SET n=n+1 WHERE price$usd$ > 0 -- ticket #1', 'sql'),
+        normalizeCodeSnippetForHash('UPDATE docs SET n=n+1 WHERE price$usd$ > 0 -- ticket #2', 'sql')
+      );
+      assert.equal(
+        normalizeCodeSnippetForHash('SELECT col$tag$ FROM docs WHERE x = 1 /* ticket #1 */', 'sql'),
+        normalizeCodeSnippetForHash('SELECT col$tag$ FROM docs WHERE x = 1 /* ticket #2 */', 'sql')
+      );
+      const dq1 = grounded.interceptToolCall({
+        session_id: 'r06-sql-sess',
+        step: 3,
+        tool_name: 'run_sql',
+        args: { query: 'UPDATE docs SET n=n+1 WHERE price$usd$ > 0 -- ticket #1' }
+      });
+      assert.equal(dq1.data.decision, 'ALLOW');
+      grounded.recordToolOutcome({ session_id: 'r06-sql-sess', event_id: dq1.data.event_id, ok: true });
+      const dq2 = grounded.interceptToolCall({
+        session_id: 'r06-sql-sess',
+        step: 4,
+        tool_name: 'run_sql',
+        args: { query: 'UPDATE docs SET n=n+1 WHERE price$usd$ > 0 -- ticket #2' }
+      });
+      assert.equal(dq2.data.decision, 'BLOCK');
+      assert.equal(dq2.data.reason, 'BLOCK_DUPLICATE_WRITE');
+
+      // --- Astra #4 [P1]: Preserve blank lines and trailing whitespace inside active SQL literals ---
+      assert.notEqual(
+        normalizeCodeSnippetForHash("SELECT 'ticket #1\n\nx' AS note FROM docs", 'sql'),
+        normalizeCodeSnippetForHash("SELECT 'ticket #1\nx' AS note FROM docs", 'sql')
+      );
+      assert.notEqual(
+        normalizeCodeSnippetForHash("SELECT 'ticket #1   \nx' AS note FROM docs", 'sql'),
+        normalizeCodeSnippetForHash("SELECT 'ticket #1\nx' AS note FROM docs", 'sql')
+      );
+      assert.notEqual(
+        normalizeCodeSnippetForHash('SELECT $$ticket #1\n\nx$$ AS note FROM docs', 'sql'),
+        normalizeCodeSnippetForHash('SELECT $$ticket #1\nx$$ AS note FROM docs', 'sql')
+      );
+      assert.equal(
+        normalizeCodeSnippetForHash('SELECT 1   \n\n  FROM docs -- ticket #1', 'sql'),
+        normalizeCodeSnippetForHash('SELECT 1\n  FROM docs -- ticket #2', 'sql')
+      );
+
+      // --- Astra #5-#9 & Carbon #1-#3 [P1]: Shell verification credit edge cases ---
+      const r06False = [
+        // Carbon #1: rspec -v prints version
+        'rspec -v',
+        'npx rspec -v',
+        'bunx rspec -v',
+        // Astra #5: newline after || / | and || propagated across whole pipeline
+        "node -e '0' ||\npytest",
+        "node -e '0' ||\r\npytest",
+        "node -e '0' || printf x | pytest -v",
+        "node -e '0' || printf x | cat | pytest -v",
+        'printf x | pytest -v || true',
+        // Astra #6 / Carbon #2: backgrounded lists excluded from pipefail and credit
+        'npm test & echo done',
+        'pytest &',
+        "node -e '0' & npm test & true",
+        'a && npm test &',
+        'set -o pipefail & npm test | cat',
+        'node -e \'require("node:assert")(false)\' & true',
+        // Astra #7 / Carbon #3: conditional/pipelined set -o pipefail cannot enable; +o disables
+        "node -e '0'; false && set -o pipefail; pytest -v | cat",
+        'false && set -o pipefail; npm test | cat',
+        'test -f /nonexistent && set -o pipefail; npm test | cat',
+        'false || set -o pipefail; npm test | cat',
+        'set -o pipefail | cat; npm test | cat',
+        'set -o pipefail && set +o pipefail && npm test | cat',
+        // Astra #8: non-exec flags applied to inline scripts before --
+        'node -e \'const a = require("node:assert"); a(false)\' -v',
+        'node -e \'const a = require("node:assert"); a(false)\' --version',
+        'node -e \'const a = require("node:assert"); a(false)\' --help',
+        "python3 -c 'assert True' -V",
+        // Astra #9: method/function declarations and unrelated property accesses rejected
+        'node -e \'const {ok} = require("node:assert"); const o = {ok(){}}\'',
+        'node -e \'const {ok} = require("node:assert"); function ok() {}\'',
+        'node -e \'const {ok} = require("node:assert"); class C { async ok() {} }\'',
+        'node -e \'const {ok} = require("node:assert"); class C { get ok() { return 1; } }\'',
+        'node -e \'const {ok} = require("node:assert"); class C { set ok(v) {} }\'',
+        'node -e \'const {ok} = require("node:assert"); new ok()\'',
+        'node -e \'const a = require("node:assert"); obj.a.ok(1)\''
+      ];
+      for (const cmd of r06False) {
+        assert.equal(
+          hasInlineVerifyAssertionEvidence(cmd),
+          false,
+          `R06 expected false for: ${cmd}`
+        );
+      }
+
+      const r06True = [
+        // Astra #6: foreground segment after & still credited
+        'echo bg & npm test',
+        // Astra #7: unconditional set -o pipefail && pipeline still credited
+        'set -o pipefail && npm test | cat',
+        // Astra #8: flags inside payload or after -- for inline scripts still credited
+        'node -e \'assert("-v")\'',
+        "node -e 'assert(1)' -- -v",
+        'python3 -c \'assert "-V"\'',
+        "python3 -c 'assert True' -- -V",
+        // Astra #9: real call after method declaration still credited
+        'node -e \'const {ok} = require("node:assert"); const o = {ok(){}}; ok(1);\''
+      ];
+      for (const cmd of r06True) {
+        assert.equal(
+          hasInlineVerifyAssertionEvidence(cmd),
+          true,
+          `R06 expected true for: ${cmd}`
         );
       }
     } finally {

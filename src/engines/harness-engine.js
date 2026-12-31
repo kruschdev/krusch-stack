@@ -321,14 +321,16 @@ function acquireWorkspaceApplyLock(rootDir) {
     /* ignore if directory exists or cannot be created; openSync below reports real fault */
   }
 
-  const writeLockMetadataAndClose = (fd) => {
+  const unlinkLockIfOwnedByFd = (fd) => {
+    if (fd === null || fd === undefined) return;
     try {
-      const payload = Buffer.from(
-        JSON.stringify({ pid: process.pid, token, createdAt: Date.now() }) + '\n',
-        'utf8'
-      );
-      writeAllSync(fd, payload, fs);
-      fsyncDirectory(lockDir, fs);
+      const fdStat = fs.fstatSync(fd);
+      const pathStat = fs.statSync(lockPath);
+      if (fdStat.ino === pathStat.ino && fdStat.dev === pathStat.dev) {
+        fs.unlinkSync(lockPath);
+      }
+    } catch {
+      /* ignore cleanup error if already removed, replaced, or unstatable */
     } finally {
       try {
         fs.closeSync(fd);
@@ -338,51 +340,67 @@ function acquireWorkspaceApplyLock(rootDir) {
     }
   };
 
+  // Serialize BOTH initial .harness-apply.lock creation+metadata write AND stale reclamation
+  // under the same OS-kernel-backed SQLite BEGIN EXCLUSIVE mutex + in-process Set.
+  if (inProcessReclaimLocks.has(lockKey)) {
+    return {
+      acquired: false,
+      reason: 'LOCK_HELD',
+      ownerPid: null,
+      release: () => {}
+    };
+  }
+  inProcessReclaimLocks.add(lockKey);
+  let mutexDb = null;
+  let createdFd = null;
   let lockAcquired = false;
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    let acquiredFd = null;
+  try {
     try {
-      acquiredFd = fs.openSync(lockPath, 'wx', 0o600);
-    } catch (err) {
-      if (err?.code !== 'EEXIST') {
-        return {
-          acquired: false,
-          reason: 'LOCK_IO_ERROR',
-          error: err.message,
-          release: () => {}
-        };
-      }
-      const check = evaluateLockFile(lockPath);
-      if (check.state === 'MISSING' && attempt === 0) {
-        continue;
-      }
-      if (check.state === 'LIVE') {
-        // Never displace a live lock owner regardless of lockfile age.
-        return { acquired: false, reason: 'LOCK_HELD', ownerPid: check.ownerPid, release: () => {} };
-      }
-      if (check.state !== 'STALE') {
-        // Freshly-created empty/unparseable lockfile within grace window or stat error.
-        return { acquired: false, reason: 'LOCK_HELD', ownerPid: null, release: () => {} };
-      }
-      // Lock appears stale (dead PID or expired uninitialized lockfile).
-      // Serialize stale-lock reclamation via OS-kernel-backed SQLite BEGIN EXCLUSIVE mutex.
-      if (inProcessReclaimLocks.has(lockKey)) {
+      mutexDb = new DatabaseSync(reclaimMutexPath, { timeout: 0 });
+      mutexDb.exec('BEGIN EXCLUSIVE');
+    } catch (mutexErr) {
+      if (isSqliteBusyOrLockedError(mutexErr)) {
         return {
           acquired: false,
           reason: 'LOCK_HELD',
-          ownerPid: check.ownerPid || null,
+          ownerPid: null,
           release: () => {}
         };
       }
-      inProcessReclaimLocks.add(lockKey);
-      let mutexDb = null;
-      let reclaimFd = null;
-      try {
+      return {
+        acquired: false,
+        reason: 'LOCK_IO_ERROR',
+        error: mutexErr?.message || String(mutexErr),
+        release: () => {}
+      };
+    }
+
+    const check = evaluateLockFile(lockPath);
+    if (check.state === 'LIVE' || check.state === 'INITIALIZING' || check.state === 'ERROR') {
+      // Never displace a live, initializing, or unreadable lock owner regardless of age.
+      return {
+        acquired: false,
+        reason: 'LOCK_HELD',
+        ownerPid: check.ownerPid || null,
+        release: () => {}
+      };
+    }
+    if (check.state === 'STALE') {
+      // Evaluate any legacy .harness-apply.lock.reclaim file inside the kernel mutex.
+      const reclaimCheck = evaluateLockFile(reclaimLockPath);
+      if (reclaimCheck.state !== 'MISSING') {
+        if (reclaimCheck.state !== 'STALE') {
+          return {
+            acquired: false,
+            reason: 'LOCK_HELD',
+            ownerPid: reclaimCheck.ownerPid || check.ownerPid || null,
+            release: () => {}
+          };
+        }
         try {
-          mutexDb = new DatabaseSync(reclaimMutexPath, { timeout: 0 });
-          mutexDb.exec('BEGIN EXCLUSIVE');
-        } catch (mutexErr) {
-          if (isSqliteBusyOrLockedError(mutexErr)) {
+          fs.unlinkSync(reclaimLockPath);
+        } catch (unlinkReclaimErr) {
+          if (unlinkReclaimErr?.code !== 'ENOENT') {
             return {
               acquired: false,
               reason: 'LOCK_HELD',
@@ -390,45 +408,28 @@ function acquireWorkspaceApplyLock(rootDir) {
               release: () => {}
             };
           }
-          return {
-            acquired: false,
-            reason: 'LOCK_IO_ERROR',
-            error: mutexErr?.message || String(mutexErr),
-            release: () => {}
-          };
         }
+      }
 
-        // Evaluate any legacy .harness-apply.lock.reclaim file inside the kernel mutex.
-        const reclaimCheck = evaluateLockFile(reclaimLockPath);
-        if (reclaimCheck.state !== 'MISSING') {
-          if (reclaimCheck.state !== 'STALE') {
-            return {
-              acquired: false,
-              reason: 'LOCK_HELD',
-              ownerPid: reclaimCheck.ownerPid || check.ownerPid || null,
-              release: () => {}
-            };
-          }
-          try {
-            fs.unlinkSync(reclaimLockPath);
-          } catch (unlinkReclaimErr) {
-            if (unlinkReclaimErr?.code !== 'ENOENT') {
-              return {
-                acquired: false,
-                reason: 'LOCK_HELD',
-                ownerPid: check.ownerPid || null,
-                release: () => {}
-              };
-            }
-          }
-        }
-
-        const recheck = evaluateLockFile(lockPath);
+      const recheck = evaluateLockFile(lockPath);
+      if (
+        recheck.state === 'LIVE' ||
+        recheck.state === 'INITIALIZING' ||
+        recheck.state === 'ERROR'
+      ) {
+        return {
+          acquired: false,
+          reason: 'LOCK_HELD',
+          ownerPid: recheck.ownerPid || null,
+          release: () => {}
+        };
+      }
+      if (recheck.state === 'STALE') {
         if (
-          recheck.state === 'LIVE' ||
-          recheck.state === 'INITIALIZING' ||
-          recheck.state === 'ERROR'
+          recheck.stat.ino !== check.stat.ino ||
+          recheck.stat.dev !== check.stat.dev
         ) {
+          // Lockfile was already replaced between check and unlink (e.g. non-cooperative writer).
           return {
             acquired: false,
             reason: 'LOCK_HELD',
@@ -436,115 +437,86 @@ function acquireWorkspaceApplyLock(rootDir) {
             release: () => {}
           };
         }
-        if (recheck.state === 'STALE') {
-          if (
-            recheck.stat.ino !== check.stat.ino ||
-            recheck.stat.dev !== check.stat.dev
-          ) {
-            // Lockfile was already replaced between outer check and mutex acquisition.
+        try {
+          fs.unlinkSync(lockPath);
+        } catch (unlinkErr) {
+          if (unlinkErr?.code !== 'ENOENT') {
             return {
               acquired: false,
               reason: 'LOCK_HELD',
-              ownerPid: recheck.ownerPid || null,
+              ownerPid: check.ownerPid || null,
               release: () => {}
             };
           }
-          try {
-            fs.unlinkSync(lockPath);
-          } catch (unlinkErr) {
-            if (unlinkErr?.code !== 'ENOENT') {
-              return {
-                acquired: false,
-                reason: 'LOCK_HELD',
-                ownerPid: check.ownerPid || null,
-                release: () => {}
-              };
-            }
-          }
         }
-
-        // Immediately create and initialize the new lockfile while STILL holding the kernel mutex.
-        try {
-          reclaimFd = fs.openSync(lockPath, 'wx', 0o600);
-        } catch (openErr) {
-          if (openErr?.code === 'EEXIST') {
-            return {
-              acquired: false,
-              reason: 'LOCK_HELD',
-              ownerPid: null,
-              release: () => {}
-            };
-          }
-          return {
-            acquired: false,
-            reason: 'LOCK_IO_ERROR',
-            error: openErr.message,
-            release: () => {}
-          };
-        }
-
-        const fdToWrite = reclaimFd;
-        reclaimFd = null;
-        try {
-          writeLockMetadataAndClose(fdToWrite);
-        } catch (writeErr) {
-          try {
-            fs.unlinkSync(lockPath);
-          } catch {
-            /* ignore cleanup error after failed lock initialization */
-          }
-          return {
-            acquired: false,
-            reason: 'LOCK_IO_ERROR',
-            error: writeErr?.message || String(writeErr),
-            release: () => {}
-          };
-        }
-        lockAcquired = true;
-        break;
-      } finally {
-        if (reclaimFd !== null) {
-          try {
-            fs.closeSync(reclaimFd);
-          } catch {
-            /* ignore lock close error */
-          }
-        }
-        if (mutexDb) {
-          try {
-            mutexDb.exec('ROLLBACK');
-          } catch {
-            /* ignore rollback error if transaction already closed */
-          }
-          try {
-            mutexDb.close();
-          } catch {
-            /* ignore close error */
-          }
-        }
-        inProcessReclaimLocks.delete(lockKey);
       }
     }
 
-    if (acquiredFd !== null) {
-      try {
-        writeLockMetadataAndClose(acquiredFd);
-      } catch (writeErr) {
-        try {
-          fs.unlinkSync(lockPath);
-        } catch {
-          /* ignore cleanup error after failed lock initialization */
-        }
+    // Create and initialize the new lockfile while STILL holding the kernel mutex.
+    try {
+      createdFd = fs.openSync(lockPath, 'wx', 0o600);
+    } catch (openErr) {
+      if (openErr?.code === 'EEXIST') {
         return {
           acquired: false,
-          reason: 'LOCK_IO_ERROR',
-          error: writeErr?.message || String(writeErr),
+          reason: 'LOCK_HELD',
+          ownerPid: null,
           release: () => {}
         };
       }
-      lockAcquired = true;
-      break;
+      return {
+        acquired: false,
+        reason: 'LOCK_IO_ERROR',
+        error: openErr.message,
+        release: () => {}
+      };
     }
+
+    const fdToWrite = createdFd;
+    createdFd = null;
+    try {
+      const payload = Buffer.from(
+        JSON.stringify({ pid: process.pid, token, createdAt: Date.now() }) + '\n',
+        'utf8'
+      );
+      writeAllSync(fdToWrite, payload, fs);
+      fsyncDirectory(lockDir, fs);
+    } catch (writeErr) {
+      unlinkLockIfOwnedByFd(fdToWrite);
+      return {
+        acquired: false,
+        reason: 'LOCK_IO_ERROR',
+        error: writeErr?.message || String(writeErr),
+        release: () => {}
+      };
+    }
+    try {
+      fs.closeSync(fdToWrite);
+    } catch {
+      /* ignore lock close error */
+    }
+    lockAcquired = true;
+  } finally {
+    if (createdFd !== null) {
+      try {
+        fs.closeSync(createdFd);
+      } catch {
+        /* ignore lock close error */
+      }
+    }
+    if (mutexDb) {
+      try {
+        mutexDb.exec('ROLLBACK');
+      } catch {
+        /* ignore rollback error if transaction already closed */
+      }
+      try {
+        mutexDb.close();
+      } catch {
+        /* ignore close error */
+      }
+    }
+    inProcessReclaimLocks.delete(lockKey);
   }
 
   if (!lockAcquired) {
