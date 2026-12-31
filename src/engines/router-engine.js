@@ -8,7 +8,7 @@
 
 import { okEnvelope } from '../db/sqlite.js';
 
-export const VERSION = '1.3.2';
+export const VERSION = '1.3.3';
 
 export const THREE_CHAIR_MODELS = Object.freeze({
   first_chair: 'vllm-d3:q4_k_m',
