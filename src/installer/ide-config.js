@@ -179,13 +179,40 @@ const KNOWN_KRUSCH_STACK_BOOL_FLAGS = new Set([
   '--only-blocked'
 ]);
 
+const KNOWN_NODE_LAUNCHER_BOOL_FLAGS = new Set([
+  '--no-warnings',
+  '--experimental-sqlite',
+  '--no-deprecation',
+  '--trace-warnings',
+  '--enable-source-maps'
+]);
+
+const KNOWN_NODE_LAUNCHER_VALUE_FLAGS = new Set([
+  '--env-file',
+  '--conditions'
+]);
+
+const KNOWN_NPX_LAUNCHER_BOOL_FLAGS = new Set([
+  '-y',
+  '--yes',
+  '-q',
+  '--quiet',
+  '--no',
+  '--no-install'
+]);
+
 function isKruschStackManagedInvocationArgs(args, startIndex = 0) {
+  let sawServerCommand = false;
   for (let i = startIndex; i < args.length; i++) {
     const raw = args[i];
     if (typeof raw !== 'string') return false;
     const token = raw.trim();
     if (!token) continue;
-    if (token === 'mcp' || token === 'serve') return true;
+    if (token === 'mcp' || token === 'serve') {
+      if (sawServerCommand) return false;
+      sawServerCommand = true;
+      continue;
+    }
     if (token === '-h' || token === '--help' || token === '-v' || token === '--version') {
       return false;
     }
@@ -216,26 +243,49 @@ function isKruschStackManagedServerEntry(serverName, entry) {
     return isKruschStackManagedInvocationArgs(args, 0);
   }
   const cmdLower = cmdBase.toLowerCase();
-  if (
-    cmdLower === 'npx' ||
-    cmdLower === 'npx.cmd' ||
+  const isNpx = cmdLower === 'npx' || cmdLower === 'npx.cmd';
+  const isRuntime =
     cmdLower === 'node' ||
     cmdLower === 'node.exe' ||
     cmdLower === 'bun' ||
-    cmdLower === 'bun.exe'
-  ) {
+    cmdLower === 'bun.exe';
+  if (isNpx || isRuntime) {
     for (let i = 0; i < args.length; i++) {
       const arg = args[i];
       if (typeof arg !== 'string') return false;
       const trimmed = arg.trim();
-      if (trimmed === '-y' || trimmed === '--yes') {
-        if (cmdLower.startsWith('npx')) continue;
-        return false;
-      }
-      if (cmdLower.startsWith('npx') && (trimmed === '-p' || trimmed === '--package') && i + 1 < args.length) {
-        const pkg = args[++i];
-        if (!isKruschStackPackageOrScriptToken(pkg)) return false;
+      if (isNpx && KNOWN_NPX_LAUNCHER_BOOL_FLAGS.has(trimmed)) {
         continue;
+      }
+      if (isNpx) {
+        const eqIdx = trimmed.indexOf('=');
+        const flagName = eqIdx === -1 ? trimmed : trimmed.slice(0, eqIdx);
+        if (flagName === '-p' || flagName === '--package') {
+          let pkg = '';
+          if (eqIdx !== -1) {
+            pkg = trimmed.slice(eqIdx + 1);
+          } else if (i + 1 < args.length) {
+            pkg = args[++i];
+          } else {
+            return false;
+          }
+          if (!isKruschStackPackageOrScriptToken(pkg)) return false;
+          continue;
+        }
+      }
+      if (isRuntime) {
+        const eqIdx = trimmed.indexOf('=');
+        const flagName = eqIdx === -1 ? trimmed : trimmed.slice(0, eqIdx);
+        if (eqIdx === -1 && KNOWN_NODE_LAUNCHER_BOOL_FLAGS.has(flagName)) {
+          continue;
+        }
+        if (KNOWN_NODE_LAUNCHER_VALUE_FLAGS.has(flagName)) {
+          if (eqIdx === -1) {
+            if (i + 1 >= args.length) return false;
+            i++;
+          }
+          continue;
+        }
       }
       if (isKruschStackPackageOrScriptToken(trimmed)) {
         return isKruschStackManagedInvocationArgs(args, i + 1);
@@ -596,8 +646,15 @@ export function writeIdeConfigs({
     const relPath = IDE_CONFIG_PATHS[ideKey];
     const absPath = path.join(resolvedDir, relPath);
     let existing = {};
+    let snapshot = { absPath, existed: false, sha256: null };
     try {
-      const raw = fs.readFileSync(absPath, 'utf8').replace(/^\uFEFF/, '');
+      const rawBuf = fs.readFileSync(absPath);
+      snapshot = {
+        absPath,
+        existed: true,
+        sha256: crypto.createHash('sha256').update(rawBuf).digest('hex')
+      };
+      const raw = rawBuf.toString('utf8').replace(/^\uFEFF/, '');
       let parsed;
       try {
         parsed = JSON.parse(raw);
@@ -703,12 +760,72 @@ export function writeIdeConfigs({
 
     preparedWrites.push({
       absPath,
-      content: `${JSON.stringify(merged, null, 2)}\n`
+      content: `${JSON.stringify(merged, null, 2)}\n`,
+      snapshot
     });
   }
 
   const agentsMdPath = path.join(resolvedDir, '.agent', 'AGENTS.md');
+  let agentsSnapshot = { absPath: agentsMdPath, existed: false, sha256: null };
+  try {
+    const agentsBuf = fs.readFileSync(agentsMdPath);
+    agentsSnapshot = {
+      absPath: agentsMdPath,
+      existed: true,
+      sha256: crypto.createHash('sha256').update(agentsBuf).digest('hex')
+    };
+  } catch (agentsReadErr) {
+    if (agentsReadErr?.code !== 'ENOENT') {
+      const msg = agentsReadErr instanceof Error ? agentsReadErr.message : String(agentsReadErr);
+      return okEnvelope(
+        'krusch_ide_install',
+        `Failed to inspect existing AGENTS.md at ${agentsMdPath}: ${msg}`,
+        {
+          error: 'IDE_CONFIG_READ_ERROR',
+          code: 'IDE_CONFIG_READ_ERROR',
+          file: agentsMdPath,
+          message: msg
+        },
+        false
+      );
+    }
+  }
+
+  const verifySnapshotMatches = (snap) => {
+    try {
+      const currentBuf = fs.readFileSync(snap.absPath);
+      const currentHash = crypto.createHash('sha256').update(currentBuf).digest('hex');
+      return snap.existed && snap.sha256 === currentHash;
+    } catch (err) {
+      if (err?.code === 'ENOENT') {
+        return !snap.existed;
+      }
+      return false;
+    }
+  };
+
   const commit = () => {
+    const allSnapshots = [
+      ...preparedWrites.map((item) => item.snapshot),
+      agentsSnapshot
+    ];
+    for (const snap of allSnapshots) {
+      if (!verifySnapshotMatches(snap)) {
+        const msg = `Target file "${snap.absPath}" changed after preflight validation. Re-run init to avoid overwriting intervening edits.`;
+        return okEnvelope(
+          'krusch_ide_install',
+          msg,
+          {
+            error: 'IDE_CONFIG_PREFLIGHT_STALE',
+            code: 'IDE_CONFIG_PREFLIGHT_STALE',
+            file: snap.absPath,
+            message: msg
+          },
+          false
+        );
+      }
+    }
+
     const filesWritten = [];
     for (const item of preparedWrites) {
       fs.mkdirSync(path.dirname(item.absPath), { recursive: true });
@@ -717,7 +834,7 @@ export function writeIdeConfigs({
     }
 
     let agentsMdCreated = false;
-    if (!fs.existsSync(agentsMdPath)) {
+    if (!agentsSnapshot.existed) {
       fs.mkdirSync(path.dirname(agentsMdPath), { recursive: true });
       fs.writeFileSync(
         agentsMdPath,

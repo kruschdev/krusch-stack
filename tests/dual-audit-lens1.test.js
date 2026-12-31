@@ -968,6 +968,9 @@ describe('Dual-Audit Lens 1 Regression Suite (Transport, Persistence, CLI & Inst
         input: mcpMessages,
         env: {
           ...process.env,
+          KRUSCH_STACK_DEFER_TOOLS: '',
+          KRUSCH_STACK_PROFILE: '',
+          KRUSCH_STACK_COMPONENTS: '',
           KRUSCH_STACK_PACKS: 'git',
           ...routerEnv
         }
@@ -1007,7 +1010,15 @@ describe('Dual-Audit Lens 1 Regression Suite (Transport, Persistence, CLI & Inst
       const cliRes = spawnSync(
         process.execPath,
         [CLI_PATH, 'init', '--ide', 'all', '--profile', 'coding-agent', '--workspace', ws, '--json'],
-        { encoding: 'utf8' }
+        {
+          encoding: 'utf8',
+          env: {
+            ...process.env,
+            DB_PATH: '',
+            KRUSCH_DB_PATH: '',
+            KRUSCH_EPHEMERAL: ''
+          }
+        }
       );
       assert.equal(cliRes.status, 1);
       assert.match(cliRes.stderr, /EEXIST|already exists|krusch-stack/i);
@@ -1022,6 +1033,80 @@ describe('Dual-Audit Lens 1 Regression Suite (Transport, Persistence, CLI & Inst
       assert.equal(committed.ok, true);
       assert.equal(fs.existsSync(path.join(ws, '.mcp.json')), true);
       assert.equal(fs.existsSync(path.join(ws, '.agent', 'AGENTS.md')), true);
+    } finally {
+      fs.rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  test('R04-1..3: Stale preflight commit rejected, trailing help/version preserved, and launcher options recognized', () => {
+    const ws = makeTempDir('krusch-l1-r04-');
+    try {
+      // 1. Stale dryRun preflight rejects intervening edit with zero writes
+      const dryRes = writeIdeConfigs({
+        targetDir: ws,
+        ide: 'claude',
+        mode: 'modular',
+        profile: 'coding-agent',
+        dryRun: true
+      });
+      assert.equal(dryRes.ok, true);
+      const claudePath = path.join(ws, '.mcp.json');
+      const intervening = JSON.stringify({
+        mcpServers: {
+          'krusch-git': { command: 'node', args: ['custom-git.js', '--repo', 'krusch-stack'] }
+        }
+      }, null, 2);
+      fs.writeFileSync(claudePath, intervening, 'utf8');
+      const staleCommit = dryRes.commit();
+      assert.equal(staleCommit.ok, false);
+      assert.equal(staleCommit.data.error, 'IDE_CONFIG_PREFLIGHT_STALE');
+      assert.equal(fs.readFileSync(claudePath, 'utf8'), intervening);
+      assert.equal(fs.existsSync(path.join(ws, '.agent', 'AGENTS.md')), false);
+
+      // 2. Trailing --help / --version after mcp/serve is preserved as unmanaged
+      fs.writeFileSync(
+        claudePath,
+        JSON.stringify({
+          mcpServers: {
+            'krusch-git': { command: 'krusch-stack', args: ['--profile', 'core', 'mcp', '--help'] },
+            'krusch-fs': { command: 'krusch-stack', args: ['serve', '--version'] }
+          }
+        }, null, 2),
+        'utf8'
+      );
+      const narrowRes = writeIdeConfigs({
+        targetDir: ws,
+        ide: 'claude',
+        mode: 'unified',
+        profile: 'memory-only'
+      });
+      assert.equal(narrowRes.ok, true);
+      const narrowParsed = JSON.parse(fs.readFileSync(claudePath, 'utf8'));
+      assert.ok(narrowParsed.mcpServers['krusch-git'], 'mcp --help must be preserved');
+      assert.ok(narrowParsed.mcpServers['krusch-fs'], 'serve --version must be preserved');
+      assert.ok(narrowParsed.mcpServers['krusch-stack']);
+
+      // 3. Valid launcher flags on node/npx are recognized as managed and replaced cleanly
+      fs.writeFileSync(
+        claudePath,
+        JSON.stringify({
+          mcpServers: {
+            'krusch-git': { command: 'node', args: ['--no-warnings', '/opt/bin/krusch-stack.js', '--server', 'krusch-git'] },
+            'krusch-context-mcp': { command: 'npx', args: ['--package=krusch-stack', 'krusch-stack', '--server', 'krusch-context-mcp'] }
+          }
+        }, null, 2),
+        'utf8'
+      );
+      const replaceRes = writeIdeConfigs({
+        targetDir: ws,
+        ide: 'claude',
+        mode: 'modular',
+        profile: 'coding-agent'
+      });
+      assert.equal(replaceRes.ok, true);
+      const replaced = JSON.parse(fs.readFileSync(claudePath, 'utf8'));
+      assert.deepEqual(replaced.mcpServers['krusch-git'].args, ['-y', 'krusch-stack', 'mcp', '--server', 'krusch-git']);
+      assert.deepEqual(replaced.mcpServers['krusch-context-mcp'].args, ['-y', 'krusch-stack', 'mcp', '--server', 'krusch-context-mcp']);
     } finally {
       fs.rmSync(ws, { recursive: true, force: true });
     }
