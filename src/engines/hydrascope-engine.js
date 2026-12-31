@@ -1530,7 +1530,7 @@ function extractCodeSymbols(content, filePath = '') {
 
   for (const match of maskedJs.matchAll(/\bexport\s+(const|let|var)\s+/g)) {
     const afterKw = match.index + match[0].length;
-    for (const declName of extractExportedDeclaratorNames(commentStrippedJs, afterKw)) {
+    for (const declName of extractExportedDeclaratorNames(commentStrippedJs, afterKw, maskedJs)) {
       if (/^[A-Za-z_$][\w$]*$/.test(declName)) {
         symbols.push(declName);
       }

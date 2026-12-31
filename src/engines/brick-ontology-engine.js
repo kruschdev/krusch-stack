@@ -3026,10 +3026,57 @@ function adaptSampleWithInferredRules(localSample, explicitFieldMap, parsedBrick
     localSample[0].length > 0 &&
     localSample[0].every((cell) => typeof cell === 'string')
   ) {
+    const expectsObjectWrapper = parsedBrick.blueprint?.inputSchema?.type === 'object';
+    const canRootHoldPoints =
+      schemaInfo.additionalProperties !== false ||
+      Object.hasOwn(schemaInfo.properties, 'points');
+    if (expectsObjectWrapper && !canRootHoldPoints) {
+      return {
+        fieldMap: inferFieldMappingForKeys([], parsedBrick, explicitFieldMap),
+        rootFieldMap: {},
+        seriesFieldMaps: {},
+        hasHeaderRow: false,
+        dropObjectHeaderRow: false,
+        hasUnstrippedHeaderRow: false,
+        headerColumns: [],
+        adaptedSample: {},
+        schemaInfo
+      };
+    }
+    const parentProps = isPlainObject(parsedBrick.blueprint?.inputSchema?.properties)
+      ? parsedBrick.blueprint.inputSchema.properties
+      : {};
+    const pointsProp = Object.hasOwn(parentProps, 'points') ? parentProps.points : null;
+    const pointsArraySchema =
+      isPlainObject(pointsProp) && isPlainObject(pointsProp.items)
+        ? { ...pointsProp, type: 'array' }
+        : { type: 'array', items: { type: 'object' } };
+    const effectiveParsedBrick = expectsObjectWrapper
+      ? {
+          ...parsedBrick,
+          blueprint: {
+            ...parsedBrick.blueprint,
+            inputSchema: pointsArraySchema
+          }
+        }
+      : parsedBrick;
+    const effectiveSchemaInfo = expectsObjectWrapper
+      ? extractSeriesSchemaShape(
+          parsedBrick.blueprint?.inputSchema,
+          'points',
+          parsedBrick.consumesPorts
+        )
+      : schemaInfo;
     const headerColumns = localSample[0].map((c) => c.trim());
-    const resolvedFieldMap = inferFieldMappingForKeys(headerColumns, parsedBrick, explicitFieldMap);
-    const allowedKeys = Object.keys(schemaInfo.properties).filter((k) => !FORBIDDEN_KEYS.has(k));
-    const stripUnknown = schemaInfo.additionalProperties === false;
+    const resolvedFieldMap = inferFieldMappingForKeys(
+      headerColumns,
+      effectiveParsedBrick,
+      explicitFieldMap
+    );
+    const allowedKeys = Object.keys(effectiveSchemaInfo.properties).filter(
+      (k) => !FORBIDDEN_KEYS.has(k)
+    );
+    const stripUnknown = effectiveSchemaInfo.additionalProperties === false;
     const allowedSet = new Set(allowedKeys);
 
     const adaptedRows = [];
@@ -3037,12 +3084,19 @@ function adaptSampleWithInferredRules(localSample, explicitFieldMap, parsedBrick
       const row = localSample[r];
       if (!Array.isArray(row)) continue;
       const rowObj = {};
-      // First pass: exact non-aliased columns take precedence over inferred aliases
+      // First pass: declared canonical & non-aliased columns take precedence over aliases
       for (let c = 0; c < headerColumns.length; c += 1) {
         const rawCol = headerColumns[c];
         if (!rawCol || FORBIDDEN_KEYS.has(rawCol)) continue;
-        if (Object.hasOwn(resolvedFieldMap, rawCol) && resolvedFieldMap[rawCol] !== rawCol) continue;
-        if (stripUnknown && !allowedSet.has(rawCol)) continue;
+        const isDeclaredCanonical = allowedSet.has(rawCol);
+        if (
+          !isDeclaredCanonical &&
+          Object.hasOwn(resolvedFieldMap, rawCol) &&
+          resolvedFieldMap[rawCol] !== rawCol
+        ) {
+          continue;
+        }
+        if (stripUnknown && !isDeclaredCanonical) continue;
         if (c >= row.length || row[c] === undefined) continue;
         defineSafeProp(rowObj, rawCol, row[c]);
       }
@@ -3060,11 +3114,10 @@ function adaptSampleWithInferredRules(localSample, explicitFieldMap, parsedBrick
       }
       adaptedRows.push(rowObj);
     }
-    const expectsObjectWrapper = parsedBrick.blueprint?.inputSchema?.type === 'object';
     return {
       fieldMap: resolvedFieldMap,
       rootFieldMap: resolvedFieldMap,
-      seriesFieldMaps: {},
+      seriesFieldMaps: expectsObjectWrapper ? { points: resolvedFieldMap } : {},
       hasHeaderRow: true,
       dropObjectHeaderRow: false,
       hasUnstrippedHeaderRow: false,
@@ -3076,6 +3129,50 @@ function adaptSampleWithInferredRules(localSample, explicitFieldMap, parsedBrick
 
   // Case 2: 1D Array of plain objects (including 1D object units header row `[{ recorded_at: 'ms', reading: 'm/s' }, ...]`)
   if (Array.isArray(localSample)) {
+    const expectsObjectWrapper =
+      parsedBrick.blueprint?.inputSchema?.type === 'object' &&
+      !Array.isArray(parsedBrick.blueprint?.inputSchema?.type);
+    const canRootHoldPoints =
+      schemaInfo.additionalProperties !== false ||
+      Object.hasOwn(schemaInfo.properties, 'points');
+    if (expectsObjectWrapper && !canRootHoldPoints) {
+      return {
+        fieldMap: inferFieldMappingForKeys([], parsedBrick, explicitFieldMap),
+        rootFieldMap: {},
+        seriesFieldMaps: {},
+        hasHeaderRow: false,
+        dropObjectHeaderRow: false,
+        hasUnstrippedHeaderRow: false,
+        headerColumns: [],
+        adaptedSample: {},
+        schemaInfo
+      };
+    }
+    const parentProps = isPlainObject(parsedBrick.blueprint?.inputSchema?.properties)
+      ? parsedBrick.blueprint.inputSchema.properties
+      : {};
+    const pointsProp = Object.hasOwn(parentProps, 'points') ? parentProps.points : null;
+    const pointsArraySchema =
+      isPlainObject(pointsProp) && isPlainObject(pointsProp.items)
+        ? { ...pointsProp, type: 'array' }
+        : { type: 'array', items: { type: 'object' } };
+    const effectiveParsedBrick = expectsObjectWrapper
+      ? {
+          ...parsedBrick,
+          blueprint: {
+            ...parsedBrick.blueprint,
+            inputSchema: pointsArraySchema
+          }
+        }
+      : parsedBrick;
+    const effectiveSchemaInfo = expectsObjectWrapper
+      ? extractSeriesSchemaShape(
+          parsedBrick.blueprint?.inputSchema,
+          'points',
+          parsedBrick.consumesPorts
+        )
+      : schemaInfo;
+
     const sampleKeys = new Set();
     for (const item of localSample) {
       if (isPlainObject(item)) {
@@ -3086,12 +3183,12 @@ function adaptSampleWithInferredRules(localSample, explicitFieldMap, parsedBrick
     }
     const resolvedFieldMap = inferFieldMappingForKeys(
       [...sampleKeys],
-      parsedBrick,
+      effectiveParsedBrick,
       explicitFieldMap
     );
     const headerDetectOpts = {
-      stringAllowedFields: schemaInfo.stringAllowedFields || [],
-      strictNumericFields: schemaInfo.strictNumericFields || [],
+      stringAllowedFields: effectiveSchemaInfo.stringAllowedFields || [],
+      strictNumericFields: effectiveSchemaInfo.strictNumericFields || [],
       hasTimeseriesPort: parsedBrick.consumesPorts.some((p) => {
         const parsedP = parsePortReference(p);
         return (parsedP?.bareName || p) === 'timeseries_window';
@@ -3107,22 +3204,18 @@ function adaptSampleWithInferredRules(localSample, explicitFieldMap, parsedBrick
     const adaptedRows = sourceRows.map((item, idx) =>
       isPlainObject(item)
         ? adaptRecordObject(item, resolvedFieldMap, {
-            schemaProperties: schemaInfo.properties,
-            additionalProperties: schemaInfo.additionalProperties,
-            numericFields: schemaInfo.numericFields,
+            schemaProperties: effectiveSchemaInfo.properties,
+            additionalProperties: effectiveSchemaInfo.additionalProperties,
+            numericFields: effectiveSchemaInfo.numericFields,
             coerceHeaderNumericRow: hasObjectHeader && nativeSkipHeader && idx === 0
           })
         : item
     );
 
-    const expectsObjectWrapper =
-      parsedBrick.blueprint?.inputSchema?.type === 'object' &&
-      !Array.isArray(parsedBrick.blueprint?.inputSchema?.type);
-
     return {
       fieldMap: resolvedFieldMap,
       rootFieldMap: resolvedFieldMap,
-      seriesFieldMaps: {},
+      seriesFieldMaps: expectsObjectWrapper ? { points: resolvedFieldMap } : {},
       hasHeaderRow: hasObjectHeader,
       dropObjectHeaderRow,
       hasUnstrippedHeaderRow: hasObjectHeader && !dropObjectHeaderRow,
@@ -3144,13 +3237,52 @@ function adaptSampleWithInferredRules(localSample, explicitFieldMap, parsedBrick
     const hasExplicitHeaderMeta =
       Boolean(parsedBrick.timeSeriesContract?.hasHeaderRow) ||
       Boolean(bindingOverrides?.skipHeaderRow);
+    const canRootHoldPoints =
+      schemaInfo.additionalProperties !== false ||
+      Object.hasOwn(schemaInfo.properties, 'points');
+    const hasDirectPointsKey = Object.hasOwn(localSample, 'points') && canRootHoldPoints;
+    const buildSeriesParsedBrick = (effectiveKey) => {
+      const seriesProp = Object.hasOwn(parentProps, effectiveKey)
+        ? parentProps[effectiveKey]
+        : null;
+      const seriesSchema =
+        isPlainObject(seriesProp) && isPlainObject(seriesProp.items)
+          ? { ...seriesProp, type: 'array' }
+          : { type: 'array', items: { type: 'object' } };
+      return {
+        ...parsedBrick,
+        blueprint: {
+          ...parsedBrick.blueprint,
+          inputSchema: seriesSchema
+        }
+      };
+    };
+    const isAdaptableSeriesArray = (arr, effectiveKey) => {
+      if (!Array.isArray(arr)) return false;
+      const sInfo = extractSeriesSchemaShape(
+        parsedBrick.blueprint?.inputSchema,
+        effectiveKey,
+        parsedBrick.consumesPorts
+      );
+      const is2d =
+        arr.length > 0 &&
+        Array.isArray(arr[0]) &&
+        arr[0].length > 0 &&
+        arr[0].every((cell) => typeof cell === 'string');
+      const is1dHdr = detectObjectHeaderUnitRow(arr, {
+        stringAllowedFields: sInfo.stringAllowedFields || [],
+        strictNumericFields: sInfo.strictNumericFields || [],
+        hasTimeseriesPort,
+        hasExplicitHeaderMeta
+      });
+      return is2d || is1dHdr || arr.some((item) => isPlainObject(item));
+    };
+
     const adaptedSeriesEntries = [];
     const seriesFieldMaps = {};
     let mergedSubFieldMap = {};
-    const hasPointsInSample =
-      Object.hasOwn(localSample, 'points') &&
-      (schemaInfo.additionalProperties !== false ||
-        Object.hasOwn(schemaInfo.properties, 'points'));
+    let promotedSeriesClaimed = false;
+    let pointsAdaptedDirectly = false;
 
     for (const seriesKey of ['points', 'samples', 'window', 'rows']) {
       const nested = localSample[seriesKey];
@@ -3160,54 +3292,25 @@ function adaptSampleWithInferredRules(localSample, explicitFieldMap, parsedBrick
         Object.hasOwn(schemaInfo.properties, seriesKey);
       const canPromoteToPoints =
         !keepDirect &&
-        !hasPointsInSample &&
-        (schemaInfo.additionalProperties !== false ||
-          Object.hasOwn(schemaInfo.properties, 'points'));
+        !hasDirectPointsKey &&
+        !promotedSeriesClaimed &&
+        canRootHoldPoints;
       if (!keepDirect && !canPromoteToPoints) continue;
       const effectiveSchemaKey = keepDirect ? seriesKey : 'points';
-      const seriesProp = Object.hasOwn(parentProps, effectiveSchemaKey)
-        ? parentProps[effectiveSchemaKey]
-        : null;
-      const seriesSchema =
-        isPlainObject(seriesProp) && isPlainObject(seriesProp.items)
-          ? { ...seriesProp, type: 'array' }
-          : { type: 'array', items: { type: 'object' } };
-      const seriesSchemaInfo = extractSeriesSchemaShape(
-        parsedBrick.blueprint?.inputSchema,
-        effectiveSchemaKey,
-        parsedBrick.consumesPorts
-      );
-      const seriesHeaderDetectOpts = {
-        stringAllowedFields: seriesSchemaInfo.stringAllowedFields || [],
-        strictNumericFields: seriesSchemaInfo.strictNumericFields || [],
-        hasTimeseriesPort,
-        hasExplicitHeaderMeta
-      };
-      const is2dHeader =
-        nested.length > 0 &&
-        Array.isArray(nested[0]) &&
-        nested[0].length > 0 &&
-        nested[0].every((cell) => typeof cell === 'string');
-      const is1dObjectHeader = detectObjectHeaderUnitRow(nested, seriesHeaderDetectOpts);
-      const isObjectArray = nested.some((item) => isPlainObject(item));
 
-      if (is2dHeader || is1dObjectHeader || isObjectArray) {
-        const seriesParsedBrick = {
-          ...parsedBrick,
-          blueprint: {
-            ...parsedBrick.blueprint,
-            inputSchema: seriesSchema
-          }
-        };
+      if (isAdaptableSeriesArray(nested, effectiveSchemaKey)) {
         const sub = adaptSampleWithInferredRules(
           nested,
           explicitFieldMap,
-          seriesParsedBrick,
+          buildSeriesParsedBrick(effectiveSchemaKey),
           bindingOverrides
         );
-        defineSafeProp(seriesFieldMaps, effectiveSchemaKey, sub.fieldMap);
-        if (keepDirect && seriesKey !== effectiveSchemaKey) {
+        if (keepDirect) {
           defineSafeProp(seriesFieldMaps, seriesKey, sub.fieldMap);
+          if (seriesKey === 'points') pointsAdaptedDirectly = true;
+        } else {
+          promotedSeriesClaimed = true;
+          defineSafeProp(seriesFieldMaps, 'points', sub.fieldMap);
         }
         mergedSubFieldMap = { ...mergedSubFieldMap, ...sub.fieldMap };
         const rowsArray = Array.isArray(sub.adaptedSample)
@@ -3217,6 +3320,7 @@ function adaptSampleWithInferredRules(localSample, explicitFieldMap, parsedBrick
           seriesKey,
           effectiveSchemaKey,
           keepDirect,
+          rawArray: nested,
           rowsArray,
           hasHeaderRow: Boolean(sub.hasHeaderRow),
           dropObjectHeaderRow: Boolean(sub.dropObjectHeaderRow),
@@ -3226,35 +3330,94 @@ function adaptSampleWithInferredRules(localSample, explicitFieldMap, parsedBrick
       }
     }
 
-    if (adaptedSeriesEntries.length > 0) {
-      const topFieldMap = inferFieldMappingForKeys(
-        Object.keys(localSample),
-        parsedBrick,
-        explicitFieldMap
-      );
-      const combinedFieldMap = { ...mergedSubFieldMap, ...topFieldMap };
-      const baseAdapted = adaptRecordObject(localSample, topFieldMap, {
-        schemaProperties: schemaInfo.properties,
-        additionalProperties: schemaInfo.additionalProperties,
-        numericFields: schemaInfo.numericFields
-      });
-      const retainedEntries = [];
-      for (const entry of adaptedSeriesEntries) {
-        if (entry.keepDirect) {
-          defineSafeProp(baseAdapted, entry.seriesKey, entry.rowsArray);
-          retainedEntries.push(entry);
-        }
+    const topFieldMap = inferFieldMappingForKeys(
+      Object.keys(localSample),
+      parsedBrick,
+      explicitFieldMap
+    );
+    let combinedFieldMap = { ...mergedSubFieldMap, ...topFieldMap };
+    const baseAdapted = adaptRecordObject(localSample, topFieldMap, {
+      schemaProperties: schemaInfo.properties,
+      additionalProperties: schemaInfo.additionalProperties,
+      numericFields: schemaInfo.numericFields
+    });
+    const retainedEntries = [];
+    for (const entry of adaptedSeriesEntries) {
+      if (entry.keepDirect) {
+        defineSafeProp(baseAdapted, entry.seriesKey, entry.rowsArray);
+        retainedEntries.push(entry);
       }
+    }
+
+    let adaptedAliasedPoints = false;
+    if (!pointsAdaptedDirectly && canRootHoldPoints) {
       if (
-        !Object.hasOwn(baseAdapted, 'points') &&
-        (schemaInfo.additionalProperties !== false || Object.hasOwn(schemaInfo.properties, 'points'))
+        !hasDirectPointsKey &&
+        Object.hasOwn(baseAdapted, 'points') &&
+        Array.isArray(baseAdapted.points)
       ) {
+        if (isAdaptableSeriesArray(baseAdapted.points, 'points')) {
+          const ptsSub = adaptSampleWithInferredRules(
+            baseAdapted.points,
+            explicitFieldMap,
+            buildSeriesParsedBrick('points'),
+            bindingOverrides
+          );
+          defineSafeProp(seriesFieldMaps, 'points', ptsSub.fieldMap);
+          combinedFieldMap = { ...combinedFieldMap, ...ptsSub.fieldMap };
+          const ptsRows = Array.isArray(ptsSub.adaptedSample)
+            ? ptsSub.adaptedSample
+            : ptsSub.adaptedSample.points;
+          defineSafeProp(baseAdapted, 'points', ptsRows);
+          retainedEntries.push({
+            seriesKey: 'points',
+            effectiveSchemaKey: 'points',
+            keepDirect: true,
+            rawArray: baseAdapted.points,
+            rowsArray: ptsRows,
+            hasHeaderRow: Boolean(ptsSub.hasHeaderRow),
+            dropObjectHeaderRow: Boolean(ptsSub.dropObjectHeaderRow),
+            hasUnstrippedHeaderRow: Boolean(ptsSub.hasUnstrippedHeaderRow),
+            headerColumns: Array.isArray(ptsSub.headerColumns) ? ptsSub.headerColumns : []
+          });
+          adaptedAliasedPoints = true;
+        }
+      } else if (!Object.hasOwn(baseAdapted, 'points') && adaptedSeriesEntries.length > 0) {
         const promotedEntry = adaptedSeriesEntries[0];
-        defineSafeProp(baseAdapted, 'points', promotedEntry.rowsArray);
-        if (!retainedEntries.includes(promotedEntry)) {
-          retainedEntries.push(promotedEntry);
+        if (promotedEntry.effectiveSchemaKey === 'points') {
+          defineSafeProp(baseAdapted, 'points', promotedEntry.rowsArray);
+          if (!retainedEntries.includes(promotedEntry)) {
+            retainedEntries.push(promotedEntry);
+          }
+        } else {
+          const ptsSub = adaptSampleWithInferredRules(
+            promotedEntry.rawArray,
+            explicitFieldMap,
+            buildSeriesParsedBrick('points'),
+            bindingOverrides
+          );
+          defineSafeProp(seriesFieldMaps, 'points', ptsSub.fieldMap);
+          combinedFieldMap = { ...combinedFieldMap, ...ptsSub.fieldMap };
+          const ptsRows = Array.isArray(ptsSub.adaptedSample)
+            ? ptsSub.adaptedSample
+            : ptsSub.adaptedSample.points;
+          defineSafeProp(baseAdapted, 'points', ptsRows);
+          retainedEntries.push({
+            seriesKey: 'points',
+            effectiveSchemaKey: 'points',
+            keepDirect: true,
+            rawArray: promotedEntry.rawArray,
+            rowsArray: ptsRows,
+            hasHeaderRow: Boolean(ptsSub.hasHeaderRow),
+            dropObjectHeaderRow: Boolean(ptsSub.dropObjectHeaderRow),
+            hasUnstrippedHeaderRow: Boolean(ptsSub.hasUnstrippedHeaderRow),
+            headerColumns: Array.isArray(ptsSub.headerColumns) ? ptsSub.headerColumns : []
+          });
         }
       }
+    }
+
+    if (adaptedSeriesEntries.length > 0 || adaptedAliasedPoints) {
       let anyHeaderRow = false;
       let anyDropObjectHeaderRow = false;
       let anyUnstrippedHeaderRow = false;
@@ -3282,24 +3445,15 @@ function adaptSampleWithInferredRules(localSample, explicitFieldMap, parsedBrick
       };
     }
 
-    const resolvedFieldMap = inferFieldMappingForKeys(
-      Object.keys(localSample),
-      parsedBrick,
-      explicitFieldMap
-    );
     return {
-      fieldMap: resolvedFieldMap,
-      rootFieldMap: resolvedFieldMap,
+      fieldMap: topFieldMap,
+      rootFieldMap: topFieldMap,
       seriesFieldMaps: {},
       hasHeaderRow: false,
       dropObjectHeaderRow: false,
       hasUnstrippedHeaderRow: false,
       headerColumns: [],
-      adaptedSample: adaptRecordObject(localSample, resolvedFieldMap, {
-        schemaProperties: schemaInfo.properties,
-        additionalProperties: schemaInfo.additionalProperties,
-        numericFields: schemaInfo.numericFields
-      }),
+      adaptedSample: baseAdapted,
       schemaInfo
     };
   }
@@ -3536,9 +3690,10 @@ function renderJsOrTsBindingSource({
     `      for (let c = 0; c < headers.length; c += 1) {`,
     `        const h = headers[c];`,
     `        if (!h || FORBIDDEN_KEYS.has(h)) continue;`,
-    `        if (Object.hasOwn(activeFieldMap, h) && activeFieldMap[h] !== h) continue;`,
+    `        const isDeclaredCanonical = allowedSet.has(h);`,
+    `        if (!isDeclaredCanonical && Object.hasOwn(activeFieldMap, h) && activeFieldMap[h] !== h) continue;`,
     `        if (c >= row.length || row[c] === undefined) continue;`,
-    `        if (!stripUnknownLocal || allowedSet.has(h)) {`,
+    `        if (!stripUnknownLocal || isDeclaredCanonical) {`,
     `          Object.defineProperty(item, h, { value: row[c], enumerable: true, writable: true, configurable: true });`,
     `        }`,
     `      }`,
@@ -3564,19 +3719,25 @@ function renderJsOrTsBindingSource({
     `}`,
     ``,
     `export function adaptInput(${rawParamSig})${returnObjSig} {`,
+    `  const canHoldPoints = !STRIP_UNKNOWN_KEYS || ALLOWED_SCHEMA_KEYS.has('points');`,
+    `  const ptsCfg = Object.hasOwn(SERIES_SCHEMA_CONFIG, 'points') ? SERIES_SCHEMA_CONFIG.points : DEFAULT_SERIES_SCHEMA_CFG;`,
+    `  const ptsMap = Object.hasOwn(SERIES_FIELD_MAPS, 'points') ? SERIES_FIELD_MAPS.points : fieldMap;`,
     `  if (Array.isArray(raw)) {`,
-    `    const res = adaptArrayRows(raw, ROOT_SCHEMA_CFG, fieldMap);`,
-    `    return ${expectsPointsWrapper ? '{ points: res.rows }' : 'res.rows'};`,
+    expectsPointsWrapper
+      ? `    if (!canHoldPoints) return {};\n    const res = adaptArrayRows(raw, ptsCfg, ptsMap);\n    return { points: res.rows };`
+      : `    const res = adaptArrayRows(raw, ROOT_SCHEMA_CFG, fieldMap);\n    return res.rows;`,
     `  }`,
     `  if (raw && typeof raw === 'object') {`,
     `    const rec = raw${isTs ? ' as AnyRecord' : ''};`,
     `    const out = mapObjectFields(rec, false, ROOT_SCHEMA_CFG, ROOT_FIELD_MAP);`,
-    `    const hasPointsInInput = Object.hasOwn(out, 'points') || (Object.hasOwn(rec, 'points') && Array.isArray(rec.points));`,
-    `    let firstAdaptedRows = null;`,
+    `    const hasDirectPointsKey = Object.hasOwn(rec, 'points') && canHoldPoints;`,
+    `    let pointsAdaptedDirectly = false;`,
+    `    let firstRawCandidate = null;`,
+    `    let firstPromotedRows = null;`,
     `    for (const seriesKey of SERIES_CONTAINER_KEYS) {`,
     `      if (!Object.hasOwn(rec, seriesKey) || !Array.isArray(rec[seriesKey])) continue;`,
     `      const keepDirect = !STRIP_UNKNOWN_KEYS || ALLOWED_SCHEMA_KEYS.has(seriesKey);`,
-    `      const canPromoteToPoints = !keepDirect && !hasPointsInInput && (!STRIP_UNKNOWN_KEYS || ALLOWED_SCHEMA_KEYS.has('points'));`,
+    `      const canPromoteToPoints = !keepDirect && !hasDirectPointsKey && firstRawCandidate === null && canHoldPoints;`,
     `      if (!keepDirect && !canPromoteToPoints) continue;`,
     `      const effectiveKey = keepDirect ? seriesKey : 'points';`,
     `      const seriesCfg = Object.hasOwn(SERIES_SCHEMA_CONFIG, effectiveKey) ? SERIES_SCHEMA_CONFIG[effectiveKey] : DEFAULT_SERIES_SCHEMA_CFG;`,
@@ -3585,12 +3746,26 @@ function renderJsOrTsBindingSource({
     `      if (sub.adapted) {`,
     `        if (keepDirect) {`,
     `          Object.defineProperty(out, seriesKey, { value: sub.rows, enumerable: true, writable: true, configurable: true });`,
+    `          if (seriesKey === 'points') pointsAdaptedDirectly = true;`,
+    `          if (!hasDirectPointsKey && firstRawCandidate === null) {`,
+    `            firstRawCandidate = rec[seriesKey];`,
+    `          }`,
+    `        } else if (firstRawCandidate === null) {`,
+    `          firstRawCandidate = rec[seriesKey];`,
+    `          firstPromotedRows = sub.rows;`,
     `        }`,
-    `        if (firstAdaptedRows === null) firstAdaptedRows = sub.rows;`,
     `      }`,
     `    }`,
-    `    if (firstAdaptedRows !== null && !Object.hasOwn(out, 'points') && (!STRIP_UNKNOWN_KEYS || ALLOWED_SCHEMA_KEYS.has('points'))) {`,
-    `      Object.defineProperty(out, 'points', { value: firstAdaptedRows, enumerable: true, writable: true, configurable: true });`,
+    `    if (!pointsAdaptedDirectly && canHoldPoints) {`,
+    `      if (!hasDirectPointsKey && Object.hasOwn(out, 'points') && Array.isArray(out.points)) {`,
+    `        const ptsSub = adaptArrayRows(out.points${isTs ? ' as unknown[]' : ''}, ptsCfg, ptsMap);`,
+    `        if (ptsSub.adapted) {`,
+    `          Object.defineProperty(out, 'points', { value: ptsSub.rows, enumerable: true, writable: true, configurable: true });`,
+    `        }`,
+    `      } else if (firstRawCandidate !== null && !Object.hasOwn(out, 'points')) {`,
+    `        const promotedRows = firstPromotedRows !== null ? firstPromotedRows : adaptArrayRows(firstRawCandidate${isTs ? ' as unknown[]' : ''}, ptsCfg, ptsMap).rows;`,
+    `        Object.defineProperty(out, 'points', { value: promotedRows, enumerable: true, writable: true, configurable: true });`,
+    `      }`,
     `    }`,
     `    return out;`,
     `  }`,
@@ -3819,11 +3994,12 @@ function renderPythonBindingAdapterSource({
     `            for idx, header in enumerate(headers):`,
     `                if not header or header in FORBIDDEN_KEYS:`,
     `                    continue`,
-    `                if header in fmap and fmap[header] != header:`,
+    `                is_declared_canonical = header in allowed_set`,
+    `                if not is_declared_canonical and header in fmap and fmap[header] != header:`,
     `                    continue`,
     `                if idx >= len(row):`,
     `                    continue`,
-    `                if not strip_unknown or header in allowed_set:`,
+    `                if not strip_unknown or is_declared_canonical:`,
     `                    cell_val = row[idx]`,
     `                    if isinstance(cell_val, float) and not math.isfinite(cell_val):`,
     `                        cell_val = 0`,
@@ -3856,18 +4032,24 @@ function renderPythonBindingAdapterSource({
     ``,
     ``,
     `def adapt_input(raw: Any) -> Any:`,
+    `    can_hold_points = not STRIP_UNKNOWN_KEYS or "points" in ALLOWED_SCHEMA_KEYS`,
+    `    pts_cfg = SERIES_SCHEMA_CONFIG.get("points", DEFAULT_SERIES_SCHEMA_CFG)`,
+    `    pts_map = SERIES_FIELD_MAPS.get("points", FIELD_MAP)`,
     `    if isinstance(raw, list):`,
-    `        _, mapped = _adapt_array_rows(raw, ROOT_SCHEMA_CFG, FIELD_MAP)`,
-    `        return ${expectsPointsWrapper ? '{"points": mapped}' : 'mapped'}`,
+    expectsPointsWrapper
+      ? `        if not can_hold_points:\n            return {}\n        _, mapped = _adapt_array_rows(raw, pts_cfg, pts_map)\n        return {"points": mapped}`
+      : `        _, mapped = _adapt_array_rows(raw, ROOT_SCHEMA_CFG, FIELD_MAP)\n        return mapped`,
     `    if isinstance(raw, Mapping):`,
     `        out = _map_record(raw, False, ROOT_SCHEMA_CFG, ROOT_FIELD_MAP)`,
-    `        has_points_in_input = "points" in out or ("points" in raw and isinstance(raw.get("points"), list))`,
-    `        first_adapted_rows: list[Any] | None = None`,
+    `        has_direct_points_key = "points" in raw and can_hold_points`,
+    `        points_adapted_directly = False`,
+    `        first_raw_candidate: list[Any] | None = None`,
+    `        first_promoted_rows: list[Any] | None = None`,
     `        for series_key in SERIES_CONTAINER_KEYS:`,
     `            nested = raw.get(series_key)`,
     `            if isinstance(nested, list):`,
     `                keep_direct = not STRIP_UNKNOWN_KEYS or series_key in ALLOWED_SCHEMA_KEYS`,
-    `                can_promote_to_points = not keep_direct and not has_points_in_input and (not STRIP_UNKNOWN_KEYS or "points" in ALLOWED_SCHEMA_KEYS)`,
+    `                can_promote_to_points = not keep_direct and not has_direct_points_key and first_raw_candidate is None and can_hold_points`,
     `                if not keep_direct and not can_promote_to_points:`,
     `                    continue`,
     `                effective_key = series_key if keep_direct else "points"`,
@@ -3877,10 +4059,24 @@ function renderPythonBindingAdapterSource({
     `                if did_adapt:`,
     `                    if keep_direct:`,
     `                        out[series_key] = rows`,
-    `                    if first_adapted_rows is None:`,
-    `                        first_adapted_rows = rows`,
-    `        if first_adapted_rows is not None and "points" not in out and (not STRIP_UNKNOWN_KEYS or "points" in ALLOWED_SCHEMA_KEYS):`,
-    `            out["points"] = first_adapted_rows`,
+    `                        if series_key == "points":`,
+    `                            points_adapted_directly = True`,
+    `                        if not has_direct_points_key and first_raw_candidate is None:`,
+    `                            first_raw_candidate = nested`,
+    `                    elif first_raw_candidate is None:`,
+    `                        first_raw_candidate = nested`,
+    `                        first_promoted_rows = rows`,
+    `        if not points_adapted_directly and can_hold_points:`,
+    `            if not has_direct_points_key and "points" in out and isinstance(out.get("points"), list):`,
+    `                did_adapt_pts, pts_rows = _adapt_array_rows(out["points"], pts_cfg, pts_map)`,
+    `                if did_adapt_pts:`,
+    `                    out["points"] = pts_rows`,
+    `            elif first_raw_candidate is not None and "points" not in out:`,
+    `                if first_promoted_rows is not None:`,
+    `                    out["points"] = first_promoted_rows`,
+    `                else:`,
+    `                    _, promoted_rows = _adapt_array_rows(first_raw_candidate, pts_cfg, pts_map)`,
+    `                    out["points"] = promoted_rows`,
     `        return out`,
     `    return raw`,
     ``,

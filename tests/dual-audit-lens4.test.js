@@ -1721,3 +1721,488 @@ test('Lens 4 R03 [Items 7-13]: discarded header, skipHeaderRow default, per-seri
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Lens 4 R04 [Items 1-4]: trailing series promotion guard, canonical matrix cell preservation, top-level array promotion, and open/aliased points.items enforcement', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kruschstack-r04-ont-'));
+  try {
+    const stack = createKruschStack({ workspaceRoot: tmpDir, ephemeral: true });
+
+    const loadJsAdapter = async (source, name) => {
+      const p = path.join(tmpDir, `${name}.mjs`);
+      fs.writeFileSync(p, source.replace(/import .*;\n/, 'const brickEntry = (x) => x;\n'), 'utf8');
+      return import(`${pathToFileURL(p).href}?t=${Date.now()}-${Math.random()}`);
+    };
+    const runPyAdapter = (source, name, expr) => {
+      const p = path.join(tmpDir, `${name}.py`);
+      fs.writeFileSync(p, source, 'utf8');
+      const res = spawnSync(
+        'python3',
+        [
+          '-c',
+          `import importlib.util, json; s = importlib.util.spec_from_file_location('m', ${JSON.stringify(p)}); m = importlib.util.module_from_spec(s); s.loader.exec_module(m); print(json.dumps(${expr}))`
+        ],
+        { encoding: 'utf8' }
+      );
+      assert.equal(res.status, 0, res.stderr);
+      return JSON.parse(res.stdout);
+    };
+
+    // Item 1: discarded trailing `rows` after promoted `samples` MUST NOT overwrite seriesFieldMaps.points
+    const strictTsPtsSeal = await stack.brickExchange.sealBrick({
+      orgId: 'org-alpha',
+      authorId: 'alice',
+      blueprint: {
+        id: 'r04-strict-ts-points',
+        exportName: 'readPoints',
+        inputSchema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            points: {
+              type: 'array',
+              items: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  ts: { type: 'integer' },
+                  val: { type: 'number' }
+                }
+              }
+            }
+          }
+        },
+        outputSchema: { type: 'object' },
+        ontology: { domain: 'telemetry', consumesPorts: ['timeseries_window'] }
+      },
+      source: `export function readPoints(x) { if (!x || !Array.isArray(x.points)) throw new Error('bad'); return { n: x.points.length, first: x.points[0] }; }`,
+      positiveChecks: [
+        { name: 'ok', input: { points: [{ ts: 1, val: 2 }] }, expectedOutput: { n: 1, first: { ts: 1, val: 2 } } }
+      ],
+      faultChecks: [{ name: 'flt', input: null, expectThrow: true }]
+    });
+    assert.equal(strictTsPtsSeal.ok, true, JSON.stringify(strictTsPtsSeal));
+
+    const item1Sample = {
+      samples: [{ recorded_at: 100, reading: 1.5, extra: 'drop' }],
+      rows: [{ timestamp: 999, value: 9.9, extra: 'discarded' }]
+    };
+    const item1Js = await synthesizeHexagonalBinding({
+      bundle: strictTsPtsSeal.data.bundle,
+      targetStack: 'node-esm',
+      localSample: item1Sample
+    });
+    assert.equal(item1Js.ok, true);
+    assert.deepEqual(item1Js.data.adaptedSample, { points: [{ ts: 100, val: 1.5 }] });
+    assert.match(item1Js.data.adapterSource, /"recorded_at":\s*"ts"/);
+    assert.doesNotMatch(item1Js.data.adapterSource, /"timestamp":\s*"ts"/);
+    const item1Mod = await loadJsAdapter(item1Js.data.adapterSource, 'r04-item1');
+    assert.deepEqual(item1Mod.adaptInput(item1Sample), { points: [{ ts: 100, val: 1.5 }] });
+    assert.deepEqual(
+      item1Mod.adaptInput({ samples: [{ recorded_at: 200, reading: 2.5, extra: 'x' }] }),
+      { points: [{ ts: 200, val: 2.5 }] }
+    );
+    const item1Py = await synthesizeHexagonalBinding({
+      bundle: strictTsPtsSeal.data.bundle,
+      targetStack: 'python-fastapi',
+      localSample: item1Sample
+    });
+    assert.deepEqual(
+      runPyAdapter(item1Py.data.adapterSource, 'r04_item1', `m.adapt_input(${JSON.stringify(item1Sample)})`),
+      { points: [{ ts: 100, val: 1.5 }] }
+    );
+
+    const strictPtsSeal = await stack.brickExchange.sealBrick({
+      orgId: 'org-alpha',
+      authorId: 'alice',
+      blueprint: {
+        id: 'r04-strict-points',
+        exportName: 'readPoints',
+        inputSchema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            points: {
+              type: 'array',
+              items: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  recorded_at: { type: 'integer' },
+                  reading: { type: 'number' }
+                }
+              }
+            }
+          }
+        },
+        outputSchema: { type: 'object' },
+        ontology: { domain: 'telemetry', consumesPorts: ['timeseries_window'] }
+      },
+      source: `export function readPoints(x) { if (!x || !Array.isArray(x.points)) throw new Error('bad'); return { n: x.points.length, first: x.points[0] }; }`,
+      positiveChecks: [
+        { name: 'ok', input: { points: [{ recorded_at: 1, reading: 2 }] }, expectedOutput: { n: 1, first: { recorded_at: 1, reading: 2 } } }
+      ],
+      faultChecks: [{ name: 'flt', input: null, expectThrow: true }]
+    });
+    assert.equal(strictPtsSeal.ok, true, JSON.stringify(strictPtsSeal));
+
+    // Item 2: explicit alias { amount: 'gross' } MUST NOT erase declared canonical sibling column `amount`
+    const siblingMatrixSeal = await stack.brickExchange.sealBrick({
+      orgId: 'org-alpha',
+      authorId: 'alice',
+      blueprint: {
+        id: 'r04-matrix-canon',
+        exportName: 'readBoth',
+        inputSchema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            points: {
+              type: 'array',
+              items: {
+                type: 'object',
+                additionalProperties: false,
+                properties: { gross: { type: 'number' } }
+              }
+            },
+            samples: {
+              type: 'array',
+              items: {
+                type: 'object',
+                additionalProperties: false,
+                properties: { amount: { type: 'number' } }
+              }
+            }
+          }
+        },
+        outputSchema: { type: 'object' },
+        ontology: { domain: 'fintech', consumesPorts: ['ledger_event'] }
+      },
+      source: `export function readBoth(x) { if (!x) throw new Error('bad'); return { p: x.points[0].gross, s: x.samples[0].amount }; }`,
+      positiveChecks: [
+        { name: 'ok', input: { points: [{ gross: 10 }], samples: [{ amount: 42 }] }, expectedOutput: { p: 10, s: 42 } }
+      ],
+      faultChecks: [{ name: 'flt', input: null, expectThrow: true }]
+    });
+    assert.equal(siblingMatrixSeal.ok, true, JSON.stringify(siblingMatrixSeal));
+
+    const item2Sample = {
+      points: [['amount'], [10]],
+      samples: [['amount'], [42]]
+    };
+    const item2Js = await synthesizeHexagonalBinding({
+      bundle: siblingMatrixSeal.data.bundle,
+      targetStack: 'node-esm',
+      fieldMap: { amount: 'gross' },
+      localSample: item2Sample
+    });
+    assert.equal(item2Js.ok, true);
+    assert.deepEqual(item2Js.data.adaptedSample, {
+      points: [{ gross: 10 }],
+      samples: [{ amount: 42 }]
+    });
+    const item2Mod = await loadJsAdapter(item2Js.data.adapterSource, 'r04-item2');
+    assert.deepEqual(item2Mod.adaptInput(item2Sample), {
+      points: [{ gross: 10 }],
+      samples: [{ amount: 42 }]
+    });
+    const item2Py = await synthesizeHexagonalBinding({
+      bundle: siblingMatrixSeal.data.bundle,
+      targetStack: 'python-fastapi',
+      fieldMap: { amount: 'gross' },
+      localSample: item2Sample
+    });
+    assert.deepEqual(
+      runPyAdapter(item2Py.data.adapterSource, 'r04_item2', `m.adapt_input(${JSON.stringify(item2Sample)})`),
+      { points: [{ gross: 10 }], samples: [{ amount: 42 }] }
+    );
+
+    // Item 3: top-level array promotion uses points.items schema (and empty strict root returns {})
+    const topArrMat = [['gross', 'extra'], [42, 'drop']];
+    const topArrObj = [{ gross: 42, extra: 'drop' }];
+    const item3MatJs = await synthesizeHexagonalBinding({
+      bundle: siblingMatrixSeal.data.bundle,
+      targetStack: 'node-esm',
+      localSample: topArrMat
+    });
+    assert.equal(item3MatJs.ok, true);
+    assert.deepEqual(item3MatJs.data.adaptedSample, { points: [{ gross: 42 }] });
+    const item3MatMod = await loadJsAdapter(item3MatJs.data.adapterSource, 'r04-item3-mat');
+    assert.deepEqual(item3MatMod.adaptInput(topArrMat), { points: [{ gross: 42 }] });
+    assert.deepEqual(item3MatMod.adaptInput(topArrObj), { points: [{ gross: 42 }] });
+    const item3MatPy = await synthesizeHexagonalBinding({
+      bundle: siblingMatrixSeal.data.bundle,
+      targetStack: 'python-fastapi',
+      localSample: topArrMat
+    });
+    assert.deepEqual(
+      runPyAdapter(item3MatPy.data.adapterSource, 'r04_item3_mat', `{"mat": m.adapt_input(${JSON.stringify(topArrMat)}), "obj": m.adapt_input(${JSON.stringify(topArrObj)})}`),
+      { mat: { points: [{ gross: 42 }] }, obj: { points: [{ gross: 42 }] } }
+    );
+
+    const item3ObjJs = await synthesizeHexagonalBinding({
+      bundle: siblingMatrixSeal.data.bundle,
+      targetStack: 'node-esm',
+      localSample: topArrObj
+    });
+    assert.deepEqual(item3ObjJs.data.adaptedSample, { points: [{ gross: 42 }] });
+
+    const emptyStrictSeal = await stack.brickExchange.sealBrick({
+      orgId: 'org-alpha',
+      authorId: 'alice',
+      blueprint: {
+        id: 'r04-empty-strict-root',
+        exportName: 'acceptEmpty',
+        inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+        outputSchema: { type: 'boolean' }
+      },
+      source: `export function acceptEmpty(x) { if (!x || typeof x !== 'object') throw new Error('bad'); return Object.keys(x).length === 0; }`,
+      positiveChecks: [{ name: 'ok', input: {}, expectedOutput: true }],
+      faultChecks: [{ name: 'flt', input: null, expectThrow: true }]
+    });
+    assert.equal(emptyStrictSeal.ok, true);
+    const emptyArrJs = await synthesizeHexagonalBinding({
+      bundle: emptyStrictSeal.data.bundle,
+      targetStack: 'node-esm',
+      localSample: [['gross'], [42]]
+    });
+    assert.deepEqual(emptyArrJs.data.adaptedSample, {});
+    const emptyArrMod = await loadJsAdapter(emptyArrJs.data.adapterSource, 'r04-item3-empty');
+    assert.deepEqual(emptyArrMod.adaptInput([['gross'], [42]]), {});
+    assert.deepEqual(emptyArrMod.adaptInput([{ gross: 42 }]), {});
+    const emptyArrPy = await synthesizeHexagonalBinding({
+      bundle: emptyStrictSeal.data.bundle,
+      targetStack: 'python-fastapi',
+      localSample: [{ gross: 42 }]
+    });
+    assert.deepEqual(emptyArrPy.data.adaptedSample, {});
+    assert.deepEqual(
+      runPyAdapter(emptyArrPy.data.adapterSource, 'r04_item3_empty', `{"mat": m.adapt_input([["gross"], [42]]), "obj": m.adapt_input([{"gross": 42}])}`),
+      { mat: {}, obj: {} }
+    );
+
+    // Item 4: promotion enforces strict points.items on open root AND with explicit fieldMap: { rows: 'points' }
+    const openRootSeal = await stack.brickExchange.sealBrick({
+      orgId: 'org-alpha',
+      authorId: 'alice',
+      blueprint: {
+        id: 'r04-open-root-strict-pts',
+        exportName: 'readOpen',
+        inputSchema: {
+          type: 'object',
+          additionalProperties: true,
+          properties: {
+            points: {
+              type: 'array',
+              items: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  recorded_at: { type: 'integer' },
+                  reading: { type: 'number' }
+                }
+              }
+            }
+          }
+        },
+        outputSchema: { type: 'object' },
+        ontology: { domain: 'telemetry', consumesPorts: ['timeseries_window'] }
+      },
+      source: `export function readOpen(x) { if (!x || !Array.isArray(x.points)) throw new Error('bad'); return { points: x.points }; }`,
+      positiveChecks: [
+        { name: 'ok', input: { points: [{ recorded_at: 1, reading: 2 }] }, expectedOutput: { points: [{ recorded_at: 1, reading: 2 }] } }
+      ],
+      faultChecks: [{ name: 'flt', input: null, expectThrow: true }]
+    });
+    assert.equal(openRootSeal.ok, true);
+
+    const openSample = { rows: [{ ts: 1000, val: 3.5, extra: 'strip-from-points' }] };
+    const openJs = await synthesizeHexagonalBinding({
+      bundle: openRootSeal.data.bundle,
+      targetStack: 'node-esm',
+      fieldMap: { ts: 'recorded_at', val: 'reading' },
+      localSample: openSample
+    });
+    assert.deepEqual(openJs.data.adaptedSample.points, [{ recorded_at: 1000, reading: 3.5 }]);
+    const openMod = await loadJsAdapter(openJs.data.adapterSource, 'r04-item4-open');
+    assert.deepEqual(openMod.adaptInput(openSample).points, [{ recorded_at: 1000, reading: 3.5 }]);
+    const openPy = await synthesizeHexagonalBinding({
+      bundle: openRootSeal.data.bundle,
+      targetStack: 'python-fastapi',
+      fieldMap: { ts: 'recorded_at', val: 'reading' },
+      localSample: openSample
+    });
+    assert.deepEqual(
+      runPyAdapter(openPy.data.adapterSource, 'r04_item4_open', `m.adapt_input(${JSON.stringify(openSample)})`).points,
+      [{ recorded_at: 1000, reading: 3.5 }]
+    );
+
+    const aliasRowsJs = await synthesizeHexagonalBinding({
+      bundle: strictPtsSeal.data.bundle,
+      targetStack: 'node-esm',
+      fieldMap: { rows: 'points', ts: 'recorded_at', val: 'reading' },
+      localSample: openSample
+    });
+    assert.deepEqual(aliasRowsJs.data.adaptedSample, { points: [{ recorded_at: 1000, reading: 3.5 }] });
+    const aliasRowsMod = await loadJsAdapter(aliasRowsJs.data.adapterSource, 'r04-item4-alias');
+    assert.deepEqual(aliasRowsMod.adaptInput(openSample), { points: [{ recorded_at: 1000, reading: 3.5 }] });
+    assert.deepEqual(
+      aliasRowsMod.adaptInput({ rows: [['ts', 'val', 'extra'], [2000, 4.5, 'drop']] }),
+      { points: [{ recorded_at: 2000, reading: 4.5 }] }
+    );
+    const aliasRowsPy = await synthesizeHexagonalBinding({
+      bundle: strictPtsSeal.data.bundle,
+      targetStack: 'python-fastapi',
+      fieldMap: { rows: 'points', ts: 'recorded_at', val: 'reading' },
+      localSample: openSample
+    });
+    assert.deepEqual(
+      runPyAdapter(aliasRowsPy.data.adapterSource, 'r04_item4_alias', `{"obj": m.adapt_input(${JSON.stringify(openSample)}), "mat": m.adapt_input({"rows": [["ts", "val", "extra"], [2000, 4.5, "drop"]]})}`),
+      {
+        obj: { points: [{ recorded_at: 1000, reading: 3.5 }] },
+        mat: { points: [{ recorded_at: 2000, reading: 4.5 }] }
+      }
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Lens 4 R04 [Items 5-8]: ASI class, static{}, function() callbacks, TS generic arrow defaults/returns, reserved re-export aliases + NBSP, and O(N) export extraction', async () => {
+  // Item 5: ASI before class, ES2022 static { ... }, and traditional function(...) callbacks
+  const asiClassSrc = `const base={Base:Object}\nclass A extends base.Base {} /'/.test("'"); export const ok=1;`;
+  const asiClassMasked = maskStringAndTemplateBodies(stripJsCommentsPreservingLiterals(asiClassSrc));
+  assert.match(asiClassMasked, /\bexport const ok=1/);
+  assert.equal(isWebStandardPureBrickSource(asiClassSrc), true);
+
+  const asiClassImpure = `const base={Base:Object}\nclass A extends base.Base {} /'/.test("'"); export const env=process.env;`;
+  assert.equal(isWebStandardPureBrickSource(asiClassImpure), false);
+
+  const staticBlockImpure = `class Outer { static { class Inner extends base.Base {} /'/.test("'"); } } export const env=process.env;`;
+  assert.equal(isWebStandardPureBrickSource(staticBlockImpure), false);
+
+  const staticBlockPure = `export function f(base) { class Outer { static { class Inner extends base.Base {} /process/.test("'"); } } return Outer; }`;
+  assert.equal(isWebStandardPureBrickSource(staticBlockPure), true);
+
+  const fnExprLabelImpure = `const f = [1].map(function(y) { lbl: { 1; } /'/.test(y); return process.env; }); export const run = f;`;
+  assert.equal(isWebStandardPureBrickSource(fnExprLabelImpure), false);
+
+  const fnExprSwitchPure = `export const run = function(x) { switch (x) { case 1: { 1; } /process/.test(String(x)); break; } return 1; } / 2;`;
+  assert.equal(isWebStandardPureBrickSource(fnExprSwitchPure), true);
+
+  const fnExprDeclExtract = `cb = function(y) { lbl: { 1; } /[{]/.test(y); switch (y) { case 1: {} /[,;]/.test(y); break; } }, ok = 1;`;
+  assert.deepEqual(extractExportedDeclaratorNames(fnExprDeclExtract, 0), ['cb', 'ok']);
+
+  const staticDeclExtract = `Outer = class { static { class Inner extends base.Base {} /[,;]/.test("'"); } }, ok = 1;`;
+  assert.deepEqual(extractExportedDeclaratorNames(staticDeclExtract, 0), ['Outer', 'ok']);
+
+  // Item 6: TS generic arrow defaults and generic return annotations
+  assert.deepEqual(
+    extractExportedDeclaratorNames(`pick = <T, U = string>(a: T, b: U) => b, ok = 1;`, 0),
+    ['pick', 'ok']
+  );
+  assert.deepEqual(
+    extractExportedDeclaratorNames(`pick = <T = Record<string, number>>(a: T) => a, ok = 1;`, 0),
+    ['pick', 'ok']
+  );
+  assert.deepEqual(
+    extractExportedDeclaratorNames(`pick = <T = Map<string, number>>(a: T): Record<string, T> => ({ a }), ok = 1;`, 0),
+    ['pick', 'ok']
+  );
+  assert.deepEqual(
+    extractExportedDeclaratorNames(`pick = <T, U = string>(a: T, b: U): Record<string, U> => ({ x: b }), ok = 1;`, 0),
+    ['pick', 'ok']
+  );
+  assert.deepEqual(
+    extractExportedDeclaratorNames(`a = x < (y = 1), SECOND = 2;`, 0),
+    ['a', 'SECOND']
+  );
+
+  // Item 5 sealBrick (transpileBrickSourceToCjs) verification for ASI class + static{} + function() callback
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kruschstack-r04-lex-'));
+  try {
+    const stack = createKruschStack({ workspaceRoot: tmpDir, ephemeral: true });
+    const sealed = await stack.brickExchange.sealBrick({
+      orgId: 'org-alpha',
+      authorId: 'alice',
+      blueprint: {
+        id: 'r04-lexer-sync',
+        exportName: 'runLex',
+        inputSchema: { type: 'integer' },
+        outputSchema: { type: 'boolean' }
+      },
+      source: `export function runLex(x) {
+        if (x === null) throw new Error('bad');
+        const base = { Base: class {} }
+        class A extends base.Base {} /'/.test("'");
+        class Outer { static { class Inner extends base.Base {} /process/.test("'"); if (Inner) {} } }
+        [x].map(function(y) { lbl: { 1; } /'/.test(String(y)); switch (y) { case 1: {} /process/.test("'"); break; } return y; });
+        return Boolean(A && Outer);
+      }`,
+      positiveChecks: [{ name: 'ok', input: 1, expectedOutput: true }],
+      faultChecks: [{ name: 'flt', input: null, expectThrow: true }]
+    });
+    assert.equal(sealed.ok, true, JSON.stringify(sealed));
+
+    // Item 7: reserved re-export aliases (`as import`, `* as export`) and NBSP (U+00A0)
+    const repoDir = path.join(tmpDir, 'reexport-repo');
+    fs.mkdirSync(repoDir, { recursive: true });
+    fs.writeFileSync(path.join(repoDir, 'x.js'), `export const read = 1;\n`, 'utf8');
+    fs.writeFileSync(path.join(repoDir, 'm.js'), `export const val = 2;\n`, 'utf8');
+    fs.writeFileSync(
+      path.join(repoDir, 'barrel.js'),
+      `export { read as import } from './x.js';\nexport * as export from './m.js';\nexport\u00A0{ val }\u00A0from\u00A0'./m.js';\n`,
+      'utf8'
+    );
+
+    const compiled = compileDirectoryToHydraGraph(repoDir);
+    assert.equal(compiled.ok, true);
+    const barrelEdges = compiled.data.edges.filter(
+      (e) => e.type === 'IMPORTS' && e.from === 'file:barrel.js'
+    );
+    assert.ok(barrelEdges.some((e) => e.to === 'file:x.js'), `Missing x.js edge: ${JSON.stringify(barrelEdges)}`);
+    assert.ok(barrelEdges.some((e) => e.to === 'file:m.js'), `Missing m.js edge: ${JSON.stringify(barrelEdges)}`);
+
+    const blastX = stack.brickExchange.analyzeBlastRadius({
+      repoDir,
+      changedFiles: ['x.js']
+    });
+    assert.equal(blastX.ok, true);
+    assert.deepEqual(blastX.data.hop1Dependents, ['barrel.js']);
+    const verifyX = await stack.brickExchange.verifyBlastRadius({
+      repoDir,
+      candidateEdits: { 'x.js': `export const read = 10;\n` }
+    });
+    assert.equal(verifyX.ok, true, `export { read as import } must not fabricate default import: ${JSON.stringify(verifyX)}`);
+
+    const blastM = stack.brickExchange.analyzeBlastRadius({
+      repoDir,
+      changedFiles: ['m.js']
+    });
+    assert.equal(blastM.ok, true);
+    assert.deepEqual(blastM.data.hop1Dependents, ['barrel.js']);
+
+    // Item 8: 1,000 exported constants complete fast (O(N), well under 500ms even on slow CI; target <50ms locally)
+    const manyDir = path.join(tmpDir, 'many-exports');
+    fs.mkdirSync(manyDir, { recursive: true });
+    const manySrc = Array.from({ length: 1000 }, (_, i) => `export const c${i} = ${i};`).join('\n');
+    fs.writeFileSync(path.join(manyDir, 'many.js'), manySrc, 'utf8');
+    const t0 = performance.now();
+    const manyGraph = compileDirectoryToHydraGraph(manyDir);
+    const hydraMs = performance.now() - t0;
+    assert.equal(manyGraph.ok, true);
+    const manyNode = manyGraph.data.nodes.find((n) => n.id === 'file:many.js');
+    assert.equal(manyNode.symbols.length, 1000);
+    assert.ok(hydraMs < 500, `HydraScope 1,000-export parse took ${hydraMs.toFixed(1)}ms (expected O(N) < 500ms)`);
+
+    const t1 = performance.now();
+    const manyBlast = stack.brickExchange.analyzeBlastRadius({
+      repoDir: manyDir,
+      changedFiles: ['many.js']
+    });
+    const blastMs = performance.now() - t1;
+    assert.equal(manyBlast.ok, true);
+    assert.ok(blastMs < 500, `Brick Exchange 1,000-export parse took ${blastMs.toFixed(1)}ms (expected O(N) < 500ms)`);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
