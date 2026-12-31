@@ -211,11 +211,15 @@ function sha256(text) {
  * INV-GIT-01: Mask comments, regex literals, and string/template literals with spaces
  * while preserving every newline and exact character offset.
  * @param {string} source
- * @param {{ maskStrings?: boolean, allowHashComment?: boolean }} [options]
+ * @param {{ maskStrings?: boolean, allowHashComment?: boolean, filePath?: string, isJsxFile?: boolean }} [options]
  * @returns {string}
  */
 export function maskCodePreservingNewlines(source, options = {}) {
-  const { maskStrings = true, allowHashComment = false } = options || {};
+  const { maskStrings = true, allowHashComment = false, filePath = '', isJsxFile } = options || {};
+  const fpLower = String(filePath || '').toLowerCase();
+  const resolvedIsJsx =
+    typeof isJsxFile === 'boolean' ? isJsxFile : /\.(?:jsx|tsx)$/i.test(fpLower);
+  const isPlainJsTs = !resolvedIsJsx && /\.(?:js|mjs|cjs|ts|mts|cts)$/i.test(fpLower);
   const input = String(source ?? '');
   const out = new Array(input.length);
   let i = 0;
@@ -267,8 +271,17 @@ export function maskCodePreservingNewlines(source, options = {}) {
       continue;
     }
 
-    // Single-line regex literal /.../
+    // Single-line regex literal /.../ (never treat JSX/markup closing tags `</Tag>` or JSX `</>` as regex starts)
+    const afterSlash =
+      ch === '/' && i > 0 && input[i - 1] === '<' ? input.slice(i + 1, Math.min(len, i + 128)) : '';
+    const isClosingTagSlash =
+      ch === '/' &&
+      i > 0 &&
+      input[i - 1] === '<' &&
+      ((!isPlainJsTs && /^[A-Za-z_$][A-Za-z0-9_.:-]*\s*>/.test(afterSlash)) ||
+        (resolvedIsJsx && /^\s*>/.test(afterSlash)));
     if (
+      !isClosingTagSlash &&
       ch === '/' &&
       next !== '/' &&
       next !== '*' &&
@@ -778,6 +791,7 @@ const UNARY_PREFIX_KEYWORDS = new Set([
   'case',
   'else',
   'default',
+  'do',
   'typeof',
   'void',
   'delete',
@@ -785,7 +799,6 @@ const UNARY_PREFIX_KEYWORDS = new Set([
   'instanceof',
   'await',
   'yield',
-  'of',
   'new'
 ]);
 
@@ -817,11 +830,12 @@ function isIncompleteExpressionLineEnd(commentsOnly, masked, lineEndIdx, minIdx 
     return false;
   }
   if (ch === '!') {
-    // Distinguish prefix logical negation (`!`) from postfix TS non-null assertion (`val!`, `fn()!`).
+    // Walk backward past all consecutive `!` characters (and horizontal whitespace)
+    // to distinguish prefix logical negation (`!`, `!!`) from postfix TS non-null assertions (`val!`, `val!!`, `fn()!!`).
     let beforeIdx = idx - 1;
     while (beforeIdx >= minIdx) {
       const bc = commentsOnly[beforeIdx];
-      if (bc === ' ' || bc === '\t') {
+      if (bc === ' ' || bc === '\t' || (bc === '!' && masked[beforeIdx] === '!')) {
         beforeIdx -= 1;
         continue;
       }
@@ -927,22 +941,53 @@ function findTsTypeArgsEnd(masked, ltIdx, minIdx) {
   const beforeWord = wStart - 1 >= minIdx ? masked[wStart - 1] : '';
   if (beforeWord !== '.' && UNARY_PREFIX_KEYWORDS.has(word)) return -1;
 
-  let depth = 1;
+  let angle = 1;
+  let paren = 0;
+  let bracket = 0;
+  let brace = 0;
+  let sawTopLevelExtends = false;
   let j = ltIdx + 1;
   const len = masked.length;
-  while (j < len && depth > 0) {
+  while (j < len && angle > 0) {
     const c = masked[j];
     const next = j + 1 < len ? masked[j + 1] : '';
-    if (c === '<') {
-      depth += 1;
+    if (c === '(') {
+      paren += 1;
+    } else if (c === ')') {
+      if (paren === 0) return -1;
+      paren -= 1;
+    } else if (c === '[') {
+      bracket += 1;
+    } else if (c === ']') {
+      if (bracket === 0) return -1;
+      bracket -= 1;
+    } else if (c === '{') {
+      brace += 1;
+    } else if (c === '}') {
+      if (brace === 0) return -1;
+      brace -= 1;
+    } else if (c === '<') {
+      angle += 1;
     } else if (c === '>') {
-      depth -= 1;
-      if (depth === 0) break;
+      angle -= 1;
+      if (angle === 0) break;
     } else if (c === '=' && next === '>') {
       j += 2;
       continue;
+    } else if (c === '?') {
+      if (angle === 1 && paren === 0 && bracket === 0 && brace === 0 && !sawTopLevelExtends) {
+        return -1;
+      }
+    } else if (angle === 1 && paren === 0 && bracket === 0 && brace === 0 && /[A-Za-z_$]/.test(c)) {
+      let kwEnd = j + 1;
+      while (kwEnd < len && /[A-Za-z0-9_$]/.test(masked[kwEnd])) kwEnd += 1;
+      if (masked[j - 1] !== '.' && masked.slice(j, kwEnd) === 'extends') {
+        sawTopLevelExtends = true;
+      }
+      j = kwEnd;
+      continue;
     } else if (
-      c === ';' ||
+      (c === ';' && brace === 0) ||
       c === '\n' ||
       c === '\r' ||
       c === '=' ||
@@ -953,11 +998,72 @@ function findTsTypeArgsEnd(masked, ltIdx, minIdx) {
     }
     j += 1;
   }
-  if (depth !== 0 || j >= len) return -1;
+  if (angle !== 0 || paren !== 0 || bracket !== 0 || brace !== 0 || j >= len) return -1;
   let after = j + 1;
   while (after < len && (masked[after] === ' ' || masked[after] === '\t')) after += 1;
   if (after >= len || masked[after] !== '(') return -1;
   return j;
+}
+
+/**
+ * If `masked[ltIdx]` in a JS/TS expression-start context opens a generic arrow parameter list
+ * such as `<T extends Item>(x: T) => ...` or `<T, U>(x: T, y: U) => ...`, return the index of
+ * the closing `>`; otherwise -1.
+ * @param {string} masked
+ * @param {number} ltIdx
+ * @param {number} minIdx
+ * @returns {number}
+ */
+function findTsGenericArrowParamsEnd(masked, ltIdx, minIdx) {
+  if (masked[ltIdx] !== '<') return -1;
+  if (!isJsxStartContext(masked, ltIdx, minIdx)) return -1;
+  const len = masked.length;
+  let angle = 1;
+  let paren = 0;
+  let bracket = 0;
+  let brace = 0;
+  let j = ltIdx + 1;
+  while (j < len && angle > 0) {
+    const c = masked[j];
+    const next = j + 1 < len ? masked[j + 1] : '';
+    if (c === '(') paren += 1;
+    else if (c === ')') {
+      if (paren === 0) return -1;
+      paren -= 1;
+    } else if (c === '[') bracket += 1;
+    else if (c === ']') {
+      if (bracket === 0) return -1;
+      bracket -= 1;
+    } else if (c === '{') brace += 1;
+    else if (c === '}') {
+      if (brace === 0) return -1;
+      brace -= 1;
+    } else if (c === '<') angle += 1;
+    else if (c === '>') {
+      angle -= 1;
+      if (angle === 0) break;
+    } else if (c === '=' && next === '>') {
+      j += 2;
+      continue;
+    } else if (
+      (c === ';' && brace === 0) ||
+      c === '\n' ||
+      c === '\r' ||
+      (c === '&' && next === '&') ||
+      (c === '|' && next === '|')
+    ) {
+      return -1;
+    }
+    j += 1;
+  }
+  if (angle !== 0 || paren !== 0 || bracket !== 0 || brace !== 0 || j >= len) return -1;
+  let after = j + 1;
+  while (after < len && (masked[after] === ' ' || masked[after] === '\t')) after += 1;
+  if (after >= len || masked[after] !== '(') return -1;
+  const closeParen = findMatchingParen(masked, after);
+  if (closeParen < 0) return -1;
+  const scan = scanJsTsAfterParams(masked, closeParen + 1, { stopAtArrow: true });
+  return scan.arrowIndex >= 0 ? j : -1;
 }
 
 /**
@@ -1020,6 +1126,12 @@ function matchJsxOpeningTag(masked, ltIdx) {
     .match(/^<([A-Za-z_$][A-Za-z0-9_.:-]*)(?=[\s/>])/);
   if (!head) return null;
   let j = ltIdx + head[0].length;
+  // Reject TypeScript generic arrow headers like `<T extends Item>(x: T) => ...`
+  // or `<T,>(x: T) => ...` / `<T, U>(x: T) => ...` even in .tsx files.
+  const afterTag = masked.slice(j, Math.min(masked.length, j + 160));
+  const looksLikeTsGenericParams =
+    /^\s*,\s*(?:[A-Za-z_$>]|$)/.test(afterTag) ||
+    /^\s+extends\b(?!\s*=)/.test(afterTag);
   let bDepth = 0;
   let pDepth = 0;
   let kDepth = 0;
@@ -1036,6 +1148,9 @@ function matchJsxOpeningTag(masked, ltIdx) {
         return { selfClosing: true, endIdx: j + 2 };
       }
       if (c === '>') {
+        if (looksLikeTsGenericParams) {
+          return null;
+        }
         return { selfClosing: false, endIdx: j + 1 };
       }
       if (c === ';' || c === '<') {
@@ -1048,13 +1163,52 @@ function matchJsxOpeningTag(masked, ltIdx) {
 }
 
 /**
+ * Replace specified absolute `[start, end)` ranges within `slice` (starting at `sliceStartOffset`)
+ * with spaces while preserving newlines and exact character offsets.
+ * @param {string} slice
+ * @param {number} sliceStartOffset
+ * @param {Array<[number, number]>} ranges
+ * @returns {string}
+ */
+function blankRangesInSlice(slice, sliceStartOffset, ranges) {
+  if (!ranges || ranges.length === 0 || !slice) return slice;
+  const chars = slice.split('');
+  const sliceLen = chars.length;
+  for (const [absStart, absEnd] of ranges) {
+    const relStart = Math.max(0, absStart - sliceStartOffset);
+    const relEnd = Math.min(sliceLen, absEnd - sliceStartOffset);
+    for (let k = relStart; k < relEnd; k += 1) {
+      if (chars[k] !== '\n' && chars[k] !== '\r') {
+        chars[k] = ' ';
+      }
+    }
+  }
+  return chars.join('');
+}
+
+/**
  * Find the end index (exclusive) of a concise arrow expression body inside masked JS/TS source.
  * @param {string} masked
  * @param {number} startIndex
  * @param {string} [commentsOnly]
+ * @param {{ isJsxFile?: boolean, nonExecSpans?: Array<[number, number]> | null }} [options]
  * @returns {number}
  */
-function findConciseExpressionEnd(masked, startIndex, commentsOnly = '') {
+function findConciseExpressionEnd(
+  masked,
+  startIndex,
+  commentsOnly = '',
+  { isJsxFile = false, nonExecSpans = null } = {}
+) {
+  const pushNonExecSpan = (start, end) => {
+    if (!nonExecSpans || end <= start) return;
+    const last = nonExecSpans[nonExecSpans.length - 1];
+    if (last && last[1] >= start) {
+      last[1] = Math.max(last[1], end);
+    } else {
+      nonExecSpans.push([start, end]);
+    }
+  };
   let paren = 0;
   let bracket = 0;
   let curly = 0;
@@ -1136,10 +1290,19 @@ function findConciseExpressionEnd(masked, startIndex, commentsOnly = '') {
       } else {
         const typeArgsEnd = findTsTypeArgsEnd(masked, i, startIndex);
         if (typeArgsEnd >= 0) {
+          // Blank the interior of `<...>` so type-level signatures never emit phantom call edges,
+          // while keeping `<` and `>` delimiters intact.
+          pushNonExecSpan(i + 1, typeArgsEnd);
           i = typeArgsEnd + 1;
           continue;
         }
-        if (isJsxStartContext(masked, i, startIndex)) {
+        const genericArrowParamsEnd = findTsGenericArrowParamsEnd(masked, i, startIndex);
+        if (genericArrowParamsEnd >= 0) {
+          pushNonExecSpan(i + 1, genericArrowParamsEnd);
+          i = genericArrowParamsEnd + 1;
+          continue;
+        }
+        if (isJsxFile && isJsxStartContext(masked, i, startIndex)) {
           const openTag = matchJsxOpeningTag(masked, i);
           if (openTag) {
             if (!openTag.selfClosing) {
@@ -1155,6 +1318,8 @@ function findConciseExpressionEnd(masked, startIndex, commentsOnly = '') {
     if (inJsxText) {
       if (ch === '{') {
         jsxStack.push({ kind: 'expr', paren: 0, bracket: 0, curly: 0 });
+      } else {
+        pushNonExecSpan(i, i + 1);
       }
       i += 1;
       continue;
@@ -1230,11 +1395,17 @@ function extractCalledSymbols(maskedBody, selfSymbolName) {
 /**
  * Extract symbols and outbound call edges from JS/TS source code using INV-GIT-01.
  * @param {string} source
+ * @param {string} [filePath='']
  * @returns {{ symbols: Array<object>, edges: Array<object> }}
  */
-function parseJsTsSymbols(source) {
-  const commentsOnly = maskCodePreservingNewlines(source, { maskStrings: false });
-  const masked = maskCodePreservingNewlines(source);
+function parseJsTsSymbols(source, filePath = '') {
+  const isJsxFile = /\.(?:jsx|tsx)$/i.test(String(filePath || ''));
+  const commentsOnly = maskCodePreservingNewlines(source, {
+    maskStrings: false,
+    filePath,
+    isJsxFile
+  });
+  const masked = maskCodePreservingNewlines(source, { filePath, isJsxFile });
   const lineOffsets = buildLineOffsets(source);
   const lines = source.split(/\r?\n/);
   const symbols = [];
@@ -1284,7 +1455,11 @@ function parseJsTsSymbols(source) {
 
   function recordConciseArrow(symbolName, declStartIndex, arrowIndex) {
     const exprStart = skipArrowTrivia(source, masked, arrowIndex + 2);
-    const exprEnd = findConciseExpressionEnd(masked, exprStart, commentsOnly);
+    const nonExecSpans = [];
+    const exprEnd = findConciseExpressionEnd(masked, exprStart, commentsOnly, {
+      isJsxFile,
+      nonExecSpans
+    });
     const startLine = offsetToLine(lineOffsets, declStartIndex);
     const endLine = offsetToLine(lineOffsets, Math.max(declStartIndex, exprEnd - 1));
     const key = `${symbolName}:${startLine}`;
@@ -1297,6 +1472,7 @@ function parseJsTsSymbols(source) {
       .trim();
     const fullBody = source.slice(declStartIndex, exprEnd);
     const maskedBody = masked.slice(exprStart, exprEnd);
+    const callBody = blankRangesInSlice(maskedBody, exprStart, nonExecSpans);
     const snippet = lines.slice(startLine - 1, Math.min(endLine, startLine + 24)).join('\n');
 
     symbols.push({
@@ -1309,7 +1485,7 @@ function parseJsTsSymbols(source) {
       snippet
     });
 
-    const callees = extractCalledSymbols(maskedBody, symbolName);
+    const callees = extractCalledSymbols(callBody, symbolName);
     for (const callee of callees) {
       edges.push({
         from_symbol: symbolName,
@@ -1605,6 +1781,7 @@ function splitTopLevelCommas(text) {
   let angle = 0;
   let paren = 0;
   let bracket = 0;
+  let curly = 0;
   let start = 0;
   const parts = [];
   for (let i = 0; i < text.length; i += 1) {
@@ -1615,7 +1792,9 @@ function splitTopLevelCommas(text) {
     else if (c === ')') paren = Math.max(0, paren - 1);
     else if (c === '[') bracket += 1;
     else if (c === ']') bracket = Math.max(0, bracket - 1);
-    else if (c === ',' && angle === 0 && paren === 0 && bracket === 0) {
+    else if (c === '{') curly += 1;
+    else if (c === '}') curly = Math.max(0, curly - 1);
+    else if (c === ',' && angle === 0 && paren === 0 && bracket === 0 && curly === 0) {
       parts.push(text.slice(start, i));
       start = i + 1;
     }
@@ -1624,10 +1803,125 @@ function splitTopLevelCommas(text) {
   return parts;
 }
 
-function collectJavaShadowedNames(maskedSignature, maskedBody) {
-  const shadowed = new Set();
+function splitTopLevelChar(text, sep) {
+  let paren = 0;
+  let bracket = 0;
+  let curly = 0;
+  let start = 0;
+  const parts = [];
+  for (let i = 0; i < text.length; i += 1) {
+    const c = text[i];
+    if (c === '(') paren += 1;
+    else if (c === ')') paren = Math.max(0, paren - 1);
+    else if (c === '[') bracket += 1;
+    else if (c === ']') bracket = Math.max(0, bracket - 1);
+    else if (c === '{') curly += 1;
+    else if (c === '}') curly = Math.max(0, curly - 1);
+    else if (c === sep && paren === 0 && bracket === 0 && curly === 0) {
+      parts.push(text.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(text.slice(start));
+  return parts;
+}
 
-  // 1. Method parameters: locate parameter (...) before optional `throws ...`
+function findJavaStmtEnd(body, fromIdx) {
+  let paren = 0;
+  let bracket = 0;
+  let curly = 0;
+  for (let i = fromIdx; i < body.length; i += 1) {
+    const c = body[i];
+    if (c === '(') paren += 1;
+    else if (c === ')') paren = Math.max(0, paren - 1);
+    else if (c === '[') bracket += 1;
+    else if (c === ']') bracket = Math.max(0, bracket - 1);
+    else if (c === '{') curly += 1;
+    else if (c === '}') {
+      if (curly === 0 && paren === 0 && bracket === 0) return i;
+      curly = Math.max(0, curly - 1);
+    } else if (c === ';' && paren === 0 && bracket === 0 && curly === 0) {
+      return i;
+    }
+  }
+  return body.length;
+}
+
+function isJavaNameShadowedAt(shadowedScopes, name, callOffset) {
+  if (!name) return false;
+  const list = shadowedScopes.get(name);
+  if (!list) return false;
+  for (const rec of list) {
+    if (callOffset >= rec.fromOffset && callOffset < rec.scopeEnd) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function collectJavaShadowedScopes(maskedSignature, maskedBody) {
+  /** @type {Map<string, Array<{ fromOffset: number, scopeEnd: number }>>} */
+  const scopes = new Map();
+  const addScope = (name, fromOffset, scopeEnd) => {
+    if (!name || JAVA_KEYWORDS.has(name) || scopeEnd <= fromOffset) return;
+    let list = scopes.get(name);
+    if (!list) {
+      list = [];
+      scopes.set(name, list);
+    }
+    list.push({ fromOffset, scopeEnd });
+  };
+
+  // Preserve exact character offsets when blanking annotations
+  const body = maskedBody.replace(/@[A-Za-z_$][\w$]*(?:\([^)]*\))?/g, (m) =>
+    m.replace(/[^\r\n]/g, ' ')
+  );
+
+  // Build `{ ... }` block scope ranges across the masked method body
+  const blocks = [{ start: 0, end: body.length }];
+  const braceStack = [];
+  for (let i = 0; i < body.length; i += 1) {
+    const c = body[i];
+    if (c === '{') {
+      braceStack.push(i);
+    } else if (c === '}' && braceStack.length > 0) {
+      const openIdx = braceStack.pop();
+      blocks.push({ start: openIdx, end: i + 1 });
+    }
+  }
+  while (braceStack.length > 0) {
+    const openIdx = braceStack.pop();
+    blocks.push({ start: openIdx, end: body.length });
+  }
+
+  const getEnclosingBlockEnd = (offset) => {
+    let bestEnd = body.length;
+    let bestSpan = Infinity;
+    for (const b of blocks) {
+      if (offset >= b.start && offset < b.end) {
+        const span = b.end - b.start;
+        if (span < bestSpan) {
+          bestSpan = span;
+          bestEnd = b.end;
+        }
+      }
+    }
+    return bestEnd;
+  };
+
+  const getAttachedStatementEnd = (afterHeaderIdx) => {
+    let j = afterHeaderIdx;
+    while (j < body.length && /\s/.test(body[j])) j += 1;
+    if (j >= body.length) return body.length;
+    if (body[j] === '{') {
+      const closeIdx = findMatchingBrace(body, j);
+      return closeIdx >= 0 ? closeIdx + 1 : body.length;
+    }
+    const semiIdx = findJavaStmtEnd(body, j);
+    return semiIdx < body.length ? semiIdx + 1 : body.length;
+  };
+
+  // 1. Method parameters apply across [0, body.length]
   const sigNoThrows = maskedSignature.replace(/\bthrows\s+[A-Za-z0-9_.,\s$]+$/, '').trimEnd();
   if (sigNoThrows.endsWith(')')) {
     let depth = 0;
@@ -1652,71 +1946,118 @@ function collectJavaShadowedNames(maskedSignature, maskedBody) {
           .trim();
         if (!cleaned) continue;
         const m = cleaned.match(/([A-Za-z_$][\w$]*)$/);
-        if (m && !JAVA_KEYWORDS.has(m[1])) {
-          shadowed.add(m[1]);
+        if (m) {
+          addScope(m[1], 0, body.length);
         }
       }
     }
   }
 
-  // 2. Local variable declarations, multi-declarators, for-each/for/catch/try headers, instanceof patterns
-  const body = maskedBody.replace(/@[A-Za-z_$][\w$]*(?:\([^)]*\))?/g, ' ');
-  const localDeclRe = /(?:^|[;{}])\s*(?:final\s+)?([A-Za-z_$][\w$.]*(?:\s*<[^;{}]*>)?(?:\s*\[\s*\])*)\s+([A-Za-z_$][\w$]*)\s*(?:\[\s*\])*\s*(?:[=;]|,[^;{}]*)/g;
+  // 2. Local variable declarations (capture full declaration tail up to `;`, avoiding indexOf collisions)
+  const localDeclRe =
+    /(?:^|[;{}])\s*(?:final\s+)?([A-Za-z_$][\w$.]*(?:\s*<[^;{}]*>)?(?:\s*\[\s*\])*)\s+([A-Za-z_$][\w$]*)\s*(?:\[\s*\])*\s*(?=[=;,])/g;
   for (const m of body.matchAll(localDeclRe)) {
     const typeLead = m[1].trim().split(/[\s<[.,]/)[0];
     if (JAVA_NON_TYPE_KEYWORDS.has(typeLead)) continue;
     const firstVar = m[2];
-    if (!JAVA_KEYWORDS.has(firstVar)) {
-      shadowed.add(firstVar);
-    }
-    const tail = m[0].slice(m[0].indexOf(firstVar) + firstVar.length);
+    const firstVarEnd = m.index + m[0].length;
+    const semiIdx = findJavaStmtEnd(body, firstVarEnd);
+    const scopeEnd = getEnclosingBlockEnd(firstVarEnd);
+    const fromOffset = semiIdx;
+    addScope(firstVar, fromOffset, scopeEnd);
+    const tail = body.slice(firstVarEnd, semiIdx);
     const commaParts = splitTopLevelCommas(tail);
     for (let k = 1; k < commaParts.length; k += 1) {
-      const nm = commaParts[k].trim().match(/^([A-Za-z_$][\w$]*)\s*(?:\[\s*\])*\s*(?:[=;]|$)/);
-      if (nm && !JAVA_KEYWORDS.has(nm[1])) {
-        shadowed.add(nm[1]);
+      const nm = commaParts[k].trim().match(/^([A-Za-z_$][\w$]*)\s*(?:\[\s*\])*\s*(?:=|$)/);
+      if (nm) {
+        addScope(nm[1], fromOffset, scopeEnd);
       }
     }
   }
 
-  const headerVarRe = /\b(?:for|catch|try)\s*\(([^()]*)\)/g;
-  for (const m of body.matchAll(headerVarRe)) {
-    const inner = m[1].trim();
-    if (!inner) continue;
-    for (const clause of inner.split(';')) {
-      const cTrim = clause.trim();
-      if (!cTrim) continue;
-      const forEach = cTrim.match(/^(?:final\s+)?([A-Za-z_$][\w$.]*(?:\s*<[^:]*>)?(?:\s*\[\s*\])*)\s+([A-Za-z_$][\w$]*)\s*(?:\[\s*\])*\s*:/);
-      if (forEach) {
-        const typeLead = forEach[1].trim().split(/[\s<[.,]/)[0];
-        if (!JAVA_NON_TYPE_KEYWORDS.has(typeLead) && !JAVA_KEYWORDS.has(forEach[2])) {
-          shadowed.add(forEach[2]);
+  // 3. Balanced-paren header variables for `for (...)`, `try (...)`, and `catch (...)`
+  const headerKwRe = /\b(for|catch|try)\s*\(/g;
+  for (const m of body.matchAll(headerKwRe)) {
+    const kw = m[1];
+    const openParen = m.index + m[0].length - 1;
+    const closeParen = findMatchingParen(body, openParen);
+    if (closeParen < 0) continue;
+    const inner = body.slice(openParen + 1, closeParen);
+    const attachedEnd = getAttachedStatementEnd(closeParen + 1);
+    const innerTrim = inner.trim();
+    if (!innerTrim) continue;
+
+    if (kw === 'catch') {
+      const catchMatch = innerTrim.match(
+        /^(?:final\s+)?[A-Za-z_$][\w$.]*(?:\s*\|\s*[A-Za-z_$][\w$.]*)*\s+([A-Za-z_$][\w$]*)$/
+      );
+      if (catchMatch) {
+        addScope(catchMatch[1], closeParen + 1, attachedEnd);
+      }
+      continue;
+    }
+
+    const clauses = splitTopLevelChar(inner, ';');
+    if (kw === 'try') {
+      for (const clause of clauses) {
+        const cTrim = clause.trim();
+        if (!cTrim) continue;
+        const declMatch = cTrim.match(
+          /^(?:final\s+)?([A-Za-z_$][\w$.]*(?:\s*<[^=;{}]*>)?(?:\s*\[\s*\])*)\s+([A-Za-z_$][\w$]*)\s*(?:\[\s*\])*\s*=/
+        );
+        if (declMatch) {
+          const typeLead = declMatch[1].trim().split(/[\s<[.,]/)[0];
+          if (!JAVA_NON_TYPE_KEYWORDS.has(typeLead)) {
+            addScope(declMatch[2], closeParen + 1, attachedEnd);
+          }
         }
-        continue;
       }
-      const catchMatch = cTrim.match(/^(?:final\s+)?[A-Za-z_$][\w$.]*(?:\s*\|\s*[A-Za-z_$][\w$.]*)*\s+([A-Za-z_$][\w$]*)$/);
-      if (catchMatch && !JAVA_KEYWORDS.has(catchMatch[1])) {
-        shadowed.add(catchMatch[1]);
-        continue;
+      continue;
+    }
+
+    // `for (...)`
+    const initClause = (clauses[0] || '').trim();
+    if (!initClause) continue;
+    const forEach = initClause.match(
+      /^(?:final\s+)?([A-Za-z_$][\w$.]*(?:\s*<[^:=;{}]*>)?(?:\s*\[\s*\])*)\s+([A-Za-z_$][\w$]*)\s*(?:\[\s*\])*\s*:/
+    );
+    if (forEach) {
+      const typeLead = forEach[1].trim().split(/[\s<[.,]/)[0];
+      if (!JAVA_NON_TYPE_KEYWORDS.has(typeLead)) {
+        addScope(forEach[2], closeParen + 1, attachedEnd);
       }
-      const declEq = cTrim.match(/^(?:final\s+)?([A-Za-z_$][\w$.]*(?:\s*<[^>]*>)?(?:\s*\[\s*\])*)\s+([A-Za-z_$][\w$]*)\s*(?:\[\s*\])*\s*=/);
-      if (declEq) {
-        const typeLead = declEq[1].trim().split(/[\s<[.,]/)[0];
-        if (!JAVA_NON_TYPE_KEYWORDS.has(typeLead) && !JAVA_KEYWORDS.has(declEq[2])) {
-          shadowed.add(declEq[2]);
+      continue;
+    }
+    const initHead = initClause.match(
+      /^(?:final\s+)?([A-Za-z_$][\w$.]*(?:\s*<[^=;{}]*>)?(?:\s*\[\s*\])*)\s+([A-Za-z_$][\w$]*)\s*(?:\[\s*\])*\s*(?=[=,]|$)/
+    );
+    if (initHead) {
+      const typeLead = initHead[1].trim().split(/[\s<[.,]/)[0];
+      if (!JAVA_NON_TYPE_KEYWORDS.has(typeLead)) {
+        const initEndOffset =
+          clauses.length > 1 ? openParen + 1 + clauses[0].length + 1 : closeParen + 1;
+        addScope(initHead[2], initEndOffset, attachedEnd);
+        const tail = initClause.slice(initHead[0].length);
+        const commaParts = splitTopLevelCommas(tail);
+        for (let k = 1; k < commaParts.length; k += 1) {
+          const nm = commaParts[k].trim().match(/^([A-Za-z_$][\w$]*)\s*(?:\[\s*\])*\s*(?:=|$)/);
+          if (nm) {
+            addScope(nm[1], initEndOffset, attachedEnd);
+          }
         }
       }
     }
   }
 
-  const instanceofRe = /\binstanceof\s+(?:final\s+)?[A-Za-z_$][\w$.]*(?:\s*<[^>]*>)?(?:\s*\[\s*\])*\s+([A-Za-z_$][\w$]*)/g;
+  // 4. `instanceof` pattern variables scoped to the enclosing block from after the pattern declaration
+  const instanceofRe =
+    /\binstanceof\s+(?:final\s+)?[A-Za-z_$][\w$.]*(?:\s*<[^>]*>)?(?:\s*\[\s*\])*\s+([A-Za-z_$][\w$]*)/g;
   for (const m of body.matchAll(instanceofRe)) {
-    if (!JAVA_KEYWORDS.has(m[1])) {
-      shadowed.add(m[1]);
-    }
+    const declEnd = m.index + m[0].length;
+    addScope(m[1], declEnd, getEnclosingBlockEnd(m.index));
   }
 
-  return shadowed;
+  return scopes;
 }
 
 /**
@@ -1726,8 +2067,8 @@ function collectJavaShadowedNames(maskedSignature, maskedBody) {
  * @returns {{ symbols: Array<object>, edges: Array<object> }}
  */
 export function parseJavaSymbols(source) {
-  const noComments = maskCodePreservingNewlines(source, { maskStrings: false });
-  const masked = maskCodePreservingNewlines(source, { maskStrings: true });
+  const noComments = maskCodePreservingNewlines(source, { maskStrings: false, isJsxFile: false });
+  const masked = maskCodePreservingNewlines(source, { maskStrings: true, isJsxFile: false });
   const lineOffsets = buildLineOffsets(source);
   const lines = source.split(/\r?\n/);
   const symbols = [];
@@ -1884,11 +2225,11 @@ export function parseJavaSymbols(source) {
       methodName,
       qualifiedName,
       maskedBody,
-      shadowedNames: collectJavaShadowedNames(maskedSignature, maskedBody)
+      shadowedScopes: collectJavaShadowedScopes(maskedSignature, maskedBody)
     });
   }
 
-  for (const { owner, methodName, qualifiedName, maskedBody, shadowedNames } of pendingMethodCalls) {
+  for (const { owner, methodName, qualifiedName, maskedBody, shadowedScopes } of pendingMethodCalls) {
     const sameClassMethods = owner ? declaredMethodsByOwner.get(owner.name) : null;
     const callRegex = /(?:([A-Za-z_$][\w$]*)\s*\.\s*)?([A-Za-z_$][\w$]*)\s*\(/g;
     for (const cMatch of maskedBody.matchAll(callRegex)) {
@@ -1905,7 +2246,9 @@ export function parseJavaSymbols(source) {
 
       let resolvedCallee = callee;
       let isDeclaredOwnerCall = false;
-      const isImportedOwnerCall = !shadowedNames.has(qualifier) && importedOwners.has(qualifier);
+      const isImportedOwnerCall =
+        !isJavaNameShadowedAt(shadowedScopes, qualifier, cMatch.index) &&
+        importedOwners.has(qualifier);
       if (qualifier === 'this' && beforeQual !== '.' && owner && sameClassMethods && sameClassMethods.has(callee)) {
         resolvedCallee = `${owner.name}.${callee}`;
         isDeclaredOwnerCall = true;
@@ -2206,7 +2549,8 @@ export function analyzeImportSymbolActivity(codePrefix, importStatement = '', fi
   }
   const maskedPrefix = maskCodePreservingNewlines(sanitizedPrefix, {
     maskStrings: true,
-    allowHashComment: isPyLike || ext === '.sh'
+    allowHashComment: isPyLike || ext === '.sh',
+    filePath
   });
 
   const bodyLines = maskedPrefix
@@ -2510,7 +2854,7 @@ export function createGitEngine({ db, workspaceRoot = process.cwd() }) {
       } else if (ext === '.md') {
         parsed = parseMarkdownSymbols(content);
       } else {
-        parsed = parseJsTsSymbols(content);
+        parsed = parseJsTsSymbols(content, relFile);
       }
       parsedFiles.push({ relFile, parsed });
     }

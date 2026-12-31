@@ -320,12 +320,29 @@ const BLOCK_PREFIX_KEYWORDS = new Set([
   'namespace'
 ]);
 
+const EXPR_VALUE_PREFIX_KEYWORDS = new Set([
+  'new',
+  'return',
+  'throw',
+  'case',
+  'typeof',
+  'void',
+  'delete',
+  'in',
+  'instanceof',
+  'await',
+  'yield'
+]);
+const EXPR_VALUE_PREFIX_CHARS = '=([,?:!&|~^+-*%<';
+
 function maskCodeLiteralsAndComments(text, filePath = '') {
   const input = String(text ?? '');
   const len = input.length;
   const out = new Array(len);
   const fpLower = String(filePath || '').toLowerCase();
   const isPython = fpLower.endsWith('.py');
+  const isMarkupOrJsx = /\.(?:jsx|tsx|html|xml|svg)$/i.test(fpLower);
+  const isPlainJsTs = /\.(?:js|mjs|cjs|ts|mts|cts)$/i.test(fpLower);
   let i = 0;
   let prevNonSpace = '';
   let prevEndsExpr = false;
@@ -339,11 +356,55 @@ function maskCodeLiteralsAndComments(text, filePath = '') {
   const braceStack = [];
   let currentWord = '';
   let wordStartedAfterDot = false;
+  let wordStartPrevNonSpace = '';
+  let wordStartPrevWord = '';
+  let wordStartPrevWordAfterDot = false;
+  let wordStartPrevPrevWord = '';
+  let wordStartPrevWasArrow = false;
+  let wordStartPrevWasHeaderCloseParen = false;
   let prevWord = '';
   let prevWordAfterDot = false;
+  let prevPrevWord = '';
+  let asyncPrefixIsExpr = false;
+  /** @type {{ braceDepth: number, parenDepth: number } | null} */
+  let pendingExprClass = null;
+  /** @type {{ braceDepth: number, parenDepth: number, sawParams: boolean } | null} */
+  let pendingExprFn = null;
+
+  const isExprPrefixContext = () => {
+    if (wordStartPrevWasArrow) return true;
+    if (wordStartPrevWasHeaderCloseParen) return false;
+    if (wordStartPrevWord && !wordStartPrevWordAfterDot) {
+      if (EXPR_VALUE_PREFIX_KEYWORDS.has(wordStartPrevWord)) return true;
+      if (wordStartPrevWord === 'default' && wordStartPrevPrevWord === 'export') return true;
+      if (wordStartPrevWord === 'async' && asyncPrefixIsExpr) return true;
+    }
+    return Boolean(wordStartPrevNonSpace && EXPR_VALUE_PREFIX_CHARS.includes(wordStartPrevNonSpace));
+  };
+
+  const trackDeclExprKeyword = (word, afterDot) => {
+    if (isPython || !word || afterDot) return;
+    if (word === 'async') {
+      asyncPrefixIsExpr = isExprPrefixContext();
+      return;
+    }
+    if (word === 'class') {
+      pendingExprClass = isExprPrefixContext()
+        ? { braceDepth: braceStack.length, parenDepth: parenStack.length }
+        : null;
+      return;
+    }
+    if (word === 'function') {
+      pendingExprFn = isExprPrefixContext()
+        ? { braceDepth: braceStack.length, parenDepth: parenStack.length, sawParams: false }
+        : null;
+    }
+  };
 
   const flushWord = () => {
     if (currentWord) {
+      trackDeclExprKeyword(currentWord, wordStartedAfterDot);
+      prevPrevWord = prevWord;
       prevWord = currentWord;
       prevWordAfterDot = wordStartedAfterDot;
       currentWord = '';
@@ -399,10 +460,14 @@ function maskCodeLiteralsAndComments(text, filePath = '') {
     if (!isPython && ch === '/' && next !== '/' && next !== '*') {
       const effectiveWord = currentWord || prevWord;
       const effectiveAfterDot = currentWord ? wordStartedAfterDot : prevWordAfterDot;
+      const afterSlash =
+        i > 0 && input[i - 1] === '<' ? input.slice(i + 1, Math.min(len, i + 128)) : '';
       const isClosingTagSlash =
         i > 0 &&
         input[i - 1] === '<' &&
-        /^(?:[A-Za-z_$][A-Za-z0-9_.:-]*\s*)?>/.test(input.slice(i + 1));
+        !isPlainJsTs &&
+        (/^[A-Za-z_$][A-Za-z0-9_.:-]*\s*>/.test(afterSlash) ||
+          (isMarkupOrJsx && /^\s*>/.test(afterSlash)));
       const isRegexStart =
         !isClosingTagSlash &&
         !prevWasPostfixUpdate &&
@@ -447,6 +512,7 @@ function maskCodeLiteralsAndComments(text, filePath = '') {
           wordStartedAfterDot = false;
           prevWord = '';
           prevWordAfterDot = false;
+          prevPrevWord = '';
           continue;
         }
       }
@@ -487,6 +553,7 @@ function maskCodeLiteralsAndComments(text, filePath = '') {
       wordStartedAfterDot = false;
       prevWord = '';
       prevWordAfterDot = false;
+      prevPrevWord = '';
       continue;
     }
 
@@ -509,6 +576,7 @@ function maskCodeLiteralsAndComments(text, filePath = '') {
       wordStartedAfterDot = false;
       prevWord = '';
       prevWordAfterDot = false;
+      prevPrevWord = '';
       continue;
     }
 
@@ -530,6 +598,7 @@ function maskCodeLiteralsAndComments(text, filePath = '') {
       wordStartedAfterDot = false;
       prevWord = '';
       prevWordAfterDot = false;
+      prevPrevWord = '';
       continue;
     }
 
@@ -542,6 +611,12 @@ function maskCodeLiteralsAndComments(text, filePath = '') {
     } else if (/[A-Za-z0-9_$]/.test(ch)) {
       if (!currentWord) {
         wordStartedAfterDot = prevNonSpace === '.';
+        wordStartPrevNonSpace = prevNonSpace;
+        wordStartPrevWord = prevWord;
+        wordStartPrevWordAfterDot = prevWordAfterDot;
+        wordStartPrevPrevWord = prevPrevWord;
+        wordStartPrevWasArrow = prevWasArrow;
+        wordStartPrevWasHeaderCloseParen = prevWasHeaderCloseParen;
       }
       currentWord += ch;
       prevNonSpace = ch;
@@ -551,6 +626,9 @@ function maskCodeLiteralsAndComments(text, filePath = '') {
       prevWasHeaderCloseParen = false;
       prevWasArrow = false;
     } else {
+      if (currentWord) {
+        trackDeclExprKeyword(currentWord, wordStartedAfterDot);
+      }
       const effectiveWord = currentWord || prevWord;
       const effectiveAfterDot = currentWord ? wordStartedAfterDot : prevWordAfterDot;
       let nextEndsExpr = false;
@@ -564,15 +642,40 @@ function maskCodeLiteralsAndComments(text, filePath = '') {
         const wasHeaderParen = parenStack.length > 0 ? parenStack.pop() : false;
         nextEndsExpr = !wasHeaderParen;
         nextHeaderCloseParen = wasHeaderParen;
+        if (
+          pendingExprFn &&
+          pendingExprFn.braceDepth === braceStack.length &&
+          pendingExprFn.parenDepth === parenStack.length
+        ) {
+          pendingExprFn.sawParams = true;
+        }
       } else if (ch === '{') {
+        let isExprBodyBrace = false;
+        if (
+          pendingExprClass &&
+          pendingExprClass.braceDepth === braceStack.length &&
+          pendingExprClass.parenDepth === parenStack.length
+        ) {
+          isExprBodyBrace = true;
+          pendingExprClass = null;
+        } else if (
+          pendingExprFn &&
+          pendingExprFn.sawParams &&
+          pendingExprFn.braceDepth === braceStack.length &&
+          pendingExprFn.parenDepth === parenStack.length
+        ) {
+          isExprBodyBrace = true;
+          pendingExprFn = null;
+        }
         const isBlockPrefixKw = !effectiveAfterDot && BLOCK_PREFIX_KEYWORDS.has(effectiveWord);
         const isObjectLiteral =
-          !isBlockPrefixKw &&
-          !prevWasHeaderCloseParen &&
-          !prevWasArrow &&
-          prevNonSpace !== ')' &&
-          ((prevNonSpace !== '' && '=([,?:!&|~^+-*/%<'.includes(prevNonSpace)) ||
-            (!effectiveAfterDot && REGEX_PREFIX_KEYWORDS.has(effectiveWord)));
+          isExprBodyBrace ||
+          (!isBlockPrefixKw &&
+            !prevWasHeaderCloseParen &&
+            !prevWasArrow &&
+            prevNonSpace !== ')' &&
+            ((prevNonSpace !== '' && '=([,?:!&|~^+-*/%<'.includes(prevNonSpace)) ||
+              (!effectiveAfterDot && REGEX_PREFIX_KEYWORDS.has(effectiveWord))));
         braceStack.push(!isObjectLiteral);
       } else if (ch === '}') {
         const wasBlockBrace = braceStack.length > 0 ? braceStack.pop() : false;
@@ -581,6 +684,21 @@ function maskCodeLiteralsAndComments(text, filePath = '') {
         nextEndsExpr = true;
       } else if (ch === '>' && i > 0 && input[i - 1] === '=') {
         nextWasArrow = true;
+      } else if (ch === ';') {
+        if (
+          pendingExprClass &&
+          pendingExprClass.braceDepth === braceStack.length &&
+          pendingExprClass.parenDepth === parenStack.length
+        ) {
+          pendingExprClass = null;
+        }
+        if (
+          pendingExprFn &&
+          pendingExprFn.braceDepth === braceStack.length &&
+          pendingExprFn.parenDepth === parenStack.length
+        ) {
+          pendingExprFn = null;
+        }
       }
 
       prevNonSpace = ch;
@@ -593,6 +711,7 @@ function maskCodeLiteralsAndComments(text, filePath = '') {
       wordStartedAfterDot = false;
       prevWord = '';
       prevWordAfterDot = false;
+      prevPrevWord = '';
     }
     i += 1;
   }

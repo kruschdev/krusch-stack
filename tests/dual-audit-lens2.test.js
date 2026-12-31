@@ -2107,4 +2107,309 @@ describe('Dual Audit Lens 2 — Regression Suite (P0/P1 items 1..42)', () => {
       assert.equal(packed.conflicts[0].conflict_type, 'value_contradiction');
     }
   });
+
+  // === R06 Lens 2 P1 Regression Suite (Astra #1-#8, Carbon #1-#2) ===
+  test('R06-1 [P1] (Astra #1): consecutive postfix !! vs prefix !! and contextual identifier `of!`', () => {
+    withTempWorkspace('lens2-r06-bang-', ({ dir }) => {
+      fs.writeFileSync(
+        path.join(dir, 'bang.ts'),
+        [
+          'const f1 = () => value!!',
+          'const g1 = () => next1()',
+          'const f2 = () => fn()!!',
+          'const g2 = () => next2()',
+          'const f3 = () => !!',
+          '  allowed()',
+          'const g3 = () => next3()',
+          'const f4 = () => of!',
+          'const g4 = () => next4();'
+        ].join('\n'),
+        'utf8'
+      );
+
+      const db = openStackDatabase({ dbPath: ':memory:' });
+      try {
+        const git = createGitEngine({ db, workspaceRoot: dir });
+        git.indexRepo({ repoPath: dir, repoName: 'r06-bang' });
+
+        const symOf = (name) =>
+          git.fileSymbols({ repo: 'r06-bang', file_path: 'bang.ts' }).data.symbols.find((s) => s.symbol_name === name);
+        const outOf = (name) =>
+          git.dependencyGraph({ repo: 'r06-bang', symbol: name }).data.outbound.map((e) => e.to_symbol).sort();
+
+        assert.equal(symOf('f1').end_line, 1);
+        assert.deepEqual(outOf('f1'), []);
+        assert.deepEqual(outOf('g1'), ['next1']);
+
+        assert.equal(symOf('f2').end_line, 3);
+        assert.deepEqual(outOf('f2'), ['fn']);
+        assert.deepEqual(outOf('g2'), ['next2']);
+
+        assert.equal(symOf('f3').end_line, 6);
+        assert.deepEqual(outOf('f3'), ['allowed']);
+        assert.deepEqual(outOf('g3'), ['next3']);
+
+        assert.equal(symOf('f4').end_line, 8);
+        assert.deepEqual(outOf('f4'), []);
+        assert.deepEqual(outOf('g4'), ['next4']);
+      } finally {
+        db.close();
+      }
+    });
+  });
+
+  test('R06-2/3/4/5 [P1] (Astra #2-#5, Carbon #1): JSX closing tag regex guard, non-JSX .ts isolation, TS generics, ternary <, non-exec span blanking', () => {
+    withTempWorkspace('lens2-r06-jsx-ts-', ({ dir }) => {
+      fs.writeFileSync(
+        path.join(dir, 'views.tsx'),
+        [
+          'const A = () => <div><b>Hi</b></div>;',
+          'const afterA = () => nextA();',
+          'const B = () => <><span>A</span></>;',
+          'const afterB = () => nextB();',
+          'const C = () => <div><span>1</span><span>2</span></div>;',
+          'const afterC = () => nextC();',
+          'const D = () => <div>{items.map(x => <span>{x}</span>)}</div>;',
+          'const afterD = () => nextD();',
+          'const jsxText = () => <div>Hi, use save() here {label()}</div>;',
+          'const afterJsxText = () => nextJsxText();',
+          'const tsObjType = () => fetchAs<Key, { run(): void }>(getUrl());',
+          'const afterTsObjType = () => nextTsObjType();',
+          'const tsCondType = () => fetchAs<T extends Base ? A : B>(getCond());',
+          'const afterTsCondType = () => nextTsCondType();',
+          'const genTsx = () => <T extends Item>(x: T) => wrap(x);',
+          'const afterGenTsx = () => nextGenTsx();',
+          'const genCommaTsx = () => <T, U>(x: T, y: U) => combine(x, y);',
+          'const afterGenCommaTsx = () => nextGenCommaTsx();',
+          'const cmpTern = () => (a < b) ? c > (limit + 1) : false;',
+          'const afterCmpTern = () => nextCmpTern();',
+          'const cmpBare = () => a < b ? c > (limit + 1) : false;',
+          'const afterCmpBare = () => nextCmpBare();'
+        ].join('\n'),
+        'utf8'
+      );
+
+      fs.writeFileSync(
+        path.join(dir, 'plain.ts'),
+        [
+          'const gen = () => <T extends Item>(x: T) => wrap(x);',
+          'const afterGen = () => nextGen();',
+          'const cast = () => <Result>read();',
+          'const afterCast = () => nextCast();',
+          'const tsTypeArgs = () => fetchAs<Key, { run(): void }>(getUrl());',
+          'const afterTsTypeArgs = () => nextTsTypeArgs();',
+          'const cmpTs = () => (a < b) ? c > (limit + 1) : false;',
+          'const afterCmpTs = () => nextCmpTs();'
+        ].join('\n'),
+        'utf8'
+      );
+
+      const db = openStackDatabase({ dbPath: ':memory:' });
+      try {
+        const git = createGitEngine({ db, workspaceRoot: dir });
+        git.indexRepo({ repoPath: dir, repoName: 'r06-jsx' });
+
+        const symOf = (fp, name) =>
+          git.fileSymbols({ repo: 'r06-jsx', file_path: fp }).data.symbols.find((s) => s.symbol_name === name);
+        const outOf = (fp, name) =>
+          git.dependencyGraph({ repo: 'r06-jsx', symbol: name }).data.outbound.map((e) => e.to_symbol).sort();
+
+        // Astra #2 & Carbon #1: closing tags never wiped as regex
+        assert.equal(symOf('views.tsx', 'A').end_line, 1);
+        assert.deepEqual(outOf('views.tsx', 'afterA'), ['nextA']);
+        assert.equal(symOf('views.tsx', 'B').end_line, 3);
+        assert.deepEqual(outOf('views.tsx', 'afterB'), ['nextB']);
+        assert.equal(symOf('views.tsx', 'C').end_line, 5);
+        assert.deepEqual(outOf('views.tsx', 'afterC'), ['nextC']);
+        assert.equal(symOf('views.tsx', 'D').end_line, 7);
+        assert.ok(outOf('views.tsx', 'D').includes('map'));
+        assert.deepEqual(outOf('views.tsx', 'afterD'), ['nextD']);
+
+        // Astra #5: JSX text & TS type-arg interior blanked from call extraction
+        assert.equal(symOf('views.tsx', 'jsxText').end_line, 9);
+        assert.deepEqual(outOf('views.tsx', 'jsxText'), ['label']);
+        assert.deepEqual(outOf('views.tsx', 'afterJsxText'), ['nextJsxText']);
+
+        assert.equal(symOf('views.tsx', 'tsObjType').end_line, 11);
+        assert.deepEqual(outOf('views.tsx', 'tsObjType'), ['getUrl']);
+        assert.deepEqual(outOf('views.tsx', 'afterTsObjType'), ['nextTsObjType']);
+
+        assert.equal(symOf('views.tsx', 'tsCondType').end_line, 13);
+        assert.deepEqual(outOf('views.tsx', 'tsCondType'), ['getCond']);
+        assert.deepEqual(outOf('views.tsx', 'afterTsCondType'), ['nextTsCondType']);
+
+        // Astra #3: TS generic arrows rejected inside .tsx
+        assert.equal(symOf('views.tsx', 'genTsx').end_line, 15);
+        assert.deepEqual(outOf('views.tsx', 'genTsx'), ['wrap']);
+        assert.deepEqual(outOf('views.tsx', 'afterGenTsx'), ['nextGenTsx']);
+
+        assert.equal(symOf('views.tsx', 'genCommaTsx').end_line, 17);
+        assert.deepEqual(outOf('views.tsx', 'genCommaTsx'), ['combine']);
+        assert.deepEqual(outOf('views.tsx', 'afterGenCommaTsx'), ['nextGenCommaTsx']);
+
+        // Astra #4: ternary comparisons never parsed as TS type args
+        assert.equal(symOf('views.tsx', 'cmpTern').end_line, 19);
+        assert.deepEqual(outOf('views.tsx', 'afterCmpTern'), ['nextCmpTern']);
+        assert.equal(symOf('views.tsx', 'cmpBare').end_line, 21);
+        assert.deepEqual(outOf('views.tsx', 'afterCmpBare'), ['nextCmpBare']);
+
+        // Astra #3: non-JSX .ts never pushes JSX frames
+        assert.equal(symOf('plain.ts', 'gen').end_line, 1);
+        assert.deepEqual(outOf('plain.ts', 'gen'), ['wrap']);
+        assert.deepEqual(outOf('plain.ts', 'afterGen'), ['nextGen']);
+
+        assert.equal(symOf('plain.ts', 'cast').end_line, 3);
+        assert.deepEqual(outOf('plain.ts', 'cast'), ['read']);
+        assert.deepEqual(outOf('plain.ts', 'afterCast'), ['nextCast']);
+
+        assert.equal(symOf('plain.ts', 'tsTypeArgs').end_line, 5);
+        assert.deepEqual(outOf('plain.ts', 'tsTypeArgs'), ['getUrl']);
+        assert.deepEqual(outOf('plain.ts', 'afterTsTypeArgs'), ['nextTsTypeArgs']);
+
+        assert.equal(symOf('plain.ts', 'cmpTs').end_line, 7);
+        assert.deepEqual(outOf('plain.ts', 'afterCmpTs'), ['nextCmpTs']);
+      } finally {
+        db.close();
+      }
+    });
+  });
+
+  test('R06-6 [P1] (Astra #6, Carbon #2): Java scope-and-offset-aware shadowing across blocks, try-with-resources, for, and multi-declarators', () => {
+    const parsed = parseJavaSymbols([
+      'package example;',
+      'import example.Ledger;',
+      'public class ScopedService {',
+      '  public void blockScope() {',
+      '    Ledger.before(1);',
+      '    {',
+      '      Other Ledger = null;',
+      '      Ledger.inside(2);',
+      '    }',
+      '    Ledger.after(3);',
+      '  }',
+      '  public void tryScope() throws Exception {',
+      '    try (Other Ledger = open()) {',
+      '      Ledger.insideTry(1);',
+      '    } catch (Exception e) {',
+      '      Ledger.inCatch(2);',
+      '    }',
+      '    Ledger.afterTry(3);',
+      '  }',
+      '  public void forScope() {',
+      '    for (Other a = x(), Ledger = y(); Ledger.cond(); Ledger.step()) {',
+      '      Ledger.inLoop(1);',
+      '    }',
+      '    Ledger.afterLoop(2);',
+      '  }',
+      '  public void multiDeclScope() {',
+      '    Ledger.beforeMulti(0);',
+      '    Other first = new Other(), Ledger = new Other();',
+      '    Ledger.afterMulti(1);',
+      '  }',
+      '  public void initializerSelf() {',
+      '    Other Ledger = Ledger.create();',
+      '    Ledger.afterSelf(1);',
+      '  }',
+      '  public void typeMatchesVar() {',
+      '    Other Other = new Other(), Ledger = new Other();',
+      '    Ledger.afterSame(1);',
+      '  }',
+      '}'
+    ].join('\n'));
+
+    const calls = (from) =>
+      parsed.edges
+        .filter((e) => e.from_symbol === from && e.edge_type === 'calls')
+        .map((e) => e.to_symbol)
+        .sort();
+
+    // Inner block scope: before/after remain Ledger.*, inside is shadowed
+    assert.ok(calls('ScopedService.blockScope').includes('Ledger.before'));
+    assert.ok(calls('ScopedService.blockScope').includes('Ledger.after'));
+    assert.ok(!calls('ScopedService.blockScope').includes('Ledger.inside'));
+    assert.ok(calls('ScopedService.blockScope').includes('inside'));
+
+    // Try-with-resources with constructor/method call: insideTry shadowed, catch & after not shadowed
+    assert.ok(!calls('ScopedService.tryScope').includes('Ledger.insideTry'));
+    assert.ok(calls('ScopedService.tryScope').includes('insideTry'));
+    assert.ok(calls('ScopedService.tryScope').includes('Ledger.inCatch'));
+    assert.ok(calls('ScopedService.tryScope').includes('Ledger.afterTry'));
+
+    // For header with comma-separated initialized declarators: cond/step/inLoop shadowed, afterLoop not
+    assert.ok(!calls('ScopedService.forScope').includes('Ledger.cond'));
+    assert.ok(!calls('ScopedService.forScope').includes('Ledger.step'));
+    assert.ok(!calls('ScopedService.forScope').includes('Ledger.inLoop'));
+    assert.ok(calls('ScopedService.forScope').includes('Ledger.afterLoop'));
+
+    // Multi-declarator with initializers: beforeMulti not shadowed, afterMulti shadowed
+    assert.ok(calls('ScopedService.multiDeclScope').includes('Ledger.beforeMulti'));
+    assert.ok(!calls('ScopedService.multiDeclScope').includes('Ledger.afterMulti'));
+    assert.ok(calls('ScopedService.multiDeclScope').includes('afterMulti'));
+
+    // Initializer referencing imported owner before local declaration completes
+    assert.ok(calls('ScopedService.initializerSelf').includes('Ledger.create'));
+    assert.ok(!calls('ScopedService.initializerSelf').includes('Ledger.afterSelf'));
+
+    // Type name identical to first variable name must not confuse multi-declarator tail
+    assert.ok(!calls('ScopedService.typeMatchesVar').includes('Ledger.afterSame'));
+  });
+
+  test('R06-7/8 [P1] (Astra #7 & #8): context-engine handles expression class/function bodies and rejects </> closing tag in plain JS/TS', () => {
+    withTempWorkspace('lens2-r06-ctx-', ({ dir }) => {
+      const trapFiles = [
+        {
+          name: 'class-expr.ts',
+          sym: 'fakeClassExpr',
+          content: "const ratio = +new class { valueOf() { return 6; } }! / 2; const note = '/ function fakeClassExpr() {}';\n"
+        },
+        {
+          name: 'class-expr-nospace.ts',
+          sym: 'fakeClassNoSpace',
+          content: "const ratio = +new class{ valueOf() { return 6; } }! / 2; const note = '/ function fakeClassNoSpace() {}';\n"
+        },
+        {
+          name: 'fn-expr.ts',
+          sym: 'fakeFnExpr',
+          content: "const ratio = +function() { return 6; }! / 2; const note = '/ function fakeFnExpr() {}';\n"
+        },
+        {
+          name: 'class-stmt-bang-re.ts',
+          sym: 'fakeClassStmt',
+          content: "class Decl { m() {} } !/'/.test(s);\nconst note = 'example: function fakeClassStmt() {}';\n"
+        },
+        ...['js', 'mjs', 'cjs', 'ts', 'mts', 'cts'].map((ext) => ({
+          name: `frag-trap.${ext}`,
+          sym: `fakeFrag_${ext}`,
+          content: `const x = n</> function fakeFrag_${ext}() {}/.source.length;\n`
+        }))
+      ];
+
+      const db = openStackDatabase({ dbPath: ':memory:' });
+      try {
+        for (const f of trapFiles) {
+          const lineCount = f.content.trimEnd().split('\n').length;
+          fs.writeFileSync(path.join(dir, f.name), f.content, 'utf8');
+          db.prepare(`
+            INSERT INTO git_symbols (repo_name, file_path, symbol_name, symbol_type, signature, start_line, end_line, symbol_hash, snippet)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `).run('demo', f.name, f.sym, 'function', `function ${f.sym}()`, lineCount, lineCount, `hash-${f.sym}`, f.content.trim());
+
+          const drift = evaluateSpanDrift(
+            {
+              provenance_file: `gone-${f.name}`,
+              provenance_locator: 'L1',
+              quoted_sentence: `function ${f.sym}(arg) {}`,
+              anchor_hash: null
+            },
+            dir,
+            db
+          );
+          assert.equal(drift.status, 'STALE_DRIFT', `${f.name} must not falsely relocate`);
+          assert.equal(drift.moved_candidate, undefined, `${f.name} unexpected moved_candidate: ${JSON.stringify(drift)}`);
+        }
+      } finally {
+        db.close();
+      }
+    });
+  });
 });
