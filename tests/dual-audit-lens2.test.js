@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 
 import { openStackDatabase } from '../src/db/sqlite.js';
@@ -679,13 +680,7 @@ describe('Dual Audit Lens 2 — Regression Suite (P0/P1 items 1..42)', () => {
         const fakeOther = path.join(dir, 'other');
         fs.mkdirSync(fakeOther, { recursive: true });
         const realB = fs.realpathSync(repoB);
-        // Compute expected sha256 via indexRepo's behavior by using node:crypto dynamic import-free approach:
-        // insert collision via existing db row from repoA? Use createHash via fs/child_process or import.
-        const hash8 = execFileSync(
-          '/usr/bin/node',
-          ['-e', `import('node:crypto').then(c => console.log(c.createHash('sha256').update(process.argv[1]).digest('hex').slice(0,8)))`, realB],
-          { encoding: 'utf8' }
-        ).trim();
+        const hash8 = crypto.createHash('sha256').update(realB).digest('hex').slice(0, 8);
         const collidingName = `service-${hash8}`;
         db.prepare(
           `INSERT INTO git_repositories (name, root_path, head_commit, indexed_at) VALUES (?, ?, 'deadbeef', datetime('now'))`

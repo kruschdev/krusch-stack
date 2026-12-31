@@ -356,7 +356,7 @@ function acquireWorkspaceApplyLock(rootDir) {
   let lockAcquired = false;
   try {
     try {
-      mutexDb = new DatabaseSync(reclaimMutexPath, { timeout: 0 });
+      mutexDb = new DatabaseSync(reclaimMutexPath, { timeout: 150 });
       mutexDb.exec('BEGIN EXCLUSIVE');
     } catch (mutexErr) {
       if (isSqliteBusyOrLockedError(mutexErr)) {

@@ -1515,25 +1515,33 @@ describe('Dual-Audit Lens 3 Remediation (40 P0/P1 Findings)', () => {
           import { STACK_SCHEMA_SQL, ensureStackSchemaMigrations } from ${JSON.stringify(dbUrl)};
           import { createHarnessEngine } from ${JSON.stringify(engineUrl)};
           const ws = process.argv[1];
+          const workerIdx = process.argv[2];
           const db = new DatabaseSync(':memory:');
           db.exec(STACK_SCHEMA_SQL);
           ensureStackSchemaMigrations(db);
           const slowFs = {
             ...fs,
             renameSync(oldP, newP) {
-              Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 220);
+              Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 400);
               fs.renameSync(oldP, newP);
             }
           };
           const h = createHarnessEngine({ db, workspaceRoot: ws, fsOps: slowFs });
           const st = h.run({ goal: 'race', edits: [{ file_path: 'r_' + process.pid + '.txt', content: 'ok\\n' }] });
+          const lockDirPath = path.join(ws, '.krusch-stack');
+          fs.writeFileSync(path.join(lockDirPath, 'ready_' + workerIdx), '1');
+          const waitBuf = new Int32Array(new SharedArrayBuffer(4));
+          const deadline = Date.now() + 5000;
+          while (Date.now() < deadline && !(fs.existsSync(path.join(lockDirPath, 'ready_0')) && fs.existsSync(path.join(lockDirPath, 'ready_1')))) {
+            Atomics.wait(waitBuf, 0, 0, 5);
+          }
           const res = h.applyDiff({ task_id: st.data.task_id });
           console.log(JSON.stringify({ ok: res.ok, error: res.data?.error || null }));
           db.close();
         `;
-        const runWorker = () =>
+        const runWorker = (workerIdx) =>
           new Promise((resolve, reject) => {
-            const child = spawn(process.execPath, ['--input-type=module', '-e', childScript, raceWs], {
+            const child = spawn(process.execPath, ['--input-type=module', '-e', childScript, raceWs, String(workerIdx)], {
               stdio: ['ignore', 'pipe', 'pipe']
             });
             let stdout = '';
@@ -1546,7 +1554,7 @@ describe('Dual-Audit Lens 3 Remediation (40 P0/P1 Findings)', () => {
               else resolve(JSON.parse(stdout.trim()));
             });
           });
-        const results = await Promise.all([runWorker(), runWorker()]);
+        const results = await Promise.all([runWorker(0), runWorker(1)]);
         const winners = results.filter((r) => r.ok);
         assert.equal(winners.length, 1, `expected exactly 1 lock winner, got ${JSON.stringify(results)}`);
         assert.equal(
@@ -2599,29 +2607,38 @@ describe('Dual-Audit Lens 3 Remediation (40 P0/P1 Findings)', () => {
         const dbUrl = new URL('../src/db/sqlite.js', import.meta.url).href;
         const raceWorker = `
           import fs from 'node:fs';
+          import path from 'node:path';
           import { DatabaseSync } from 'node:sqlite';
           import { STACK_SCHEMA_SQL, ensureStackSchemaMigrations } from ${JSON.stringify(dbUrl)};
           import { createHarnessEngine } from ${JSON.stringify(engineUrl)};
           const ws = process.argv[1];
+          const workerIdx = process.argv[2];
           const db = new DatabaseSync(':memory:');
           db.exec(STACK_SCHEMA_SQL);
           ensureStackSchemaMigrations(db);
           const slowFs = {
             ...fs,
             renameSync(o, n) {
-              Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 220);
+              Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 400);
               fs.renameSync(o, n);
             }
           };
           const h = createHarnessEngine({ db, workspaceRoot: ws, fsOps: slowFs });
           const st = h.run({ goal: 'mutex race', edits: [{ file_path: 'm_' + process.pid + '.txt', content: 'ok\\n' }] });
+          const lockDirPath = path.join(ws, '.krusch-stack');
+          fs.writeFileSync(path.join(lockDirPath, 'ready_' + workerIdx), '1');
+          const waitBuf = new Int32Array(new SharedArrayBuffer(4));
+          const deadline = Date.now() + 5000;
+          while (Date.now() < deadline && !(fs.existsSync(path.join(lockDirPath, 'ready_0')) && fs.existsSync(path.join(lockDirPath, 'ready_1')))) {
+            Atomics.wait(waitBuf, 0, 0, 5);
+          }
           const res = h.applyDiff({ task_id: st.data.task_id });
           console.log(JSON.stringify({ ok: res.ok, error: res.data?.error || null }));
           db.close();
         `;
-        const runMutexWorker = () =>
+        const runMutexWorker = (workerIdx) =>
           new Promise((resolve, reject) => {
-            const c = spawn(process.execPath, ['--input-type=module', '-e', raceWorker, mutexRaceWs], {
+            const c = spawn(process.execPath, ['--input-type=module', '-e', raceWorker, mutexRaceWs, String(workerIdx)], {
               stdio: ['ignore', 'pipe', 'pipe']
             });
             let out = '';
@@ -2634,7 +2651,7 @@ describe('Dual-Audit Lens 3 Remediation (40 P0/P1 Findings)', () => {
               else resolve(JSON.parse(out.trim()));
             });
           });
-        const raceResults = await Promise.all([runMutexWorker(), runMutexWorker()]);
+        const raceResults = await Promise.all([runMutexWorker(0), runMutexWorker(1)]);
         assert.equal(raceResults.filter((r) => r.ok).length, 1, `expected 1 winner: ${JSON.stringify(raceResults)}`);
         assert.equal(
           raceResults.filter((r) => !r.ok && r.error === 'WORKSPACE_APPLY_LOCKED').length,
