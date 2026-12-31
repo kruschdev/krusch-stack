@@ -32,7 +32,14 @@ import {
   runMcpServer,
   getStackTools,
   dispatchStackTool,
-  assertPathWithinWorkspace
+  assertPathWithinWorkspace,
+  resolveAllowedComponentSet,
+  resolveRawToolCatalog,
+  resolveEffectivePinnedTools,
+  createStackPackRegistry,
+  parsePacksOption,
+  DEFAULT_CORE_TOOL_BUDGET,
+  STACK_ENABLE_PACK_TOOL
 } from '../src/mcp/server.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -71,7 +78,7 @@ export function parseCliArgs(argv = process.argv.slice(2)) {
       process.env.KRUSCH_STACK_INCLUDE_EXTENDED === 'true',
     json: false,
     crashDrill: false,
-    ephemeral: false,
+    ephemeral: undefined,
     limit: 10,
     onlyBlocked: false,
     sessionId: undefined,
@@ -232,8 +239,12 @@ export function startHttpGateway(options = {}) {
   const port = Number(rawPort);
   const bindHost = options.host || process.env.KRUSCH_STACK_HOST || '127.0.0.1';
   const stack = options.stack || createKruschStack(options);
+  const effectiveProfile = options.profile
+    ? normalizeStackProfile(options.profile, stack.profile)
+    : stack.profile;
   const includeExtended = Boolean(options.includeExtended);
   const deferTools = Boolean(options.deferTools);
+  const parsedPacks = parsePacksOption(options.packs);
 
   const allowedHosts = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
   if (bindHost && bindHost !== '0.0.0.0' && bindHost !== '::') {
@@ -258,15 +269,33 @@ export function startHttpGateway(options = {}) {
     ? crypto.createHash('sha256').update(configuredToken, 'utf8').digest()
     : null;
 
-  const tools = getStackTools({
-    profile: stack.profile,
+  const allowedSet = resolveAllowedComponentSet({
+    profile: effectiveProfile,
     components: options.components,
     server: options.server,
-    deferTools,
     includeExtended
   });
+  const rawAllowedCatalog = resolveRawToolCatalog(allowedSet, includeExtended);
+  const packRegistry =
+    !deferTools && parsedPacks !== undefined
+      ? createStackPackRegistry(rawAllowedCatalog, {
+          pinnedToolNames: resolveEffectivePinnedTools(options.server, options.pinnedToolNames),
+          initialPacks: parsedPacks,
+          maxCoreTools: options.maxCoreTools ?? DEFAULT_CORE_TOOL_BUDGET
+        })
+      : null;
+
+  const tools = packRegistry
+    ? packRegistry.listTools()
+    : getStackTools({
+        profile: effectiveProfile,
+        components: options.components,
+        server: options.server,
+        deferTools,
+        includeExtended
+      });
   const gatewayRawTools = getStackTools({
-    profile: stack.profile,
+    profile: effectiveProfile,
     components: options.components,
     server: options.server,
     deferTools: false,
@@ -276,16 +305,33 @@ export function startHttpGateway(options = {}) {
   const gatewayToolGraph =
     options.toolGraph ||
     createToolGraphEngine(gatewayRawTools, {
-      dispatcher: (toolName, toolArgs) =>
-        dispatchStackTool(stack, toolName, toolArgs, {
-          profile: stack.profile,
+      dispatcher: (toolName, toolArgs) => {
+        if (packRegistry && !packRegistry.isToolActive(toolName)) {
+          const disabledPack = packRegistry.getPackForTool(toolName);
+          if (disabledPack) {
+            const enableTool = packRegistry.enablePackToolName || STACK_ENABLE_PACK_TOOL;
+            return {
+              ok: false,
+              tool: toolName,
+              summary: `Tool '${toolName}' belongs to opt-in pack '${disabledPack}', which is not enabled. Call ${enableTool}({ pack: "${disabledPack}" }) first.`,
+              data: {
+                code: 'PACK_NOT_ENABLED',
+                pack: disabledPack,
+                enableTool
+              }
+            };
+          }
+        }
+        return dispatchStackTool(stack, toolName, toolArgs, {
+          profile: effectiveProfile,
           components: options.components,
           server: options.server,
           deferTools: false,
           includeExtended,
           enforceProfile: true,
           httpBoundary: true
-        })
+        });
+      }
     });
 
   const server = http.createServer(async (req, res) => {
@@ -358,18 +404,37 @@ export function startHttpGateway(options = {}) {
       }
     }
 
-    const url = new URL(req.url || '/', 'http://127.0.0.1');
+    let url;
+    try {
+      url = new URL(req.url || '/', 'http://127.0.0.1');
+    } catch {
+      res.writeHead(400);
+      res.end(
+        JSON.stringify(
+          {
+            ok: false,
+            error: 'INVALID_REQUEST_URL',
+            message: 'Malformed request URL'
+          },
+          null,
+          2
+        )
+      );
+      return;
+    }
 
     if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/health')) {
       const report = stack.doctor();
+      const activeTools = packRegistry ? packRegistry.listTools() : tools;
       res.writeHead(report.ok ? 200 : 503);
       res.end(JSON.stringify({
         ok: report.ok,
         name: 'krusch-stack',
         version: VERSION,
-        profile: stack.profile,
+        profile: effectiveProfile,
         defer_tools: deferTools,
-        tools_count: tools.length,
+        packs: parsedPacks ?? null,
+        tools_count: activeTools.length,
         doctor: report.data
       }, null, 2));
       return;
@@ -399,8 +464,9 @@ export function startHttpGateway(options = {}) {
     }
 
     if (req.method === 'GET' && url.pathname === '/tools') {
+      const activeTools = packRegistry ? packRegistry.listTools() : tools;
       res.writeHead(200);
-      res.end(JSON.stringify({ ok: true, count: tools.length, tools }, null, 2));
+      res.end(JSON.stringify({ ok: true, count: activeTools.length, tools: activeTools }, null, 2));
       return;
     }
 
@@ -514,12 +580,48 @@ export function startHttpGateway(options = {}) {
     if (req.method === 'POST' && url.pathname === '/call') {
       readBoundedJson()
         .then(async ({ parsed }) => {
+          const requestedTool = String(parsed.tool || parsed.name || '').trim();
+          const requestedArgs = parsed.arguments || parsed.args || {};
+
+          if (packRegistry) {
+            if (packRegistry.enablePackToolName && requestedTool === packRegistry.enablePackToolName) {
+              const { envelope } = packRegistry.handleControlTool(requestedArgs);
+              res.writeHead(envelope.ok ? 200 : 400);
+              res.end(JSON.stringify(envelope, null, 2));
+              return;
+            }
+            if (!packRegistry.isToolActive(requestedTool)) {
+              const disabledPack = packRegistry.getPackForTool(requestedTool);
+              if (disabledPack) {
+                const enableTool = packRegistry.enablePackToolName || STACK_ENABLE_PACK_TOOL;
+                res.writeHead(403);
+                res.end(
+                  JSON.stringify(
+                    {
+                      ok: false,
+                      tool: requestedTool,
+                      summary: `Tool '${requestedTool}' belongs to opt-in pack '${disabledPack}', which is not enabled. Call ${enableTool}({ pack: "${disabledPack}" }) first.`,
+                      data: {
+                        code: 'PACK_NOT_ENABLED',
+                        pack: disabledPack,
+                        enableTool
+                      }
+                    },
+                    null,
+                    2
+                  )
+                );
+                return;
+              }
+            }
+          }
+
           const result = await dispatchStackTool(
             stack,
-            parsed.tool || parsed.name,
-            parsed.arguments || parsed.args || {},
+            requestedTool,
+            requestedArgs,
             {
-              profile: stack.profile,
+              profile: effectiveProfile,
               components: options.components,
               server: options.server,
               deferTools,
@@ -535,7 +637,9 @@ export function startHttpGateway(options = {}) {
             '';
           const status = result.ok
             ? 200
-            : code === 'PATH_OUTSIDE_WORKSPACE' || code === 'TOOL_NOT_ENABLED'
+            : code === 'PATH_OUTSIDE_WORKSPACE' ||
+                code === 'TOOL_NOT_ENABLED' ||
+                code === 'PACK_NOT_ENABLED'
               ? 403
               : 400;
           res.writeHead(status);
@@ -711,6 +815,7 @@ export function startHttpGateway(options = {}) {
           // SEC-03 & SEC-05: Strip internal/callback/clock/authority keys & prototype-pollution keys from untrusted HTTP JSON bodies!
           const strippedKeys = new Set([
             'viewerOrgId',
+            ...(action === 'seal' ? [] : ['orgId']),
             'authorizedBricks',
             'tryBrickFn',
             'getAuthorizedBricksFn',
@@ -889,6 +994,7 @@ export function startHttpGateway(options = {}) {
               key === 'allowExternalPaths' ||
               key === 'authorizedBricks' ||
               key === 'viewerOrgId' ||
+              key === 'orgId' ||
               key === 'nowMs'
             ) {
               continue;
@@ -1044,7 +1150,9 @@ export function startHttpGateway(options = {}) {
             '';
           const status = result.ok
             ? 200
-            : code === 'PATH_OUTSIDE_WORKSPACE' || code === 'TOOL_NOT_ENABLED'
+            : code === 'PATH_OUTSIDE_WORKSPACE' ||
+                code === 'TOOL_NOT_ENABLED' ||
+                code === 'PACK_NOT_ENABLED'
               ? 403
               : 400;
           res.writeHead(status);
@@ -1230,6 +1338,15 @@ async function main() {
       packs: flags.packs,
       includeExtended: flags.includeExtended
     });
+    if (!ideRes.ok) {
+      if (flags.json) {
+        console.log(JSON.stringify(ideRes, null, 2));
+      } else {
+        console.error(`Error: ${ideRes.summary}`);
+      }
+      process.exitCode = 1;
+      return;
+    }
     const docRes = stack.doctor();
     const activeToolCount = getStackTools({
       profile: flags.profile,
@@ -1272,6 +1389,9 @@ async function main() {
       console.log(`   SQLite   : ${report.data.sqlite_ready ? 'READY' : 'FAILED'} (${report.data.storage_engine || 'node:sqlite'})`);
       console.log(`   Postgres : ${report.data.postgres_configured ? 'Companion URL set (runtime uses node:sqlite)' : 'Not set (using zero-setup SQLite)'}`);
       console.log(`   Ollama   : ${report.data.ollama_host}`);
+      if (!report.data.startup_recovery_ok) {
+        console.log(`   Recovery : DEGRADED (${report.data.recovery_pending_count} pending error(s))`);
+      }
       if (drillReport) {
         console.log(`   SIGKILL  : ${drillReport.ok ? 'CONVERGED' : 'FAILED'} (${drillReport.summary})`);
       }
@@ -1306,6 +1426,7 @@ async function main() {
       components: flags.components,
       server: flags.server,
       deferTools: flags.deferTools,
+      packs: flags.packs,
       includeExtended: flags.includeExtended,
       ephemeral: flags.ephemeral,
       port: flags.port

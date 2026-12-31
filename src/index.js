@@ -301,6 +301,49 @@ const DEFAULT_STACK_TOOL_GRAPH_SPINE = Object.freeze([
   }
 ]);
 
+const SPINE_TOOL_COMPONENT = Object.freeze({
+  krusch_context_retrieve: 'context',
+  krusch_context_remember: 'context',
+  krusch_context_revise: 'context',
+  krusch_context_nudge: 'context',
+  krusch_context_health: 'context',
+  krusch_git_list_repos: 'git',
+  krusch_git_search_symbols: 'git',
+  krusch_git_file_symbols: 'git',
+  krusch_git_dependency_graph: 'git',
+  krusch_git_semantic_search: 'git',
+  krusch_fs_locate: 'fs',
+  krusch_fs_search: 'fs',
+  krusch_fs_page_tree: 'fs',
+  krusch_fs_read_page: 'fs',
+  hydrascope_traverse_context: 'hydrascope',
+  hydrascope_check_answerable: 'hydrascope',
+  krusch_run: 'harness',
+  krusch_task_status: 'harness',
+  krusch_diff: 'harness',
+  krusch_apply_diff: 'harness',
+  krusch_route_task: 'router',
+  krusch_stack_status: 'router'
+});
+
+function resolveToolGraphProfileComponents(profile, includeExtended = false) {
+  const base =
+    profile === 'memory-only'
+      ? ['context']
+      : profile === 'coding-agent'
+        ? ['context', 'git', 'harness']
+        : profile === 'core'
+          ? ['context', 'git', 'fs', 'harness', 'router']
+          : ['context', 'git', 'fs', 'harness', 'frontend', 'workspace', 'router'];
+  const allowed = new Set(base);
+  if (includeExtended) {
+    allowed.add('hydrascope');
+    allowed.add('brick-exchange');
+    allowed.add('grounded-harness');
+  }
+  return allowed;
+}
+
 /**
  * Create a unified KruschStack instance with all 10 stack pillars + production resilience, 2PC action-harness, Turn-0 grounded-harness, Sovereign ToolGraph, and Polyglot Audit engines wired to a shared SQLite substrate (with 21-table PostgreSQL DDL parity in db/init.sql).
  * @param {object} [options]
@@ -371,7 +414,29 @@ export function createKruschStack(options = {}) {
   const polyglotAudit = createPolyglotAuditEngine({ workspaceRoot });
   const observability = createObservabilityEngine({ db, workspaceRoot, contextEngine: context });
 
+  const allowedToolGraphComponents = resolveToolGraphProfileComponents(
+    profile,
+    Boolean(options.includeExtended)
+  );
+  const filteredDefaultSpine = DEFAULT_STACK_TOOL_GRAPH_SPINE.filter((t) =>
+    allowedToolGraphComponents.has(SPINE_TOOL_COMPONENT[t.name])
+  );
+  const allowedSpineNames = new Set(filteredDefaultSpine.map((t) => t.name));
+
   const defaultToolGraphDispatcher = async (toolName, toolArgs = {}) => {
+    if (!Array.isArray(options.toolGraphTools) && !allowedSpineNames.has(toolName)) {
+      if (Object.hasOwn(SPINE_TOOL_COMPONENT, toolName)) {
+        return okEnvelope(
+          toolName,
+          `Tool '${toolName}' is not enabled in the '${profile}' profile`,
+          {
+            error: `MethodNotFound: Tool '${toolName}' is disabled in the '${profile}' profile`,
+            code: 'TOOL_NOT_ENABLED'
+          },
+          false
+        );
+      }
+    }
     switch (toolName) {
       case 'krusch_context_retrieve':
         return context.retrieveAsync(toolArgs);
@@ -428,7 +493,7 @@ export function createKruschStack(options = {}) {
   };
 
   const toolGraph = createToolGraphEngine(
-    Array.isArray(options.toolGraphTools) ? options.toolGraphTools : DEFAULT_STACK_TOOL_GRAPH_SPINE,
+    Array.isArray(options.toolGraphTools) ? options.toolGraphTools : filteredDefaultSpine,
     {
       dispatcher: defaultToolGraphDispatcher,
       ...(options.toolGraphOptions || {})
@@ -477,7 +542,7 @@ export function createKruschStack(options = {}) {
     toolGraph,
     polyglotAudit,
     observability,
-    doctor: () => runStackDoctor({ workspaceRoot, db, profile }),
+    doctor: () => runStackDoctor({ workspaceRoot, db, profile, startupRecovery }),
     status: () => router.getStackStatus({ engines, db })
   };
 }

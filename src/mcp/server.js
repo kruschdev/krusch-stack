@@ -67,7 +67,10 @@ const MODULAR_SERVER_PINNED_DEFAULTS = Object.freeze({
   hydrascope: ['hydrascope_traverse_context', 'hydrascope_check_answerable'],
   'hydrascope-mcp': ['hydrascope_traverse_context', 'hydrascope_check_answerable'],
   'krusch-brick-exchange': ['brick_inbox', 'brick_blast_radius'],
-  'krusch-grounded-harness': ['krusch_ground_workspace', 'krusch_grounded_verify_stop']
+  'krusch-grounded-harness': ['krusch_ground_workspace', 'krusch_grounded_verify_stop'],
+  'krusch-frontend-mcp': ['list_canonical_templates', 'get_canonical_template'],
+  'krusch-workspace': ['search_drive_rag', 'list_drive_workspace'],
+  'krusch-cascade-router': ['krusch_route_task', 'krusch_stack_status']
 });
 
 export function assertPathWithinWorkspace(candidatePath, workspaceRoot, { allowReset = false } = {}) {
@@ -1436,7 +1439,7 @@ export const MODULAR_EXTENSION_TOOLS = [
   })
 ];
 
-function resolveRawToolCatalog(allowedSet, includeExtended = false) {
+export function resolveRawToolCatalog(allowedSet, includeExtended = false) {
   let needsExtended = Boolean(includeExtended);
   if (!needsExtended) {
     for (const extComp of MODULAR_EXTENSION_COMPONENTS) {
@@ -1452,9 +1455,20 @@ function resolveRawToolCatalog(allowedSet, includeExtended = false) {
   return sourceCatalog.filter((t) => allowedSet.has(t.component));
 }
 
-function resolveAllowedComponentSet({ profile = 'full', components, server } = {}) {
-  if (server && Object.hasOwn(SERVER_TO_COMPONENT, server)) {
-    return new Set([SERVER_TO_COMPONENT[server]]);
+export function resolveAllowedComponentSet({
+  profile = 'full',
+  components,
+  server,
+  includeExtended = false
+} = {}) {
+  if (server !== undefined && server !== null) {
+    const trimmedServer = String(server).trim();
+    if (trimmedServer) {
+      if (!Object.hasOwn(SERVER_TO_COMPONENT, trimmedServer)) {
+        throw new Error(`Unknown KruschStack server: ${trimmedServer}`);
+      }
+      return new Set([SERVER_TO_COMPONENT[trimmedServer]]);
+    }
   }
   if (Array.isArray(components) && components.length > 0) {
     return new Set(components.map((c) => String(c).trim().toLowerCase()));
@@ -1468,20 +1482,25 @@ function resolveAllowedComponentSet({ profile = 'full', components, server } = {
     );
   }
   const normalized = typeof profile === 'string' ? profile.trim().toLowerCase() : 'full';
+  let baseSet;
   if (normalized === 'memory-only' || normalized === 'memory_only' || normalized === 'memory') {
-    return MEMORY_ONLY_COMPONENTS;
+    baseSet = MEMORY_ONLY_COMPONENTS;
+  } else if (normalized === 'coding-agent' || normalized === 'coding_agent' || normalized === 'coding') {
+    baseSet = CODING_AGENT_COMPONENTS;
+  } else {
+    baseSet = normalized === 'core' ? CORE_COMPONENTS : FULL_COMPONENTS;
   }
-  if (normalized === 'coding-agent' || normalized === 'coding_agent' || normalized === 'coding') {
-    return CODING_AGENT_COMPONENTS;
+  if (includeExtended) {
+    return new Set([...baseSet, ...MODULAR_EXTENSION_COMPONENTS]);
   }
-  return normalized === 'core' ? CORE_COMPONENTS : FULL_COMPONENTS;
+  return baseSet;
 }
 
 /**
  * Filter tools by profile ('core' | 'full'), explicit component list, or single modular server name.
  * When `deferTools: true` is set, collapses the filtered catalog into pinned core tools + 3 BM25 bridge meta-tools.
  */
-function resolveEffectivePinnedTools(server, pinnedToolNames) {
+export function resolveEffectivePinnedTools(server, pinnedToolNames) {
   if (Array.isArray(pinnedToolNames)) return pinnedToolNames;
   if (server && Object.hasOwn(MODULAR_SERVER_PINNED_DEFAULTS, server)) {
     return MODULAR_SERVER_PINNED_DEFAULTS[server];
@@ -1499,7 +1518,7 @@ export function getStackTools({
   pinnedToolNames,
   includeExtended = false
 } = {}) {
-  const allowed = resolveAllowedComponentSet({ profile, components, server });
+  const allowed = resolveAllowedComponentSet({ profile, components, server, includeExtended });
   const rawAllowed = resolveRawToolCatalog(allowed, includeExtended);
   if (deferTools) {
     const bridge = createStackDeferredBridge(rawAllowed, {
@@ -1535,18 +1554,87 @@ const INTERNAL_STRIPPED_ARG_KEYS = new Set([
 
 const UNTRUSTED_BOUNDARY_STRIPPED_ARG_KEYS = new Set([
   ...INTERNAL_STRIPPED_ARG_KEYS,
+  'viewerOrgId',
+  'orgId'
+]);
+
+const UNTRUSTED_BOUNDARY_SEAL_STRIPPED_ARG_KEYS = new Set([
+  ...INTERNAL_STRIPPED_ARG_KEYS,
   'viewerOrgId'
 ]);
+
+const ALL_TOOL_DEF_MAP = new Map(
+  [...ALL_STACK_TOOLS, ...MODULAR_EXTENSION_TOOLS].map((t) => [t.name, t])
+);
+
+function validateToolArguments(toolDef, args) {
+  const schema = toolDef?.inputSchema;
+  if (!schema || typeof schema !== 'object') return null;
+  const safeArgs = args && typeof args === 'object' && !Array.isArray(args) ? args : {};
+  const errors = [];
+
+  if (Array.isArray(schema.required)) {
+    for (const reqKey of schema.required) {
+      if (!Object.hasOwn(safeArgs, reqKey) || safeArgs[reqKey] === undefined) {
+        errors.push(`Missing required argument "${reqKey}"`);
+      }
+    }
+  }
+
+  const properties = schema.properties && typeof schema.properties === 'object' ? schema.properties : null;
+  if (properties) {
+    for (const [key, propSchema] of Object.entries(properties)) {
+      if (!Object.hasOwn(safeArgs, key) || safeArgs[key] === undefined) continue;
+      const val = safeArgs[key];
+      const expectedType = propSchema?.type;
+      if (!expectedType) continue;
+      if (expectedType === 'string' && typeof val !== 'string') {
+        errors.push(`Argument "${key}" must be a string`);
+      } else if (expectedType === 'boolean' && typeof val !== 'boolean') {
+        errors.push(`Argument "${key}" must be a boolean`);
+      } else if (expectedType === 'array' && !Array.isArray(val)) {
+        errors.push(`Argument "${key}" must be an array`);
+      } else if (
+        expectedType === 'object' &&
+        (val === null || typeof val !== 'object' || Array.isArray(val))
+      ) {
+        errors.push(`Argument "${key}" must be an object`);
+      } else if (expectedType === 'number' || expectedType === 'integer') {
+        if (typeof val !== 'number' || !Number.isFinite(val)) {
+          const isNumericString =
+            typeof val === 'string' && val.trim() !== '' && Number.isFinite(Number(val));
+          if (!isNumericString) {
+            errors.push(`Argument "${key}" must be a ${expectedType}`);
+          }
+        } else if (expectedType === 'integer' && !Number.isInteger(val)) {
+          errors.push(`Argument "${key}" must be an integer`);
+        }
+      }
+    }
+  }
+
+  return errors.length > 0 ? errors : null;
+}
 
 /**
  * Dispatch a tool call by name against a KruschStack instance.
  */
 export async function dispatchStackTool(stack, toolName, rawArgs = {}, options = {}) {
+  if (rawArgs !== undefined && rawArgs !== null && (typeof rawArgs !== 'object' || Array.isArray(rawArgs))) {
+    return okEnvelope(
+      toolName || 'krusch_call',
+      `Invalid arguments for '${toolName}': arguments must be a plain object`,
+      { code: 'INVALID_ARGUMENTS', error: 'arguments must be a plain object', issues: ['arguments must be a plain object'] },
+      false
+    );
+  }
   const inputArgs = rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs) ? rawArgs : {};
-  const strippedSet =
-    options.httpBoundary || options.mcpBoundary
-      ? UNTRUSTED_BOUNDARY_STRIPPED_ARG_KEYS
-      : INTERNAL_STRIPPED_ARG_KEYS;
+  const isUntrustedBoundary = Boolean(options.httpBoundary || options.mcpBoundary);
+  const strippedSet = isUntrustedBoundary
+    ? toolName === 'brick_seal'
+      ? UNTRUSTED_BOUNDARY_SEAL_STRIPPED_ARG_KEYS
+      : UNTRUSTED_BOUNDARY_STRIPPED_ARG_KEYS
+    : INTERNAL_STRIPPED_ARG_KEYS;
   const cleanArgs = {};
   for (const key of Object.keys(inputArgs)) {
     if (strippedSet.has(key)) continue;
@@ -1629,10 +1717,22 @@ export async function dispatchStackTool(stack, toolName, rawArgs = {}, options =
     toolName === 'krusch_tool_describe' ||
     toolName === 'krusch_tool_call'
   ) {
+    if (options.enforceProfile && !options.deferTools) {
+      return okEnvelope(
+        toolName,
+        `Tool '${toolName}' is not enabled in the active profile`,
+        {
+          error: `MethodNotFound: Tool '${toolName}' is unknown or disabled in the active KruschStack profile`,
+          code: 'TOOL_NOT_ENABLED'
+        },
+        false
+      );
+    }
     const allowedSet = resolveAllowedComponentSet({
       profile: options.profile || stack.profile,
       components: options.components,
-      server: options.server
+      server: options.server,
+      includeExtended: options.includeExtended
     });
     const bridge =
       options.deferredBridge ||
@@ -1661,7 +1761,8 @@ export async function dispatchStackTool(stack, toolName, rawArgs = {}, options =
     const allowedSet = resolveAllowedComponentSet({
       profile: options.profile || stack.profile,
       components: options.components,
-      server: options.server
+      server: options.server,
+      includeExtended: options.includeExtended
     });
     const allowedRaw = resolveRawToolCatalog(allowedSet, options.includeExtended);
     const allowedNames = options.deferTools
@@ -1679,6 +1780,23 @@ export async function dispatchStackTool(stack, toolName, rawArgs = {}, options =
         {
           error: `MethodNotFound: Tool '${toolName}' is unknown or disabled in the active KruschStack profile`,
           code: 'TOOL_NOT_ENABLED'
+        },
+        false
+      );
+    }
+  }
+
+  const targetToolDef = ALL_TOOL_DEF_MAP.get(toolName);
+  if (targetToolDef) {
+    const validationErrors = validateToolArguments(targetToolDef, args);
+    if (validationErrors) {
+      return okEnvelope(
+        toolName,
+        `Invalid arguments for '${toolName}': ${validationErrors.join('; ')}`,
+        {
+          code: 'INVALID_ARGUMENTS',
+          error: validationErrors.join('; '),
+          issues: validationErrors
         },
         false
       );
@@ -1920,7 +2038,8 @@ export function createMcpServer(options = {}) {
   const allowedSet = resolveAllowedComponentSet({
     profile: effectiveProfile,
     components: options.components,
-    server: options.server
+    server: options.server,
+    includeExtended: options.includeExtended
   });
   const rawAllowed = resolveRawToolCatalog(allowedSet, options.includeExtended);
   const deferredBridge = deferTools

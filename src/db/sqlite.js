@@ -383,14 +383,74 @@ export const STACK_SCHEMA_SQL = `
  * durable `harness_apply_journal` table, and INV-STACK-07 external-content Porter FTS5 tables.
  * @param {DatabaseSync} db
  */
+/**
+ * Add missing columns to an existing SQLite table inside an exclusive write lock
+ * (or SAVEPOINT when called within a caller-owned transaction), tolerating
+ * concurrent duplicate-column races idempotently.
+ * @param {DatabaseSync} db
+ * @param {string} tableName
+ * @param {Array<[string, string]>} additions
+ */
+function addColumnsIfMissing(db, tableName, additions) {
+  let ownTxn = false;
+  let savepoint = null;
+  try {
+    try {
+      db.exec('BEGIN IMMEDIATE;');
+      ownTxn = true;
+    } catch (txnErr) {
+      const txnMsg = String(txnErr?.message || '');
+      if (/cannot start a transaction within a transaction/i.test(txnMsg)) {
+        savepoint = `sp_mig_${tableName}`;
+        db.exec(`SAVEPOINT ${savepoint};`);
+      } else {
+        throw txnErr;
+      }
+    }
+
+    const cols = db.prepare(`PRAGMA table_info(${tableName});`).all();
+    if (cols.length > 0) {
+      const existing = new Set(cols.map((c) => c.name));
+      for (const [colName, colDef] of additions) {
+        if (!existing.has(colName)) {
+          try {
+            db.exec(`ALTER TABLE ${tableName} ADD COLUMN ${colName} ${colDef};`);
+            existing.add(colName);
+          } catch (alterErr) {
+            const alterMsg = String(alterErr?.message || '');
+            if (!/duplicate column name/i.test(alterMsg)) {
+              throw alterErr;
+            }
+          }
+        }
+      }
+    }
+
+    if (ownTxn) {
+      db.exec('COMMIT;');
+    } else if (savepoint) {
+      db.exec(`RELEASE SAVEPOINT ${savepoint};`);
+    }
+  } catch (err) {
+    try {
+      if (ownTxn) {
+        db.exec('ROLLBACK;');
+      } else if (savepoint) {
+        db.exec(`ROLLBACK TO SAVEPOINT ${savepoint};`);
+        db.exec(`RELEASE SAVEPOINT ${savepoint};`);
+      }
+    } catch {
+      // ignore rollback errors
+    }
+    throw err;
+  }
+}
+
 export function ensureStackSchemaMigrations(db) {
-  const cols = db.prepare('PRAGMA table_info(context_memories);').all();
-  if (cols.length > 0 && !cols.some((c) => c.name === 'embedding')) {
-    db.exec('ALTER TABLE context_memories ADD COLUMN embedding TEXT;');
-  }
-  if (cols.length > 0 && !cols.some((c) => c.name === 'provenance_reanchored')) {
-    db.exec('ALTER TABLE context_memories ADD COLUMN provenance_reanchored INTEGER NOT NULL DEFAULT 0;');
-  }
+  addColumnsIfMissing(db, 'context_memories', [
+    ['embedding', 'TEXT'],
+    ['provenance_reanchored', 'INTEGER NOT NULL DEFAULT 0']
+  ]);
 
   db.exec(`
     CREATE TABLE IF NOT EXISTS harness_apply_journal (
@@ -583,21 +643,17 @@ export function ensureStackSchemaMigrations(db) {
       ON hydrascope_edges(workspace_name, to_id, edge_type);
   `);
 
-  const groundedCols = db.prepare('PRAGMA table_info(grounded_sessions);').all();
-  if (groundedCols.length > 0) {
-    const groundedAdditions = [
-      ["allowed_scopes_json", "TEXT NOT NULL DEFAULT '[]'"],
-      ["drift_state_json", "TEXT NOT NULL DEFAULT '{}'"],
-      ["auth_drift_holds", "INTEGER NOT NULL DEFAULT 0"],
-      ["dart_repairs_applied", "INTEGER NOT NULL DEFAULT 0"],
-      ["dart_holds", "INTEGER NOT NULL DEFAULT 0"]
-    ];
-    for (const [colName, colDef] of groundedAdditions) {
-      if (!groundedCols.some((c) => c.name === colName)) {
-        db.exec(`ALTER TABLE grounded_sessions ADD COLUMN ${colName} ${colDef};`);
-      }
-    }
-  }
+  addColumnsIfMissing(db, 'grounded_sessions', [
+    ['allowed_scopes_json', "TEXT NOT NULL DEFAULT '[]'"],
+    ['drift_state_json', "TEXT NOT NULL DEFAULT '{}'"],
+    ['auth_drift_holds', 'INTEGER NOT NULL DEFAULT 0'],
+    ['dart_repairs_applied', 'INTEGER NOT NULL DEFAULT 0'],
+    ['dart_holds', 'INTEGER NOT NULL DEFAULT 0']
+  ]);
+
+  addColumnsIfMissing(db, 'action_harness_events', [
+    ['pre_outcome_signature', 'TEXT']
+  ]);
 
   const hasTable = (name) =>
     Boolean(
@@ -641,7 +697,7 @@ export function ensureStackSchemaMigrations(db) {
       const ftsCnt = Number(
         db.prepare('SELECT COUNT(*) AS cnt FROM git_symbols_fts_docsize').get()?.cnt || 0
       );
-      if (baseCnt > 0 && ftsCnt === 0) {
+      if (baseCnt !== ftsCnt) {
         db.exec("INSERT INTO git_symbols_fts(git_symbols_fts) VALUES('rebuild');");
       }
     }
@@ -679,7 +735,7 @@ export function ensureStackSchemaMigrations(db) {
       const ftsCnt = Number(
         db.prepare('SELECT COUNT(*) AS cnt FROM fs_pages_fts_docsize').get()?.cnt || 0
       );
-      if (baseCnt > 0 && ftsCnt === 0) {
+      if (baseCnt !== ftsCnt) {
         db.exec("INSERT INTO fs_pages_fts(fs_pages_fts) VALUES('rebuild');");
       }
     }
@@ -719,7 +775,7 @@ export function ensureStackSchemaMigrations(db) {
       const ftsCnt = Number(
         db.prepare('SELECT COUNT(*) AS cnt FROM fs_page_memories_fts_docsize').get()?.cnt || 0
       );
-      if (baseCnt > 0 && ftsCnt === 0) {
+      if (baseCnt !== ftsCnt) {
         db.exec("INSERT INTO fs_page_memories_fts(fs_page_memories_fts) VALUES('rebuild');");
       }
     }

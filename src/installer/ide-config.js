@@ -6,9 +6,11 @@
  * Enforces INV-STACK-04 (zero private IPs/hostnames) and INV-STACK-05 (profile filtering).
  */
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { okEnvelope } from '../db/sqlite.js';
+import { parsePacksOption, STACK_PACK_METADATA } from '../mcp/pack-registry.js';
 
 export const IDE_CONFIG_PATHS = {
   claude: '.mcp.json',
@@ -59,6 +61,101 @@ const FULL_EXTRA_SERVERS = [
   'krusch-frontend-mcp',
   'krusch-workspace'
 ];
+
+const MODULAR_SERVER_TO_PACK = Object.freeze({
+  'krusch-context-mcp': 'context',
+  'krusch-git': 'git',
+  'krusch-fs': 'fs',
+  hydrascope: 'hydrascope',
+  'hydrascope-mcp': 'hydrascope',
+  'krusch-brick-exchange': 'brick-exchange',
+  'krusch-harness': 'harness',
+  'krusch-grounded-harness': 'grounded-harness',
+  'krusch-frontend-mcp': 'frontend',
+  'krusch-workspace': 'workspace',
+  'krusch-cascade-router': 'router'
+});
+
+const KNOWN_MANAGED_SERVER_NAMES = new Set([
+  'krusch-stack',
+  ...Object.keys(MODULAR_SERVER_TO_PACK)
+]);
+
+const EXTENSION_PACK_SLUGS = ['hydrascope', 'brick-exchange', 'grounded-harness'];
+
+function normalizePackAliasKey(value) {
+  if (typeof value !== 'string') return '';
+  return value
+    .trim()
+    .toLowerCase()
+    .replace(/[\s_]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '');
+}
+
+function buildPackAliasMapForAllowed(allowedSlugSet) {
+  const aliasToSlug = new Map();
+  for (const slug of allowedSlugSet) {
+    aliasToSlug.set(normalizePackAliasKey(slug), slug);
+    const meta = Object.hasOwn(STACK_PACK_METADATA, slug) ? STACK_PACK_METADATA[slug] : null;
+    for (const alias of meta?.aliases || []) {
+      const key = normalizePackAliasKey(alias);
+      if (key && !aliasToSlug.has(key)) {
+        aliasToSlug.set(key, slug);
+      }
+    }
+  }
+  return aliasToSlug;
+}
+
+function getAllowedPackSlugsForConfig({ mode, profile, includeExtended = false }) {
+  if (mode === 'modular') {
+    const servers = getModularServersForProfile(profile);
+    return new Set(servers.map((s) => MODULAR_SERVER_TO_PACK[s]).filter(Boolean));
+  }
+  const base =
+    profile === 'memory-only'
+      ? ['context']
+      : profile === 'coding-agent'
+        ? ['context', 'git', 'harness']
+        : profile === 'core'
+          ? ['context', 'git', 'fs', 'harness', 'router']
+          : ['context', 'git', 'fs', 'harness', 'frontend', 'workspace', 'router'];
+  const allowed = new Set(base);
+  if (includeExtended) {
+    for (const ext of EXTENSION_PACK_SLUGS) {
+      allowed.add(ext);
+    }
+  }
+  return allowed;
+}
+
+function isKruschStackManagedServerEntry(serverName, entry) {
+  if (!KNOWN_MANAGED_SERVER_NAMES.has(serverName)) return false;
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false;
+  if (entry.command === 'krusch-stack') return true;
+  if (Array.isArray(entry.args) && entry.args.includes('krusch-stack')) return true;
+  return false;
+}
+
+function writeFileAtomically(absPath, content) {
+  const dir = path.dirname(absPath);
+  const tmpPath = path.join(
+    dir,
+    `.${path.basename(absPath)}.tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`
+  );
+  try {
+    fs.writeFileSync(tmpPath, content, 'utf8');
+    fs.renameSync(tmpPath, absPath);
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup errors
+    }
+    throw err;
+  }
+}
 
 /**
  * Normalize a progressive KruschStack profile string (`INV-STACK-05`).
@@ -132,6 +229,32 @@ export function generateIdeConfig({
   const normalizedPacks = normalizePacksArg(packs);
   const resolvedRoot = path.resolve(workspaceRoot);
 
+  const parsedPacks = !deferTools && normalizedPacks !== undefined
+    ? parsePacksOption(normalizedPacks)
+    : undefined;
+  const allowedPackSlugs = getAllowedPackSlugsForConfig({
+    mode: normalizedMode,
+    profile: normalizedProfile,
+    includeExtended
+  });
+  const aliasToSlug = buildPackAliasMapForAllowed(allowedPackSlugs);
+  const requestedCanonicalPacks = [];
+  if (Array.isArray(parsedPacks)) {
+    for (const token of parsedPacks) {
+      const resolvedSlug = aliasToSlug.get(normalizePackAliasKey(token));
+      if (!resolvedSlug) {
+        const known = [...allowedPackSlugs].join(', ') || '(none)';
+        throw new Error(
+          `Invalid pack "${token}" for profile "${normalizedProfile}" (${normalizedMode} mode). Available packs: ${known}.`
+        );
+      }
+      if (!requestedCanonicalPacks.includes(resolvedSlug)) {
+        requestedCanonicalPacks.push(resolvedSlug);
+      }
+    }
+  }
+  const requestedPackSet = new Set(requestedCanonicalPacks);
+
   const mcpServers = {};
 
   if (normalizedMode === 'unified') {
@@ -156,8 +279,13 @@ export function generateIdeConfig({
       const serverArgs = ['-y', 'krusch-stack', 'mcp', '--server', serverName];
       if (deferTools) {
         serverArgs.push('--defer-tools');
-      } else if (normalizedPacks) {
-        serverArgs.push('--packs', normalizedPacks);
+      } else if (parsedPacks === 'all') {
+        serverArgs.push('--packs', 'all');
+      } else if (parsedPacks === 'none') {
+        serverArgs.push('--packs', 'none');
+      } else if (Array.isArray(parsedPacks)) {
+        const serverPack = MODULAR_SERVER_TO_PACK[serverName];
+        serverArgs.push('--packs', serverPack && requestedPackSet.has(serverPack) ? serverPack : 'none');
       }
       mcpServers[serverName] = {
         command: 'npx',
@@ -294,48 +422,140 @@ export function writeIdeConfigs({
         ? [ide]
         : ['claude'];
 
-  const generated = generateIdeConfig({
-    ide,
-    mode: normalizedMode,
-    profile: normalizedProfile,
-    workspaceRoot: resolvedDir,
-    deferTools,
-    packs: normalizedPacks,
-    includeExtended
-  });
+  let generated;
+  try {
+    generated = generateIdeConfig({
+      ide,
+      mode: normalizedMode,
+      profile: normalizedProfile,
+      workspaceRoot: resolvedDir,
+      deferTools,
+      packs: normalizedPacks,
+      includeExtended
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return okEnvelope(
+      'krusch_ide_install',
+      msg,
+      {
+        error: 'INVALID_PACK_CONFIG',
+        code: 'INVALID_PACK_CONFIG',
+        message: msg,
+        profile: normalizedProfile,
+        mode: normalizedMode
+      },
+      false
+    );
+  }
 
-  const filesWritten = [];
-
+  // Preflight-read and validate every target IDE config file before mutating disk.
+  const preparedWrites = [];
   for (const ideKey of selectedIdes) {
     const relPath = IDE_CONFIG_PATHS[ideKey];
     const absPath = path.join(resolvedDir, relPath);
-    fs.mkdirSync(path.dirname(absPath), { recursive: true });
-
     let existing = {};
-    if (fs.existsSync(absPath)) {
+    try {
+      const raw = fs.readFileSync(absPath, 'utf8').replace(/^\uFEFF/, '');
+      let parsed;
       try {
-        const raw = fs.readFileSync(absPath, 'utf8');
-        const parsed = JSON.parse(raw);
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          existing = parsed;
+        parsed = JSON.parse(raw);
+      } catch (parseErr) {
+        const msg = parseErr instanceof Error ? parseErr.message : String(parseErr);
+        return okEnvelope(
+          'krusch_ide_install',
+          `Failed to parse existing IDE config at ${absPath}: ${msg}`,
+          {
+            error: 'IDE_CONFIG_PARSE_ERROR',
+            code: 'IDE_CONFIG_PARSE_ERROR',
+            file: absPath,
+            message: msg
+          },
+          false
+        );
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return okEnvelope(
+          'krusch_ide_install',
+          `Existing IDE config at ${absPath} must be a JSON object`,
+          {
+            error: 'IDE_CONFIG_PARSE_ERROR',
+            code: 'IDE_CONFIG_PARSE_ERROR',
+            file: absPath,
+            message: 'Top-level JSON value must be an object'
+          },
+          false
+        );
+      }
+      if (
+        Object.hasOwn(parsed, 'mcpServers') &&
+        parsed.mcpServers !== undefined &&
+        (!parsed.mcpServers || typeof parsed.mcpServers !== 'object' || Array.isArray(parsed.mcpServers))
+      ) {
+        return okEnvelope(
+          'krusch_ide_install',
+          `Existing IDE config mcpServers at ${absPath} must be a JSON object`,
+          {
+            error: 'IDE_CONFIG_PARSE_ERROR',
+            code: 'IDE_CONFIG_PARSE_ERROR',
+            file: absPath,
+            message: 'mcpServers must be a plain object'
+          },
+          false
+        );
+      }
+      existing = parsed;
+    } catch (readErr) {
+      if (readErr?.code !== 'ENOENT') {
+        const msg = readErr instanceof Error ? readErr.message : String(readErr);
+        return okEnvelope(
+          'krusch_ide_install',
+          `Failed to read existing IDE config at ${absPath}: ${msg}`,
+          {
+            error: 'IDE_CONFIG_READ_ERROR',
+            code: 'IDE_CONFIG_READ_ERROR',
+            file: absPath,
+            message: msg
+          },
+          false
+        );
+      }
+    }
+
+    const preservedServers = {};
+    if (existing.mcpServers && typeof existing.mcpServers === 'object' && !Array.isArray(existing.mcpServers)) {
+      for (const [srvName, srvConfig] of Object.entries(existing.mcpServers)) {
+        if (isKruschStackManagedServerEntry(srvName, srvConfig)) {
+          continue;
         }
-      } catch {
-        existing = {};
+        Object.defineProperty(preservedServers, srvName, {
+          value: srvConfig,
+          enumerable: true,
+          writable: true,
+          configurable: true
+        });
       }
     }
 
     const merged = {
       ...existing,
       mcpServers: {
-        ...(existing.mcpServers && typeof existing.mcpServers === 'object'
-          ? existing.mcpServers
-          : {}),
+        ...preservedServers,
         ...generated.mcpServers
       }
     };
 
-    fs.writeFileSync(absPath, `${JSON.stringify(merged, null, 2)}\n`, 'utf8');
-    filesWritten.push(absPath);
+    preparedWrites.push({
+      absPath,
+      content: `${JSON.stringify(merged, null, 2)}\n`
+    });
+  }
+
+  const filesWritten = [];
+  for (const item of preparedWrites) {
+    fs.mkdirSync(path.dirname(item.absPath), { recursive: true });
+    writeFileAtomically(item.absPath, item.content);
+    filesWritten.push(item.absPath);
   }
 
   const agentsMdPath = path.join(resolvedDir, '.agent', 'AGENTS.md');

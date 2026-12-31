@@ -53,8 +53,10 @@ test('krusch-stack canonical Lego starter templates obey INV-STACK-02, INV-STACK
     assert.equal(bp.data.breakpoints[1].columns, 2);
     assert.equal(bp.data.breakpoints[2].columns, 3);
 
-    const stackTools = getStackTools({ profile: 'full', server: protoKey });
-    assert.equal(stackTools.length, 39);
+    assert.throws(
+      () => getStackTools({ profile: 'full', server: protoKey }),
+      /Unknown KruschStack server/
+    );
   }
 
   const tw = engine.cssToTailwind({

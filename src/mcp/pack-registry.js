@@ -205,6 +205,25 @@ export function createStackPackRegistry(rawTools = [], options = {}) {
 
   // If the filtered profile contains none of the global pinned names (e.g. --server krusch-frontend-mcp),
   // fall back to promoting the first up-to-(maxCoreTools-1) tools only if caller didn't supply pinnedToolNames.
+  if (coreTools.length === 0 && !Array.isArray(options.pinnedToolNames) && rawTools.length > 0) {
+    const promoteLimit = Math.max(1, maxCoreTools - 1);
+    const promotedNames = new Set();
+    for (const [slug, tools] of groupedByComponent.entries()) {
+      while (coreTools.length < promoteLimit && tools.length > 0) {
+        const nextTool = tools.shift();
+        coreToolMap.set(nextTool.name, nextTool);
+        coreTools.push(nextTool);
+        promotedNames.add(nextTool.name);
+      }
+      if (tools.length === 0) {
+        groupedByComponent.delete(slug);
+      }
+      if (coreTools.length >= promoteLimit) break;
+    }
+    for (const name of promotedNames) {
+      seenPackToolNames.delete(name);
+    }
+  }
   const packs = [];
   const packsBySlug = new Map();
   const aliasToSlug = new Map();

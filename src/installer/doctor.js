@@ -146,12 +146,14 @@ function filterComponentsForProfile(normalizedProfile) {
  * @param {string} [options.workspaceRoot=process.cwd()]
  * @param {import('node:sqlite').DatabaseSync} [options.db]
  * @param {'memory-only'|'coding-agent'|'core'|'full'} [options.profile='full']
+ * @param {object|null} [options.startupRecovery=null]
  * @param {object} [options.engines]
  */
 export function runStackDoctor({
   workspaceRoot = process.cwd(),
   db,
-  profile = 'full'
+  profile = 'full',
+  startupRecovery = null
 } = {}) {
   const resolvedRoot = path.resolve(workspaceRoot);
   const normalizedProfile = normalizeStackProfile(profile, 'full');
@@ -163,6 +165,7 @@ export function runStackDoctor({
   let sqliteReady = false;
   let sqliteError = null;
   let tablesVerified = [];
+  let pendingRecoveryRows = 0;
   let ownedDb = null;
 
   try {
@@ -174,6 +177,13 @@ export function runStackDoctor({
     const existingSet = new Set(rows.map((r) => r.name));
     tablesVerified = REQUIRED_TABLES.filter((t) => existingSet.has(t));
     sqliteReady = Boolean(ping && ping.ok === 1 && tablesVerified.length === REQUIRED_TABLES.length);
+    if (sqliteReady && existingSet.has('harness_apply_journal')) {
+      pendingRecoveryRows = Number(
+        activeDb
+          .prepare("SELECT COUNT(*) AS cnt FROM harness_apply_journal WHERE state = 'RECOVERY_PENDING'")
+          .get()?.cnt || 0
+      );
+    }
   } catch (err) {
     sqliteReady = false;
     sqliteError = err instanceof Error ? err.message : String(err);
@@ -187,22 +197,33 @@ export function runStackDoctor({
     }
   }
 
+  const recoveryErrors = Array.isArray(startupRecovery?.data?.pending_errors)
+    ? startupRecovery.data.pending_errors
+    : [];
+  const startupRecoveryOk = startupRecovery ? startupRecovery.ok !== false : true;
+  const recoveryPendingCount = Math.max(recoveryErrors.length, pendingRecoveryRows);
+  const recoveryHealthy = startupRecoveryOk && recoveryPendingCount === 0;
+
   const postgresConfigured = Boolean(
     process.env.DATABASE_URL || process.env.POSTGRES_URL
   );
   const ollamaHost = process.env.OLLAMA_HOST || 'http://127.0.0.1:11434';
 
+  const componentsReady = sqliteReady && nodeSupported && recoveryHealthy;
   const selectedComponents = filterComponentsForProfile(normalizedProfile).map((comp) => ({
     id: comp.id,
     name: comp.name,
     tier: comp.tier,
     description: comp.description,
-    ready: sqliteReady && nodeSupported,
-    status: sqliteReady && nodeSupported ? 'ready' : 'degraded'
+    ready: componentsReady,
+    status: componentsReady ? 'ready' : 'degraded'
   }));
 
-  const ok = nodeSupported && sqliteReady;
-  const summary = `KruschStack Doctor: ${ok ? 'HEALTHY' : 'DEGRADED'} (Node v${nodeVersion}, SQLite=${sqliteReady ? 'ready' : 'error'}, PostgresSchema=${postgresConfigured ? 'companion-url-set (runtime uses node:sqlite)' : 'sqlite-default'}, profile=${normalizedProfile}, components=${selectedComponents.length}).`;
+  const ok = nodeSupported && sqliteReady && recoveryHealthy;
+  const recoverySegment = recoveryHealthy
+    ? ''
+    : `, Recovery=degraded(errors=${recoveryPendingCount})`;
+  const summary = `KruschStack Doctor: ${ok ? 'HEALTHY' : 'DEGRADED'} (Node v${nodeVersion}, SQLite=${sqliteReady ? 'ready' : 'error'}${recoverySegment}, PostgresSchema=${postgresConfigured ? 'companion-url-set (runtime uses node:sqlite)' : 'sqlite-default'}, profile=${normalizedProfile}, components=${selectedComponents.length}).`;
 
   const data = {
     node_version: nodeVersion,
@@ -212,6 +233,10 @@ export function runStackDoctor({
     sqlite_ready: sqliteReady,
     sqliteReady,
     sqlite_error: sqliteError,
+    startup_recovery: startupRecovery,
+    startup_recovery_ok: recoveryHealthy,
+    recovery_pending_count: recoveryPendingCount,
+    recovery_errors: recoveryErrors,
     tables_verified: tablesVerified,
     storage_engine: 'node:sqlite',
     postgres_configured: postgresConfigured,
@@ -230,6 +255,8 @@ export function runStackDoctor({
     nodeVersion,
     nodeSupported,
     sqliteReady,
+    startupRecoveryOk: recoveryHealthy,
+    recoveryPendingCount,
     postgresConfigured,
     ollamaHost,
     profile: normalizedProfile,
