@@ -488,6 +488,15 @@ function maskPythonPreservingNewlines(source) {
     }
     if (ch === "'" || ch === '"') {
       const isFString = isPythonFStringPrefix(input, i);
+      if (isFString) {
+        let p = i - 1;
+        let plen = 0;
+        while (p >= 0 && plen < 2 && /[fFrRbBuU]/.test(input[p])) {
+          out[p] = ' ';
+          p -= 1;
+          plen += 1;
+        }
+      }
       const triple = input[i + 1] === ch && input[i + 2] === ch;
       const quote = triple ? ch + ch + ch : ch;
       const qLen = quote.length;
@@ -579,8 +588,7 @@ function maskPythonPreservingNewlines(source) {
             cur === ':' &&
             frame.isField &&
             frame.paren === 0 &&
-            frame.bracket === 0 &&
-            input[i + 1] !== '='
+            frame.bracket === 0
           ) {
             frame.inFormatSpec = true;
             out[i] = ' ';
@@ -765,19 +773,25 @@ function skipArrowTrivia(source, masked, startIndex) {
 }
 
 /**
- * Determine whether the line ending at `lineEndIdx` finishes with a syntactically incomplete
- * expression token (ignoring trailing whitespace and comments, and not counting masked literals).
+ * Determine whether the expression ending before `lineEndIdx` (skipping blank and comment-only
+ * lines back to `minIdx`) finishes with a syntactically incomplete continuation operator.
  * @param {string} commentsOnly
  * @param {string} masked
  * @param {number} lineEndIdx
+ * @param {number} [minIdx=0]
  * @returns {boolean}
  */
-function isIncompleteExpressionLineEnd(commentsOnly, masked, lineEndIdx) {
+function isIncompleteExpressionLineEnd(commentsOnly, masked, lineEndIdx, minIdx = 0) {
   let idx = lineEndIdx - 1;
-  while (idx >= 0 && (commentsOnly[idx] === ' ' || commentsOnly[idx] === '\t')) {
-    idx -= 1;
+  while (idx >= minIdx) {
+    const c = commentsOnly[idx];
+    if (c === ' ' || c === '\t' || c === '\n' || c === '\r') {
+      idx -= 1;
+      continue;
+    }
+    break;
   }
-  if (idx < 0 || commentsOnly[idx] === '\n' || commentsOnly[idx] === '\r') {
+  if (idx < minIdx) {
     return false;
   }
   const ch = commentsOnly[idx];
@@ -785,7 +799,13 @@ function isIncompleteExpressionLineEnd(commentsOnly, masked, lineEndIdx) {
   if (masked[idx] !== ch) {
     return false;
   }
-  if (ch === '(' || ch === '[' || ch === '?' || ch === ':' || ch === ',' || ch === '=' || ch === '>') {
+  if (ch === '(' || ch === '[' || ch === '?' || ch === ':' || ch === '=') {
+    return true;
+  }
+  if (ch === '>') {
+    if (prev === '/') return false;
+    const prefix = commentsOnly.slice(Math.max(0, idx - 64), idx + 1);
+    if (/<\/[A-Za-z0-9_.:-]*>$/.test(prefix)) return false;
     return true;
   }
   if (ch === '.') {
@@ -797,7 +817,38 @@ function isIncompleteExpressionLineEnd(commentsOnly, masked, lineEndIdx) {
   if (ch === '-') {
     return prev !== '-';
   }
-  return '*/%&|^!<'.includes(ch);
+  return '*/%&|^<'.includes(ch);
+}
+
+/**
+ * Determine whether the next non-trivia token at or after `fromIdx` (skipping blank and
+ * comment-only lines) starts with a leading continuation operator (`?`, `:`, `&&`, `||`, `??`,
+ * or single `.` — not `..`/`...`).
+ * @param {string} commentsOnly
+ * @param {string} masked
+ * @param {number} fromIdx
+ * @returns {boolean}
+ */
+function startsWithContinuationOperator(commentsOnly, masked, fromIdx) {
+  let idx = fromIdx;
+  const len = Math.min(commentsOnly.length, masked.length);
+  while (idx < len) {
+    const ch = commentsOnly[idx];
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+      idx += 1;
+      continue;
+    }
+    break;
+  }
+  if (idx >= len) return false;
+  const ch = commentsOnly[idx];
+  if (masked[idx] !== ch) return false;
+  const next = idx + 1 < len ? commentsOnly[idx + 1] : '';
+  if (ch === '?' || ch === ':') return true;
+  if (ch === '&' && next === '&') return true;
+  if (ch === '|' && next === '|') return true;
+  if (ch === '.' && next !== '.') return true;
+  return false;
 }
 
 /**
@@ -811,9 +862,59 @@ function findConciseExpressionEnd(masked, startIndex, commentsOnly = '') {
   let paren = 0;
   let bracket = 0;
   let curly = 0;
+  let maskedLiteralKind = null;
+  let inRegexClass = false;
   let i = startIndex;
   while (i < masked.length) {
     const ch = masked[i];
+    if (commentsOnly) {
+      const origCh = commentsOnly[i];
+      if (maskedLiteralKind !== null) {
+        if (maskedLiteralKind === '/') {
+          if (origCh === '\n' || origCh === '\r') {
+            maskedLiteralKind = null;
+            inRegexClass = false;
+          } else if (origCh === '\\') {
+            i += 2;
+            continue;
+          } else if (origCh === '[') {
+            inRegexClass = true;
+            i += 1;
+            continue;
+          } else if (origCh === ']') {
+            inRegexClass = false;
+            i += 1;
+            continue;
+          } else if (origCh === '/' && !inRegexClass) {
+            maskedLiteralKind = null;
+            i += 1;
+            continue;
+          } else {
+            i += 1;
+            continue;
+          }
+        } else {
+          if (origCh === '\\') {
+            if (commentsOnly[i + 1] === '\r' && commentsOnly[i + 2] === '\n') {
+              i += 3;
+            } else {
+              i += 2;
+            }
+            continue;
+          }
+          if (origCh === maskedLiteralKind) {
+            maskedLiteralKind = null;
+          }
+          i += 1;
+          continue;
+        }
+      } else if (ch === ' ' && (origCh === "'" || origCh === '"' || origCh === '`' || origCh === '/')) {
+        maskedLiteralKind = origCh;
+        inRegexClass = false;
+        i += 1;
+        continue;
+      }
+    }
     if (ch === '(') paren += 1;
     else if (ch === ')') {
       if (paren === 0) break;
@@ -827,12 +928,17 @@ function findConciseExpressionEnd(masked, startIndex, commentsOnly = '') {
       if (curly === 0) break;
       curly -= 1;
     } else if (paren === 0 && bracket === 0 && curly === 0) {
-      if (ch === ';') {
+      if (ch === ';' || ch === ',') {
         break;
       }
       if (ch === '\n' || ch === '\r') {
-        if (commentsOnly && isIncompleteExpressionLineEnd(commentsOnly, masked, i)) {
-          i += ch === '\r' && masked[i + 1] === '\n' ? 2 : 1;
+        const nextIdx = i + (ch === '\r' && masked[i + 1] === '\n' ? 2 : 1);
+        if (
+          commentsOnly &&
+          (isIncompleteExpressionLineEnd(commentsOnly, masked, i, startIndex) ||
+            startsWithContinuationOperator(commentsOnly, masked, nextIdx))
+        ) {
+          i = nextIdx;
           continue;
         }
         break;
@@ -1230,20 +1336,31 @@ export function parseJavaSymbols(source) {
 
   // 1. Java imports: import a.b.Foo; or import static a.b.Owner.member;
   const importedSymbols = [];
+  const importedOwners = new Set();
   const importRegex = /(?:^|\n)[ \t]*import\s+(static\s+)?([a-zA-Z0-9_.*$]+)\s*;/g;
   for (const match of noComments.matchAll(importRegex)) {
     const isStatic = Boolean(match[1]);
     const targetPath = match[2].trim();
+    const isWildcard = targetPath.endsWith('.*');
     const segments = targetPath.split('.').filter((s) => s && s !== '*');
     if (segments.length > 0) {
       const leaf = segments[segments.length - 1];
       importedSymbols.push(leaf);
-      if (isStatic && segments.length >= 2) {
-        const ownerType = segments[segments.length - 2];
-        if (/^[A-Z]/.test(ownerType)) {
-          importedSymbols.push(ownerType);
-          importedSymbols.push(`${ownerType}.${leaf}`);
+      if (isStatic) {
+        if (isWildcard) {
+          if (/^[A-Z]/.test(leaf)) {
+            importedOwners.add(leaf);
+          }
+        } else if (segments.length >= 2) {
+          const ownerType = segments[segments.length - 2];
+          if (/^[A-Z]/.test(ownerType)) {
+            importedOwners.add(ownerType);
+            importedSymbols.push(ownerType);
+            importedSymbols.push(`${ownerType}.${leaf}`);
+          }
         }
+      } else if (!isWildcard) {
+        importedOwners.add(leaf);
       }
     }
   }
@@ -1371,7 +1488,11 @@ export function parseJavaSymbols(source) {
       if (qualifier === 'this' && beforeQual !== '.' && owner && sameClassMethods && sameClassMethods.has(callee)) {
         resolvedCallee = `${owner.name}.${callee}`;
         isDeclaredOwnerCall = true;
-      } else if (qualifier && beforeQual !== '.' && declaredMethodsByOwner.get(qualifier)?.has(callee)) {
+      } else if (
+        qualifier &&
+        beforeQual !== '.' &&
+        (declaredMethodsByOwner.get(qualifier)?.has(callee) || importedOwners.has(qualifier))
+      ) {
         resolvedCallee = `${qualifier}.${callee}`;
         isDeclaredOwnerCall = true;
       } else if (!qualifier && beforeQual !== '.' && owner && sameClassMethods && sameClassMethods.has(callee)) {

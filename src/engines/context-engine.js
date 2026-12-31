@@ -292,12 +292,14 @@ function isDeclarationLineForSymbol(line, symbolName) {
  * @param {string} [filePath='']
  * @returns {string}
  */
+const MARKUP_OR_JSX_EXT_RE = /\.(?:jsx|tsx|html|xml|svg|md)$/i;
 const REGEX_PREFIX_CHARS = '([{,;:=!&|?~^+-*%<>';
 const REGEX_PREFIX_KEYWORDS = new Set([
   'return',
   'throw',
   'case',
   'else',
+  'default',
   'typeof',
   'void',
   'delete',
@@ -311,9 +313,14 @@ function maskCodeLiteralsAndComments(text, filePath = '') {
   const input = String(text ?? '');
   const len = input.length;
   const out = new Array(len);
-  const isPython = String(filePath || '').toLowerCase().endsWith('.py');
+  const fpLower = String(filePath || '').toLowerCase();
+  const isPython = fpLower.endsWith('.py');
+  const isMarkupOrJsx = MARKUP_OR_JSX_EXT_RE.test(fpLower);
   let i = 0;
   let prevNonSpace = '';
+  let prevEndsExpr = false;
+  let prevWasPostfixUpdate = false;
+  let prevWasNonNullBang = false;
   let currentWord = '';
   let wordStartedAfterDot = false;
   let prevWord = '';
@@ -371,10 +378,16 @@ function maskCodeLiteralsAndComments(text, filePath = '') {
     if (!isPython && ch === '/' && next !== '/' && next !== '*') {
       const effectiveWord = currentWord || prevWord;
       const effectiveAfterDot = currentWord ? wordStartedAfterDot : prevWordAfterDot;
+      const isClosingTagSlash =
+        prevNonSpace === '<' &&
+        (isMarkupOrJsx || /^[A-Za-z_$][A-Za-z0-9_.:-]*>/.test(input.slice(i + 1)));
       const isRegexStart =
-        !prevNonSpace ||
-        REGEX_PREFIX_CHARS.includes(prevNonSpace) ||
-        (!effectiveAfterDot && REGEX_PREFIX_KEYWORDS.has(effectiveWord));
+        !isClosingTagSlash &&
+        !prevWasPostfixUpdate &&
+        !prevWasNonNullBang &&
+        (!prevNonSpace ||
+          REGEX_PREFIX_CHARS.includes(prevNonSpace) ||
+          (!effectiveAfterDot && REGEX_PREFIX_KEYWORDS.has(effectiveWord)));
       if (isRegexStart) {
         let j = i + 1;
         let inCharClass = false;
@@ -403,6 +416,9 @@ function maskCodeLiteralsAndComments(text, filePath = '') {
             i += 1;
           }
           prevNonSpace = '/';
+          prevEndsExpr = true;
+          prevWasPostfixUpdate = false;
+          prevWasNonNullBang = false;
           currentWord = '';
           wordStartedAfterDot = false;
           prevWord = '';
@@ -438,6 +454,48 @@ function maskCodeLiteralsAndComments(text, filePath = '') {
         i += 1;
       }
       prevNonSpace = ch;
+      prevEndsExpr = true;
+      prevWasPostfixUpdate = false;
+      prevWasNonNullBang = false;
+      currentWord = '';
+      wordStartedAfterDot = false;
+      prevWord = '';
+      prevWordAfterDot = false;
+      continue;
+    }
+
+    if (!isPython && (ch === '+' || ch === '-') && next === ch) {
+      const effectiveWord = currentWord || prevWord;
+      const effectiveAfterDot = currentWord ? wordStartedAfterDot : prevWordAfterDot;
+      const isPostfix =
+        prevEndsExpr &&
+        !(effectiveWord && !effectiveAfterDot && REGEX_PREFIX_KEYWORDS.has(effectiveWord));
+      out[i] = ch;
+      out[i + 1] = next;
+      i += 2;
+      prevNonSpace = ch;
+      prevEndsExpr = false;
+      prevWasPostfixUpdate = isPostfix;
+      prevWasNonNullBang = false;
+      currentWord = '';
+      wordStartedAfterDot = false;
+      prevWord = '';
+      prevWordAfterDot = false;
+      continue;
+    }
+
+    if (!isPython && ch === '!' && next !== '=') {
+      const effectiveWord = currentWord || prevWord;
+      const effectiveAfterDot = currentWord ? wordStartedAfterDot : prevWordAfterDot;
+      const isNonNull =
+        prevEndsExpr &&
+        !(effectiveWord && !effectiveAfterDot && REGEX_PREFIX_KEYWORDS.has(effectiveWord));
+      out[i] = ch;
+      i += 1;
+      prevNonSpace = ch;
+      prevEndsExpr = false;
+      prevWasPostfixUpdate = false;
+      prevWasNonNullBang = isNonNull;
       currentWord = '';
       wordStartedAfterDot = false;
       prevWord = '';
@@ -454,8 +512,14 @@ function maskCodeLiteralsAndComments(text, filePath = '') {
       }
       currentWord += ch;
       prevNonSpace = ch;
+      prevEndsExpr = true;
+      prevWasPostfixUpdate = false;
+      prevWasNonNullBang = false;
     } else {
       prevNonSpace = ch;
+      prevEndsExpr = ch === ')' || ch === ']' || ch === '}';
+      prevWasPostfixUpdate = false;
+      prevWasNonNullBang = false;
       currentWord = '';
       wordStartedAfterDot = false;
       prevWord = '';

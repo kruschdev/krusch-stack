@@ -14,7 +14,7 @@ import {
   evaluateCoChangeRules,
   findBlamedDiffMemories
 } from '../src/engines/git-alignment-engine.js';
-import { createContextEngine, evaluateSpanDrift } from '../src/engines/context-engine.js';
+import { createContextEngine, evaluateSpanDrift, packStackTokenBudget } from '../src/engines/context-engine.js';
 import { cosineSimilarity, estimateTokens } from '../src/engines/context-lexical.js';
 import { detectStackConflicts } from '../src/engines/context-epistemic.js';
 import { prunePostRetrieval, prunePreSynthesis } from '../src/engines/context-prune.js';
@@ -1480,5 +1480,324 @@ describe('Dual Audit Lens 2 — Regression Suite (P0/P1 items 1..42)', () => {
     assert.ok(out.includes('--Icon★Active'), `Expected --Icon★Active case preservation in: ${out}`);
     assert.ok(out.includes('fallbackmax'), `Expected ASCII fallback FallbackMax to lowercase to fallbackmax in: ${out}`);
     assert.ok(out.includes('rounded-[tostring]'), `Expected CB-09 rounded-[tostring] in: ${out}`);
+  });
+
+  // === R04 P1 Regression Suite (Lens 2, items 1..6) ===
+  test('R04-1 [P1]: Python f-string :=#06x alignment specifier preserves format spec masking and walrus parens', () => {
+    withTempWorkspace('lens2-r04-py-', ({ dir }) => {
+      fs.writeFileSync(
+        path.join(dir, 'align.py'),
+        [
+          'def fmt_align(n):',
+          '    return f"{n:=#06x} {label(n)}"',
+          '',
+          'def after_fn(x):',
+          '    return next_call(x)',
+          '',
+          'def fmt_walrus(x):',
+          '    return f"{(y := get_val(x))} {tail(x)}"'
+        ].join('\n'),
+        'utf8'
+      );
+
+      const db = openStackDatabase({ dbPath: ':memory:' });
+      try {
+        const git = createGitEngine({ db, workspaceRoot: dir });
+        const idx = git.indexRepo({ repoPath: dir, repoName: 'r04-py' });
+        assert.equal(idx.ok, true);
+
+        const alignOut = git.dependencyGraph({ repo: 'r04-py', symbol: 'fmt_align' }).data.outbound.map((e) => e.to_symbol);
+        assert.deepEqual(alignOut, ['label']);
+
+        const afterOut = git.dependencyGraph({ repo: 'r04-py', symbol: 'after_fn' }).data.outbound.map((e) => e.to_symbol);
+        assert.deepEqual(afterOut, ['next_call']);
+
+        const walrusOut = git.dependencyGraph({ repo: 'r04-py', symbol: 'fmt_walrus' }).data.outbound.map((e) => e.to_symbol).sort();
+        assert.deepEqual(walrusOut, ['get_val', 'tail']);
+      } finally {
+        db.close();
+      }
+    });
+  });
+
+  test('R04-2 [P1]: Concise arrow body scanning handles !, comma declarators, JSX closing tags, multiline templates, and leading-op ternaries', () => {
+    withTempWorkspace('lens2-r04-arrows-', ({ dir }) => {
+      fs.writeFileSync(
+        path.join(dir, 'cases.tsx'),
+        [
+          'const user = () => lookup()!',
+          'const next = () => save()',
+          'const getId = (x: Item) => x.id!',
+          'const afterId = () => runAfter()',
+          'const Badge = () => <span>ok</span>',
+          'const Page = () => renderPage()',
+          'const Icon = () => <Logo />',
+          'const AfterIcon = () => paintIcon()',
+          'const label = () => `first',
+          'second`.trim()',
+          'const afterTpl = () => finish()',
+          'const format = x =>',
+          '  x',
+          '    // leading ternary operator after comment',
+          '    ? render(x)',
+          '    : fallback()',
+          'const tail = () => afterFormat()',
+          'const multiA = () => firstOp(), multiB = () => secondOp()',
+          'const commentAfterQ = x =>',
+          '  x ?',
+          '    // comment-only line after ?',
+          '    branchA(x)',
+          '    : branchB(x)',
+          'const afterCommentQ = () => doneCommentQ()',
+          'const spreadStop = () => baseCall()',
+          '...restItems',
+          'const afterSpread = () => doneSpread()'
+        ].join('\n'),
+        'utf8'
+      );
+
+      const db = openStackDatabase({ dbPath: ':memory:' });
+      try {
+        const git = createGitEngine({ db, workspaceRoot: dir });
+        const idx = git.indexRepo({ repoPath: dir, repoName: 'r04-arrows' });
+        assert.equal(idx.ok, true);
+
+        const symOf = (name) =>
+          git.fileSymbols({ repo: 'r04-arrows', file_path: 'cases.tsx' }).data.symbols.find((s) => s.symbol_name === name);
+        const outOf = (name) =>
+          git.dependencyGraph({ repo: 'r04-arrows', symbol: name }).data.outbound.map((e) => e.to_symbol).sort();
+
+        assert.equal(symOf('user').end_line, 1);
+        assert.deepEqual(outOf('user'), ['lookup']);
+        assert.deepEqual(outOf('next'), ['save']);
+
+        assert.equal(symOf('getId').end_line, 3);
+        assert.deepEqual(outOf('afterId'), ['runAfter']);
+
+        assert.equal(symOf('Badge').end_line, 5);
+        assert.deepEqual(outOf('Page'), ['renderPage']);
+
+        assert.equal(symOf('Icon').end_line, 7);
+        assert.deepEqual(outOf('AfterIcon'), ['paintIcon']);
+
+        assert.equal(symOf('label').end_line, 10, 'Multiline template arrow must keep line 10');
+        assert.deepEqual(outOf('label'), ['trim']);
+        assert.deepEqual(outOf('afterTpl'), ['finish']);
+
+        assert.deepEqual(outOf('format'), ['fallback', 'render']);
+        assert.deepEqual(outOf('tail'), ['afterFormat']);
+
+        assert.deepEqual(outOf('multiA'), ['firstOp']);
+        assert.equal(symOf('multiA').end_line, 18);
+
+        assert.deepEqual(outOf('commentAfterQ'), ['branchA', 'branchB']);
+        assert.deepEqual(outOf('afterCommentQ'), ['doneCommentQ']);
+
+        assert.equal(symOf('spreadStop').end_line, 25);
+        assert.deepEqual(outOf('spreadStop'), ['baseCall']);
+      } finally {
+        db.close();
+      }
+    });
+  });
+
+  test('R04-3 [P1]: Java imported owners preserve JS-stopword method calls like Ledger.delete and Ledger.from', () => {
+    const serviceParsed = parseJavaSymbols([
+      'package example;',
+      'import example.Ledger;',
+      'public class Service {',
+      '  public void rebuild(String raw, String id) {',
+      '    Ledger.delete(id);',
+      '    Ledger.from(raw);',
+      '  }',
+      '}'
+    ].join('\n'));
+    assert.ok(
+      serviceParsed.edges.some((e) => e.from_symbol === 'Service.rebuild' && e.to_symbol === 'Ledger.delete'),
+      `Expected Service.rebuild -> Ledger.delete, got: ${JSON.stringify(serviceParsed.edges)}`
+    );
+    assert.ok(
+      serviceParsed.edges.some((e) => e.from_symbol === 'Service.rebuild' && e.to_symbol === 'Ledger.from'),
+      `Expected Service.rebuild -> Ledger.from, got: ${JSON.stringify(serviceParsed.edges)}`
+    );
+
+    const staticParsed = parseJavaSymbols([
+      'package example;',
+      'import static example.Ledger.*;',
+      'public class StaticCaller {',
+      '  public void run(String raw, String id) {',
+      '    Ledger.delete(id);',
+      '    Ledger.from(raw);',
+      '  }',
+      '}'
+    ].join('\n'));
+    assert.ok(
+      staticParsed.edges.some((e) => e.from_symbol === 'StaticCaller.run' && e.to_symbol === 'Ledger.delete')
+    );
+    assert.ok(
+      staticParsed.edges.some((e) => e.from_symbol === 'StaticCaller.run' && e.to_symbol === 'Ledger.from')
+    );
+  });
+
+  test('R04-4 [P1]: context-engine maskCodeLiteralsAndComments handles </ JSX, i++ / total, value! / 100, !/re/, and export default /re/', () => {
+    withTempWorkspace('lens2-r04-ctx-', ({ dir }) => {
+      const files = [
+        {
+          name: 'jsx-trap.jsx',
+          sym: 'jsxFakeFn',
+          lines: [
+            'export const Badge = () => <span>ok</span>;',
+            "const note = 'example: function jsxFakeFn() {}';"
+          ]
+        },
+        {
+          name: 'div-trap.ts',
+          sym: 'divFakeFn',
+          lines: [
+            'const r1 = i++ / total;',
+            'const r2 = value! / 100;',
+            "const note = 'example: function divFakeFn() {}';"
+          ]
+        },
+        {
+          name: 'default-re-trap.js',
+          sym: 'defaultReFakeFn',
+          lines: [
+            "export default /'/g;",
+            "const info = 'example: function defaultReFakeFn() {}';"
+          ]
+        },
+        {
+          name: 'bang-re-trap.js',
+          sym: 'bangReFakeFn',
+          lines: [
+            "const ok = !/'/.test(s);",
+            "const info = 'example: function bangReFakeFn() {}';"
+          ]
+        }
+      ];
+
+      const db = openStackDatabase({ dbPath: ':memory:' });
+      try {
+        for (const f of files) {
+          fs.writeFileSync(path.join(dir, f.name), f.lines.join('\n'), 'utf8');
+          db.prepare(`
+            INSERT INTO git_symbols (repo_name, file_path, symbol_name, symbol_type, signature, start_line, end_line, symbol_hash, snippet)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `).run('demo', f.name, f.sym, 'function', `function ${f.sym}()`, f.lines.length, f.lines.length, `hash-${f.sym}`, f.lines[f.lines.length - 1]);
+
+          const drift = evaluateSpanDrift(
+            {
+              provenance_file: `gone-${f.name}`,
+              provenance_locator: 'L1',
+              quoted_sentence: `function ${f.sym}(arg) {}`,
+              anchor_hash: null
+            },
+            dir,
+            db
+          );
+          assert.equal(drift.status, 'STALE_DRIFT', `${f.name} must not falsely relocate`);
+          assert.equal(drift.moved_candidate, undefined, `${f.name} unexpected moved_candidate: ${JSON.stringify(drift)}`);
+        }
+
+        // Also confirm real declarations AFTER division / JSX closing tags ARE still detected!
+        const realJs = [
+          'const r1 = i++ / total;',
+          'const r2 = value! / 100;',
+          'export function realAfterDiv() { return 1; }'
+        ].join('\n');
+        fs.writeFileSync(path.join(dir, 'real-after-div.ts'), realJs, 'utf8');
+        db.prepare(`
+          INSERT INTO git_symbols (repo_name, file_path, symbol_name, symbol_type, signature, start_line, end_line, symbol_hash, snippet)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run('demo', 'real-after-div.ts', 'realAfterDiv', 'function', 'export function realAfterDiv()', 3, 3, 'hash-real', 'export function realAfterDiv() { return 1; }');
+        const realDrift = evaluateSpanDrift(
+          {
+            provenance_file: 'old-real.ts',
+            provenance_locator: 'L1',
+            quoted_sentence: 'export function realAfterDiv(oldArg) { return 1; }',
+            anchor_hash: null
+          },
+          dir,
+          db
+        );
+        assert.equal(realDrift.moved_candidate?.file, 'real-after-div.ts', 'Real declaration after i++ / total and value! / 100 must still relocate');
+
+        const realJsx = [
+          'const a = () => <div>ok</div>;',
+          'const b = () => <span>mid</span>;',
+          'export function realAfterJsx() { return 2; }'
+        ].join('\n');
+        fs.writeFileSync(path.join(dir, 'real-after-jsx.jsx'), realJsx, 'utf8');
+        db.prepare(`
+          INSERT INTO git_symbols (repo_name, file_path, symbol_name, symbol_type, signature, start_line, end_line, symbol_hash, snippet)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run('demo', 'real-after-jsx.jsx', 'realAfterJsx', 'function', 'export function realAfterJsx()', 3, 3, 'hash-real-jsx', 'export function realAfterJsx() { return 2; }');
+        const realJsxDrift = evaluateSpanDrift(
+          {
+            provenance_file: 'old-jsx.jsx',
+            provenance_locator: 'L1',
+            quoted_sentence: 'export function realAfterJsx(oldArg) { return 2; }',
+            anchor_hash: null
+          },
+          dir,
+          db
+        );
+        assert.equal(realJsxDrift.moved_candidate?.file, 'real-after-jsx.jsx', 'Real declaration after JSX closing tags must still relocate');
+      } finally {
+        db.close();
+      }
+    });
+  });
+
+  test('R04-5 [P1]: context-epistemic normalizes : and = metric separators in both orders and through packStackTokenBudget', () => {
+    const a = { id: 1, status: 'active', category: 'decision', content: 'API database connection timeout is 30s' };
+    const bColon = { id: 2, status: 'active', category: 'decision', content: 'API database connection timeout: 60s' };
+    const bEq = { id: 3, status: 'active', category: 'decision', content: 'API database connection timeout = 60s' };
+
+    for (const [label, pair] of [
+      ['is vs :', [a, bColon]],
+      [': vs is', [bColon, a]],
+      ['is vs =', [a, bEq]],
+      ['= vs is', [bEq, a]]
+    ]) {
+      const conflicts = detectStackConflicts(pair, ['api', 'database', 'connection', 'timeout']);
+      assert.equal(conflicts.length, 1, `Expected 1 conflict for ${label}, got ${JSON.stringify(conflicts)}`);
+      assert.equal(conflicts[0].conflict_type, 'value_contradiction');
+
+      const packed = packStackTokenBudget(pair, 4000, ['api', 'database', 'connection', 'timeout']);
+      assert.equal(packed.conflicts.length, 1, `Expected 1 packed conflict for ${label}, got ${JSON.stringify(packed.conflicts)}`);
+      assert.equal(packed.conflicts[0].conflict_type, 'value_contradiction');
+    }
+  });
+
+  test('R04-6 [P1]: git-alignment-engine preserves spaced no-prefix paths in symmetric diff --git headers', () => {
+    const spacedNoPrefixDel = [
+      'diff --git a/plan b/mod.js a/plan b/mod.js',
+      'deleted file mode 100644',
+      '--- a/plan b/mod.js',
+      '+++ /dev/null',
+      '@@ -1,1 +0,0 @@',
+      '-export const x = 1;'
+    ].join('\n');
+    const parsedDel = parseUnifiedDiffFiles(spacedNoPrefixDel);
+    assert.equal(parsedDel.length, 1);
+    assert.equal(parsedDel[0].oldPath, 'a/plan b/mod.js');
+    assert.equal(parsedDel[0].newPath, null);
+    assert.equal(parsedDel[0].filePath, 'a/plan b/mod.js');
+
+    const spacedNoPrefixMod = [
+      'diff --git a/plan b/mod.js a/plan b/mod.js',
+      '--- a/plan b/mod.js',
+      '+++ a/plan b/mod.js',
+      '@@ -1,1 +1,1 @@',
+      '-export const x = 1;',
+      '+export const x = 2;'
+    ].join('\n');
+    const parsedMod = parseUnifiedDiffFiles(spacedNoPrefixMod);
+    assert.equal(parsedMod.length, 1);
+    assert.equal(parsedMod[0].oldPath, 'a/plan b/mod.js');
+    assert.equal(parsedMod[0].newPath, 'a/plan b/mod.js');
+    assert.equal(parsedMod[0].filePath, 'a/plan b/mod.js');
   });
 });

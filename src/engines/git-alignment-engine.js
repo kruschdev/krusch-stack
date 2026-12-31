@@ -236,6 +236,11 @@ function splitDiffGitHeaderPair(rest) {
     const second = s.slice(i + 1).trim();
     return second ? [first, second] : null;
   }
+  const mid = (s.length - 1) / 2;
+  if (s.length % 2 === 1 && s[mid] === ' ' && s.slice(0, mid) === s.slice(mid + 1)) {
+    const symPath = s.slice(0, mid);
+    return [symPath, symPath];
+  }
   const bIdx = s.indexOf(' b/');
   if (bIdx !== -1) return [s.slice(0, bIdx), s.slice(bIdx + 1)];
   const qIdx = s.indexOf(' "b/');
