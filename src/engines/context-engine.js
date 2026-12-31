@@ -292,18 +292,48 @@ function isDeclarationLineForSymbol(line, symbolName) {
  * @param {string} [filePath='']
  * @returns {string}
  */
+const REGEX_PREFIX_CHARS = '([{,;:=!&|?~^+-*%<>';
+const REGEX_PREFIX_KEYWORDS = new Set([
+  'return',
+  'throw',
+  'case',
+  'else',
+  'typeof',
+  'void',
+  'delete',
+  'in',
+  'instanceof',
+  'await',
+  'yield'
+]);
+
 function maskCodeLiteralsAndComments(text, filePath = '') {
   const input = String(text ?? '');
   const len = input.length;
   const out = new Array(len);
   const isPython = String(filePath || '').toLowerCase().endsWith('.py');
   let i = 0;
+  let prevNonSpace = '';
+  let currentWord = '';
+  let wordStartedAfterDot = false;
+  let prevWord = '';
+  let prevWordAfterDot = false;
+
+  const flushWord = () => {
+    if (currentWord) {
+      prevWord = currentWord;
+      prevWordAfterDot = wordStartedAfterDot;
+      currentWord = '';
+      wordStartedAfterDot = false;
+    }
+  };
 
   while (i < len) {
     const ch = input[i];
     const next = input[i + 1];
 
     if (isPython && ch === '#') {
+      flushWord();
       while (i < len && input[i] !== '\n' && input[i] !== '\r') {
         out[i] = ' ';
         i += 1;
@@ -312,6 +342,7 @@ function maskCodeLiteralsAndComments(text, filePath = '') {
     }
 
     if (!isPython && ch === '/' && next === '/') {
+      flushWord();
       while (i < len && input[i] !== '\n' && input[i] !== '\r') {
         out[i] = ' ';
         i += 1;
@@ -320,6 +351,7 @@ function maskCodeLiteralsAndComments(text, filePath = '') {
     }
 
     if (!isPython && ch === '/' && next === '*') {
+      flushWord();
       out[i] = ' ';
       out[i + 1] = ' ';
       i += 2;
@@ -334,6 +366,50 @@ function maskCodeLiteralsAndComments(text, filePath = '') {
         i += 1;
       }
       continue;
+    }
+
+    if (!isPython && ch === '/' && next !== '/' && next !== '*') {
+      const effectiveWord = currentWord || prevWord;
+      const effectiveAfterDot = currentWord ? wordStartedAfterDot : prevWordAfterDot;
+      const isRegexStart =
+        !prevNonSpace ||
+        REGEX_PREFIX_CHARS.includes(prevNonSpace) ||
+        (!effectiveAfterDot && REGEX_PREFIX_KEYWORDS.has(effectiveWord));
+      if (isRegexStart) {
+        let j = i + 1;
+        let inCharClass = false;
+        let foundClose = false;
+        while (j < len && input[j] !== '\n' && input[j] !== '\r') {
+          if (input[j] === '\\') {
+            if (j + 1 >= len || input[j + 1] === '\n' || input[j + 1] === '\r') {
+              break;
+            }
+            j += 2;
+            continue;
+          }
+          if (input[j] === '[') {
+            inCharClass = true;
+          } else if (input[j] === ']') {
+            inCharClass = false;
+          } else if (input[j] === '/' && !inCharClass) {
+            foundClose = true;
+            break;
+          }
+          j += 1;
+        }
+        if (foundClose) {
+          while (i <= j) {
+            out[i] = ' ';
+            i += 1;
+          }
+          prevNonSpace = '/';
+          currentWord = '';
+          wordStartedAfterDot = false;
+          prevWord = '';
+          prevWordAfterDot = false;
+          continue;
+        }
+      }
     }
 
     if (ch === "'" || ch === '"' || (!isPython && ch === '`')) {
@@ -361,10 +437,30 @@ function maskCodeLiteralsAndComments(text, filePath = '') {
         out[i] = input[i] === '\n' || input[i] === '\r' ? input[i] : ' ';
         i += 1;
       }
+      prevNonSpace = ch;
+      currentWord = '';
+      wordStartedAfterDot = false;
+      prevWord = '';
+      prevWordAfterDot = false;
       continue;
     }
 
     out[i] = ch;
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+      flushWord();
+    } else if (/[A-Za-z0-9_$]/.test(ch)) {
+      if (!currentWord) {
+        wordStartedAfterDot = prevNonSpace === '.';
+      }
+      currentWord += ch;
+      prevNonSpace = ch;
+    } else {
+      prevNonSpace = ch;
+      currentWord = '';
+      wordStartedAfterDot = false;
+      prevWord = '';
+      prevWordAfterDot = false;
+    }
     i += 1;
   }
 

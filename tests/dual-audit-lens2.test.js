@@ -1136,4 +1136,349 @@ describe('Dual Audit Lens 2 — Regression Suite (P0/P1 items 1..42)', () => {
     assert.ok(out.includes('--GrößeMax'), `Expected --GrößeMax to preserve Unicode case in: ${out}`);
     assert.ok(out.includes('rounded-[tostring]'), `Expected CB-09 rounded-[tostring] in: ${out}`);
   });
+
+  // === R03 P0/P1 Regression Tests (Lens 2) ===
+  test('R03-1 [P0]: workspace-engine uses bounded temp basenames on long filenames and propagates rollback errors', () => {
+    withTempWorkspace('lens2-r03-ws-', ({ dir }) => {
+      const db = openStackDatabase({ dbPath: ':memory:' });
+      try {
+        const ws = createWorkspaceEngine({ db, workspaceRoot: dir });
+        // 245-char basename (242 + '.md') leaves <10 chars before 255-byte ext4/tmpfs NAME_MAX
+        const longName = `${'a'.repeat(242)}.md`;
+        const first = ws.writeDriveFile({ path: longName, content: 'v1 content' });
+        assert.equal(first.ok, true);
+        const diskPath = first.data.mirror_path;
+        assert.equal(fs.readFileSync(diskPath, 'utf8'), 'v1 content');
+
+        // Force DB write failure to trigger rollback using bounded temp basename
+        const origPrepare = db.prepare.bind(db);
+        let failInsert = true;
+        db.prepare = (sql) => {
+          if (failInsert && /INSERT INTO workspace_files/i.test(String(sql))) {
+            return {
+              run() {
+                throw new Error('simulated_db_failure');
+              }
+            };
+          }
+          return origPrepare(sql);
+        };
+
+        const failedWrite = ws.writeDriveFile({ path: longName, content: 'v2 content' });
+        assert.equal(failedWrite.ok, false);
+        assert.match(String(failedWrite.data.error), /simulated_db_failure/);
+        assert.equal(fs.readFileSync(diskPath, 'utf8'), 'v1 content', 'Rollback must restore v1 without ENAMETOOLONG');
+
+        // Verify rollback failures are propagated instead of swallowed
+        const origRenameSync = fs.renameSync;
+        let renameCalls = 0;
+        fs.renameSync = (...args) => {
+          renameCalls += 1;
+          if (renameCalls === 2) {
+            const e = new Error('simulated_rollback_rename_failure');
+            e.code = 'EIO';
+            throw e;
+          }
+          return origRenameSync(...args);
+        };
+        try {
+          const failedRollback = ws.writeDriveFile({ path: longName, content: 'v3 content' });
+          assert.equal(failedRollback.ok, false);
+          assert.match(
+            String(failedRollback.data.error),
+            /simulated_db_failure.*workspace mirror rollback failed.*simulated_rollback_rename_failure/
+          );
+        } finally {
+          fs.renameSync = origRenameSync;
+          failInsert = false;
+          db.prepare = origPrepare;
+        }
+      } finally {
+        db.close();
+      }
+    });
+  });
+
+  test('R03-2..6 [P1]: git-engine handles string/multiline arrows, User.from, Python f-string format specs, and Java owner-qualified stopwords', () => {
+    withTempWorkspace('lens2-r03-git-', ({ dir }) => {
+      fs.writeFileSync(
+        path.join(dir, 'arrows.js'),
+        [
+          "const label = () => 'hello'",
+          'const run = () => execute()',
+          "const tag = () => 'world'",
+          'const runBlock = () => { execBlock(); }',
+          'const re = () => /foo/',
+          'const afterRe = () => nextCall()',
+          'const format = x =>',
+          '  x ?',
+          '    render(x) :',
+          '    fallback()',
+          'const tail = () => afterFormat()',
+          'class User {',
+          '  static from(row) { return decode(row) }',
+          '  delete() { remove() }',
+          '}'
+        ].join('\n'),
+        'utf8'
+      );
+
+      fs.writeFileSync(
+        path.join(dir, 'fstrings.py'),
+        [
+          'def fmt_hex(n):',
+          '    return f"{n:#04x} {label(n)}"',
+          '',
+          'def fmt_nested(n):',
+          '    return f"{n:#{width(n)}x} {fmt_tail(n)}"',
+          '',
+          'def fmt_comment(n):',
+          '    return f"{',
+          '        n # fake_comment_in_fstring()',
+          '        + real_expr(n)',
+          '    }"'
+        ].join('\n'),
+        'utf8'
+      );
+
+      const db = openStackDatabase({ dbPath: ':memory:' });
+      try {
+        const git = createGitEngine({ db, workspaceRoot: dir });
+        const idx = git.indexRepo({ repoPath: dir, repoName: 'r03-git' });
+        assert.equal(idx.ok, true);
+
+        // R03-2: masked string-returning arrows must not absorb subsequent declarations
+        const labelSyms = git.searchSymbols({ repo: 'r03-git', query: 'label' }).data.symbols;
+        const labelSym = labelSyms.find((s) => s.symbol_name === 'label');
+        assert.ok(labelSym);
+        assert.equal(labelSym.end_line, 1, 'label must end on line 1');
+        assert.deepEqual(git.dependencyGraph({ repo: 'r03-git', symbol: 'label' }).data.outbound, []);
+        assert.deepEqual(
+          git.dependencyGraph({ repo: 'r03-git', symbol: 'run' }).data.outbound.map((e) => e.to_symbol),
+          ['execute']
+        );
+
+        const tagSym = git.searchSymbols({ repo: 'r03-git', query: 'tag' }).data.symbols.find((s) => s.symbol_name === 'tag');
+        assert.ok(tagSym);
+        assert.equal(tagSym.end_line, 3, 'tag must end on line 3 before block arrow');
+        assert.deepEqual(
+          git.dependencyGraph({ repo: 'r03-git', symbol: 'runBlock' }).data.outbound.map((e) => e.to_symbol),
+          ['execBlock']
+        );
+
+        const reSym = git.searchSymbols({ repo: 'r03-git', query: 're' }).data.symbols.find((s) => s.symbol_name === 're');
+        assert.ok(reSym);
+        assert.equal(reSym.end_line, 5, 'regex-returning arrow must not treat closing / as division continuation');
+        assert.deepEqual(git.dependencyGraph({ repo: 'r03-git', symbol: 're' }).data.outbound, []);
+
+        // R03-3: multiline concise arrow expressions preserve calls
+        const fmtOut = git.dependencyGraph({ repo: 'r03-git', symbol: 'format' }).data.outbound.map((e) => e.to_symbol).sort();
+        assert.deepEqual(fmtOut, ['fallback', 'render']);
+        assert.deepEqual(
+          git.dependencyGraph({ repo: 'r03-git', symbol: 'tail' }).data.outbound.map((e) => e.to_symbol),
+          ['afterFormat']
+        );
+
+        // R03-4: class static factory method `from` extracted with its calls
+        const fileSyms = git.fileSymbols({ repo: 'r03-git', file_path: 'arrows.js' }).data.symbols.map((s) => s.symbol_name);
+        assert.ok(fileSyms.includes('User.from'), 'User.from must be extracted');
+        assert.ok(fileSyms.includes('User.delete'), 'User.delete must be extracted');
+        assert.deepEqual(
+          git.dependencyGraph({ repo: 'r03-git', symbol: 'User.from' }).data.outbound.map((e) => e.to_symbol),
+          ['decode']
+        );
+        assert.deepEqual(
+          git.dependencyGraph({ repo: 'r03-git', symbol: 'User.delete' }).data.outbound.map((e) => e.to_symbol),
+          ['remove']
+        );
+
+        // R03-5: Python f-string format spec `#` must not suppress subsequent expressions
+        assert.deepEqual(
+          git.dependencyGraph({ repo: 'r03-git', symbol: 'fmt_hex' }).data.outbound.map((e) => e.to_symbol),
+          ['label']
+        );
+        const nestedOut = git.dependencyGraph({ repo: 'r03-git', symbol: 'fmt_nested' }).data.outbound.map((e) => e.to_symbol).sort();
+        assert.deepEqual(nestedOut, ['fmt_tail', 'width']);
+        const commentOut = git.dependencyGraph({ repo: 'r03-git', symbol: 'fmt_comment' }).data.outbound.map((e) => e.to_symbol);
+        assert.deepEqual(commentOut, ['real_expr']);
+      } finally {
+        db.close();
+      }
+    });
+
+    // R03-6: Java owner-qualified calls bypass JS stopwords
+    const javaParsed = parseJavaSymbols([
+      'public class Ledger {',
+      '  public static Ledger from(String raw) { return new Ledger(); }',
+      '  public static void delete(String id) {}',
+      '  public void rebuild(String raw, String id) {',
+      '    Ledger.delete(id);',
+      '    Ledger.from(raw);',
+      '    delete(id);',
+      '  }',
+      '}'
+    ].join('\n'));
+    assert.ok(
+      javaParsed.edges.some((e) => e.from_symbol === 'Ledger.rebuild' && e.to_symbol === 'Ledger.delete'),
+      'Ledger.delete() call must resolve despite JS stopword'
+    );
+    assert.ok(
+      javaParsed.edges.some((e) => e.from_symbol === 'Ledger.rebuild' && e.to_symbol === 'Ledger.from'),
+      'Ledger.from() call must resolve despite JS stopword'
+    );
+  });
+
+  test('R03-7 [P1]: git-alignment-engine preserves real directory names on --no-prefix deletions and additions', () => {
+    const noPrefixDel = [
+      'diff --git a/mod.js a/mod.js',
+      'deleted file mode 100644',
+      '--- a/mod.js',
+      '+++ /dev/null',
+      '@@ -1,1 +0,0 @@',
+      '-export const a = 1;'
+    ].join('\n');
+    const parsedNoPrefix = parseUnifiedDiffFiles(noPrefixDel);
+    assert.equal(parsedNoPrefix.length, 1);
+    assert.equal(parsedNoPrefix[0].oldPath, 'a/mod.js');
+    assert.equal(parsedNoPrefix[0].newPath, null);
+    assert.equal(parsedNoPrefix[0].filePath, 'a/mod.js');
+
+    const prefixedDel = [
+      'diff --git a/mod.js b/mod.js',
+      'deleted file mode 100644',
+      '--- a/mod.js',
+      '+++ /dev/null',
+      '@@ -1,1 +0,0 @@',
+      '-export const a = 1;'
+    ].join('\n');
+    const parsedPrefixed = parseUnifiedDiffFiles(prefixedDel);
+    assert.equal(parsedPrefixed.length, 1);
+    assert.equal(parsedPrefixed[0].oldPath, 'mod.js');
+    assert.equal(parsedPrefixed[0].newPath, null);
+    assert.equal(parsedPrefixed[0].filePath, 'mod.js');
+
+    const noPrefixAddB = [
+      'diff --git b/new.js b/new.js',
+      'new file mode 100644',
+      '--- /dev/null',
+      '+++ b/new.js',
+      '@@ -0,0 +1,1 @@',
+      '+export const b = 2;'
+    ].join('\n');
+    const parsedAddB = parseUnifiedDiffFiles(noPrefixAddB);
+    assert.equal(parsedAddB.length, 1);
+    assert.equal(parsedAddB[0].newPath, 'b/new.js');
+    assert.equal(parsedAddB[0].filePath, 'b/new.js');
+  });
+
+  test('R03-8 [P1]: context-engine masks JS/TS regex literals containing quotes during relocation checks', () => {
+    withTempWorkspace('lens2-r03-ctx-', ({ dir }) => {
+      const fakeRelocFile = path.join(dir, 'regex-trap.js');
+      fs.writeFileSync(
+        fakeRelocFile,
+        [
+          "const esc1 = s => s.replace(/'/g, '&#39;');",
+          'const esc2 = s => s.replace(/\'/g, "&#39;");',
+          "const apostrophe = /'/g;",
+          "const info = 'example: function myMovedFn() {}';",
+          "const charClass = /[/']/g;",
+          "const retRe = () => { return /'/g; };",
+          "const fakeAfterRet = 'function otherFakeFn() {}';"
+        ].join('\n'),
+        'utf8'
+      );
+
+      const db = openStackDatabase({ dbPath: ':memory:' });
+      try {
+        db.prepare(`
+          INSERT INTO git_symbols (repo_name, file_path, symbol_name, symbol_type, signature, start_line, end_line, symbol_hash, snippet)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          'demo',
+          'regex-trap.js',
+          'myMovedFn',
+          'function',
+          'function myMovedFn()',
+          4,
+          4,
+          'hash-fake-1',
+          "const info = 'example: function myMovedFn() {}';"
+        );
+        db.prepare(`
+          INSERT INTO git_symbols (repo_name, file_path, symbol_name, symbol_type, signature, start_line, end_line, symbol_hash, snippet)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          'demo',
+          'regex-trap.js',
+          'otherFakeFn',
+          'function',
+          'function otherFakeFn()',
+          7,
+          7,
+          'hash-fake-2',
+          "const fakeAfterRet = 'function otherFakeFn() {}';"
+        );
+
+        const drift1 = evaluateSpanDrift(
+          {
+            provenance_file: 'deleted-origin.js',
+            provenance_locator: 'L1',
+            quoted_sentence: 'function myMovedFn(reformattedArg) {}',
+            anchor_hash: null
+          },
+          dir,
+          db
+        );
+        assert.equal(drift1.status, 'STALE_DRIFT', 'String after regex-with-quote must not trigger false relocation');
+        assert.equal(drift1.moved_candidate, undefined, `Must not relocate to regex-trap.js string literal: ${JSON.stringify(drift1)}`);
+
+        const drift2 = evaluateSpanDrift(
+          {
+            provenance_file: 'deleted-origin-2.js',
+            provenance_locator: 'L1',
+            quoted_sentence: 'function otherFakeFn(reformattedArg) {}',
+            anchor_hash: null
+          },
+          dir,
+          db
+        );
+        assert.equal(drift2.status, 'STALE_DRIFT', 'String after return /regex-with-quote/ must not trigger false relocation');
+        assert.equal(drift2.moved_candidate, undefined, `Must not relocate to regex-trap.js string literal: ${JSON.stringify(drift2)}`);
+      } finally {
+        db.close();
+      }
+    });
+  });
+
+  test('R03-9 [P1]: context-epistemic strips copula words so metric contexts stay intact in both orders', () => {
+    const a = { id: 1, status: 'active', content: 'API database connection timeout is 30s' };
+    const b = {
+      id: 2,
+      status: 'active',
+      content: 'API database connection timeout is 30s and periodic cache refresh interval is 120s'
+    };
+    const c = { id: 3, status: 'active', content: 'API database connection timeout is 60s' };
+
+    const ab = detectStackConflicts([a, b], ['api', 'database', 'connection', 'timeout']);
+    const ba = detectStackConflicts([b, a], ['api', 'database', 'connection', 'timeout']);
+    assert.equal(ab.length, 0, 'Timeout 30s vs timeout 30s + interval 120s must produce 0 conflicts (A,B)');
+    assert.equal(ba.length, 0, 'Timeout 30s vs timeout 30s + interval 120s must produce 0 conflicts (B,A)');
+
+    const ac = detectStackConflicts([a, c], ['api', 'database', 'connection', 'timeout']);
+    assert.equal(ac.length, 1, 'Conflicting timeout 30s vs 60s must still be detected');
+    assert.equal(ac[0].conflict_type, 'value_contradiction');
+  });
+
+  test('R03-10 [P1]: frontend-engine preserves Unicode symbol chars inside CSS custom property names', () => {
+    const fe = createFrontendEngine();
+    const res = fe.cssToTailwind({
+      css: '.box { width: var(--Temp°CMax); height: var(--Icon★Active, FallbackMax); border-radius: ToString; }'
+    });
+    assert.equal(res.ok, true);
+    const out = JSON.stringify(res.data);
+    assert.ok(out.includes('--Temp°CMax'), `Expected --Temp°CMax case preservation in: ${out}`);
+    assert.ok(out.includes('--Icon★Active'), `Expected --Icon★Active case preservation in: ${out}`);
+    assert.ok(out.includes('fallbackmax'), `Expected ASCII fallback FallbackMax to lowercase to fallbackmax in: ${out}`);
+    assert.ok(out.includes('rounded-[tostring]'), `Expected CB-09 rounded-[tostring] in: ${out}`);
+  });
 });

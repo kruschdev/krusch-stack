@@ -332,6 +332,7 @@ export function parseUnifiedDiffFiles(diffText, options = {}) {
     newPath,
     status: 'modified',
     isDiffGit: false,
+    hasDiffGitPrefixes: false,
     hasFileHeaders: false,
     isRename: false,
     isCopy: false,
@@ -347,10 +348,14 @@ export function parseUnifiedDiffFiles(diffText, options = {}) {
     if (line.startsWith('diff --git ')) {
       finalizeCurrent();
       const pair = splitDiffGitHeaderPair(line.slice(11));
-      const oldP = pair ? normalizeRepoRelativePath(pair[0], { stripDiffPrefix: true }) : null;
-      const newP = pair ? normalizeRepoRelativePath(pair[1], { stripDiffPrefix: true }) : null;
+      const oldUnquoted = pair ? unquoteGitPath(pair[0]) : '';
+      const newUnquoted = pair ? unquoteGitPath(pair[1]) : '';
+      const hasDiffGitPrefixes = Boolean(pair && /^a\//.test(oldUnquoted) && /^b\//.test(newUnquoted));
+      const oldP = pair ? normalizeRepoRelativePath(pair[0], { stripDiffPrefix: hasDiffGitPrefixes }) : null;
+      const newP = pair ? normalizeRepoRelativePath(pair[1], { stripDiffPrefix: hasDiffGitPrefixes }) : null;
       current = createBlankEntry(oldP, newP);
       current.isDiffGit = true;
+      current.hasDiffGitPrefixes = hasDiffGitPrefixes;
       continue;
     }
 
@@ -431,7 +436,7 @@ export function parseUnifiedDiffFiles(diffText, options = {}) {
       const newHasB = /^b\//.test(unquotedNew);
       const shouldStripPrefix =
         (oldHasA && newHasB) ||
-        (Boolean(current.isDiffGit) && ((oldIsNull && newHasB) || (newIsNull && oldHasA)));
+        (Boolean(current.hasDiffGitPrefixes) && ((oldIsNull && newHasB) || (newIsNull && oldHasA)));
 
       if (oldIsNull) {
         current.oldPath = null;

@@ -5,6 +5,7 @@
  * stores workspace documents in SQLite (workspace_files), and mirrors under .krusch-stack/workspace/.
  */
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { okEnvelope } from '../db/sqlite.js';
@@ -174,7 +175,7 @@ export function createWorkspaceEngine({ db, workspaceRoot = process.cwd() } = {}
     );
 
     const dir = path.dirname(verifiedDiskPath);
-    const tmpPath = path.join(dir, `.${path.basename(verifiedDiskPath)}.${process.pid}.${Date.now()}.tmp`);
+    const tmpPath = path.join(dir, `.krusch-ws-${crypto.randomBytes(8).toString('hex')}.tmp`);
     let hadPreviousFile = false;
     let previousContent = null;
     try {
@@ -212,20 +213,35 @@ export function createWorkspaceEngine({ db, workspaceRoot = process.cwd() } = {}
       if (hadPreviousFile && previousContent !== null) {
         const rollbackTmp = path.join(
           dir,
-          `.${path.basename(verifiedDiskPath)}.${process.pid}.${Date.now()}.rollback.tmp`
+          `.krusch-ws-${crypto.randomBytes(8).toString('hex')}.tmp`
         );
         try {
           fs.writeFileSync(rollbackTmp, previousContent);
           fs.renameSync(rollbackTmp, verifiedDiskPath);
-        } catch {
+        } catch (rollbackErr) {
           try {
             if (fs.existsSync(rollbackTmp)) fs.unlinkSync(rollbackTmp);
           } catch {}
+          const wrapped = new Error(
+            `${err?.message || String(err)} (workspace mirror rollback failed: ${rollbackErr?.message || String(rollbackErr)})`
+          );
+          wrapped.cause = err;
+          wrapped.rollbackError = rollbackErr;
+          throw wrapped;
         }
       } else {
         try {
           if (fs.existsSync(verifiedDiskPath)) fs.unlinkSync(verifiedDiskPath);
-        } catch {}
+        } catch (rollbackErr) {
+          if (rollbackErr?.code !== 'ENOENT') {
+            const wrapped = new Error(
+              `${err?.message || String(err)} (workspace mirror cleanup failed: ${rollbackErr?.message || String(rollbackErr)})`
+            );
+            wrapped.cause = err;
+            wrapped.rollbackError = rollbackErr;
+            throw wrapped;
+          }
+        }
       }
       throw err;
     }

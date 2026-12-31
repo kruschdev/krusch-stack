@@ -439,7 +439,6 @@ const CLASS_NON_METHOD_KEYWORDS = new Set([
   'super',
   'import',
   'export',
-  'from',
   'void',
   'throw',
   'case',
@@ -496,10 +495,28 @@ function maskPythonPreservingNewlines(source) {
         out[i] = ' ';
         i += 1;
       }
-      let fBraceDepth = 0;
+      const fStack = [];
       while (i < len) {
-        if (isFString && fBraceDepth > 0) {
+        if (isFString && fStack.length > 0) {
+          const frame = fStack[fStack.length - 1];
           const cur = input[i];
+          if (frame.inFormatSpec) {
+            if (cur === '{') {
+              fStack.push({ isField: true, inFormatSpec: false, paren: 0, bracket: 0 });
+              out[i] = ' ';
+              i += 1;
+              continue;
+            }
+            if (cur === '}') {
+              fStack.pop();
+              out[i] = ' ';
+              i += 1;
+              continue;
+            }
+            out[i] = cur === '\n' || cur === '\r' ? cur : ' ';
+            i += 1;
+            continue;
+          }
           if (cur === '#') {
             while (i < len && input[i] !== '\n' && input[i] !== '\r') {
               out[i] = ' ';
@@ -534,15 +551,51 @@ function maskPythonPreservingNewlines(source) {
             }
             continue;
           }
+          if (cur === '(') {
+            frame.paren += 1;
+            out[i] = cur;
+            i += 1;
+            continue;
+          }
+          if (cur === ')') {
+            frame.paren = Math.max(0, frame.paren - 1);
+            out[i] = cur;
+            i += 1;
+            continue;
+          }
+          if (cur === '[') {
+            frame.bracket += 1;
+            out[i] = cur;
+            i += 1;
+            continue;
+          }
+          if (cur === ']') {
+            frame.bracket = Math.max(0, frame.bracket - 1);
+            out[i] = cur;
+            i += 1;
+            continue;
+          }
+          if (
+            cur === ':' &&
+            frame.isField &&
+            frame.paren === 0 &&
+            frame.bracket === 0 &&
+            input[i + 1] !== '='
+          ) {
+            frame.inFormatSpec = true;
+            out[i] = ' ';
+            i += 1;
+            continue;
+          }
           if (cur === '{') {
-            fBraceDepth += 1;
+            fStack.push({ isField: false, inFormatSpec: false, paren: 0, bracket: 0 });
             out[i] = '{';
             i += 1;
             continue;
           }
           if (cur === '}') {
-            fBraceDepth -= 1;
-            out[i] = fBraceDepth === 0 ? ' ' : '}';
+            fStack.pop();
+            out[i] = fStack.length === 0 ? ' ' : '}';
             i += 1;
             continue;
           }
@@ -565,7 +618,7 @@ function maskPythonPreservingNewlines(source) {
             continue;
           }
           if (input[i] === '{') {
-            fBraceDepth = 1;
+            fStack.push({ isField: true, inFormatSpec: false, paren: 0, bracket: 0 });
             out[i] = ' ';
             i += 1;
             continue;
@@ -681,12 +734,80 @@ function scanJsTsAfterParams(masked, startIndex, { stopAtArrow = false, maxScan 
 }
 
 /**
- * Find the end index (exclusive) of a concise arrow expression body inside masked JS/TS source.
+ * Advance past genuine whitespace and JS/TS comments after `=>` without skipping
+ * masked string, template, or regex literal placeholders.
+ * @param {string} source
  * @param {string} masked
  * @param {number} startIndex
  * @returns {number}
  */
-function findConciseExpressionEnd(masked, startIndex) {
+function skipArrowTrivia(source, masked, startIndex) {
+  let i = startIndex;
+  const len = Math.min(source.length, masked.length);
+  while (i < len) {
+    if (/\s/.test(source[i])) {
+      i += 1;
+      continue;
+    }
+    if (source[i] === '/' && source[i + 1] === '/') {
+      while (i < len && source[i] !== '\n' && source[i] !== '\r') i += 1;
+      continue;
+    }
+    if (source[i] === '/' && source[i + 1] === '*') {
+      i += 2;
+      while (i < len && !(source[i] === '*' && source[i + 1] === '/')) i += 1;
+      i = Math.min(len, i + 2);
+      continue;
+    }
+    break;
+  }
+  return i;
+}
+
+/**
+ * Determine whether the line ending at `lineEndIdx` finishes with a syntactically incomplete
+ * expression token (ignoring trailing whitespace and comments, and not counting masked literals).
+ * @param {string} commentsOnly
+ * @param {string} masked
+ * @param {number} lineEndIdx
+ * @returns {boolean}
+ */
+function isIncompleteExpressionLineEnd(commentsOnly, masked, lineEndIdx) {
+  let idx = lineEndIdx - 1;
+  while (idx >= 0 && (commentsOnly[idx] === ' ' || commentsOnly[idx] === '\t')) {
+    idx -= 1;
+  }
+  if (idx < 0 || commentsOnly[idx] === '\n' || commentsOnly[idx] === '\r') {
+    return false;
+  }
+  const ch = commentsOnly[idx];
+  const prev = idx > 0 ? commentsOnly[idx - 1] : '';
+  if (masked[idx] !== ch) {
+    return false;
+  }
+  if (ch === '(' || ch === '[' || ch === '?' || ch === ':' || ch === ',' || ch === '=' || ch === '>') {
+    return true;
+  }
+  if (ch === '.') {
+    return prev !== '.';
+  }
+  if (ch === '+') {
+    return prev !== '+';
+  }
+  if (ch === '-') {
+    return prev !== '-';
+  }
+  return '*/%&|^!<'.includes(ch);
+}
+
+/**
+ * Find the end index (exclusive) of a concise arrow expression body inside masked JS/TS source.
+ * @param {string} masked
+ * @param {number} startIndex
+ * @param {string} [commentsOnly]
+ * @returns {number}
+ */
+function findConciseExpressionEnd(masked, startIndex, commentsOnly = '') {
   let paren = 0;
   let bracket = 0;
   let curly = 0;
@@ -706,7 +827,14 @@ function findConciseExpressionEnd(masked, startIndex) {
       if (curly === 0) break;
       curly -= 1;
     } else if (paren === 0 && bracket === 0 && curly === 0) {
-      if (ch === ';' || ch === '\n' || ch === '\r') {
+      if (ch === ';') {
+        break;
+      }
+      if (ch === '\n' || ch === '\r') {
+        if (commentsOnly && isIncompleteExpressionLineEnd(commentsOnly, masked, i)) {
+          i += ch === '\r' && masked[i + 1] === '\n' ? 2 : 1;
+          continue;
+        }
         break;
       }
     }
@@ -740,6 +868,7 @@ function extractCalledSymbols(maskedBody, selfSymbolName) {
  * @returns {{ symbols: Array<object>, edges: Array<object> }}
  */
 function parseJsTsSymbols(source) {
+  const commentsOnly = maskCodePreservingNewlines(source, { maskStrings: false });
   const masked = maskCodePreservingNewlines(source);
   const lineOffsets = buildLineOffsets(source);
   const lines = source.split(/\r?\n/);
@@ -789,9 +918,8 @@ function parseJsTsSymbols(source) {
   }
 
   function recordConciseArrow(symbolName, declStartIndex, arrowIndex) {
-    let exprStart = arrowIndex + 2;
-    while (exprStart < masked.length && /\s/.test(masked[exprStart])) exprStart += 1;
-    const exprEnd = findConciseExpressionEnd(masked, exprStart);
+    const exprStart = skipArrowTrivia(source, masked, arrowIndex + 2);
+    const exprEnd = findConciseExpressionEnd(masked, exprStart, commentsOnly);
     const startLine = offsetToLine(lineOffsets, declStartIndex);
     const endLine = offsetToLine(lineOffsets, Math.max(declStartIndex, exprEnd - 1));
     const key = `${symbolName}:${startLine}`;
@@ -914,8 +1042,7 @@ function parseJsTsSymbols(source) {
     if (singleParam) {
       const arrowIdx = masked.indexOf('=>', match.index + match[0].length - 2);
       if (arrowIdx < 0) continue;
-      let afterArrow = arrowIdx + 2;
-      while (afterArrow < masked.length && /\s/.test(masked[afterArrow])) afterArrow += 1;
+      const afterArrow = skipArrowTrivia(source, masked, arrowIdx + 2);
       if (masked[afterArrow] === '{') {
         recordSymbol(symbolName, 'function', match.index, afterArrow);
       } else {
@@ -932,8 +1059,7 @@ function parseJsTsSymbols(source) {
     if (scanRes.openBraceIndex >= 0) {
       recordSymbol(symbolName, 'function', match.index, scanRes.openBraceIndex);
     } else if (scanRes.arrowIndex >= 0) {
-      let afterArrow = scanRes.arrowIndex + 2;
-      while (afterArrow < masked.length && /\s/.test(masked[afterArrow])) afterArrow += 1;
+      const afterArrow = skipArrowTrivia(source, masked, scanRes.arrowIndex + 2);
       if (masked[afterArrow] === '{') {
         recordSymbol(symbolName, 'function', match.index, afterArrow);
       } else {
@@ -1231,7 +1357,7 @@ export function parseJavaSymbols(source) {
     for (const cMatch of maskedBody.matchAll(callRegex)) {
       const qualifier = cMatch[1] || '';
       const callee = cMatch[2];
-      if (!callee || CALL_STOPWORDS.has(callee)) continue;
+      if (!callee) continue;
       const beforeQual = cMatch.index > 0 ? maskedBody[cMatch.index - 1] : '';
       const isSelfCall =
         callee === methodName &&
@@ -1241,13 +1367,18 @@ export function parseJavaSymbols(source) {
       if (isSelfCall) continue;
 
       let resolvedCallee = callee;
+      let isDeclaredOwnerCall = false;
       if (qualifier === 'this' && beforeQual !== '.' && owner && sameClassMethods && sameClassMethods.has(callee)) {
         resolvedCallee = `${owner.name}.${callee}`;
+        isDeclaredOwnerCall = true;
       } else if (qualifier && beforeQual !== '.' && declaredMethodsByOwner.get(qualifier)?.has(callee)) {
         resolvedCallee = `${qualifier}.${callee}`;
+        isDeclaredOwnerCall = true;
       } else if (!qualifier && beforeQual !== '.' && owner && sameClassMethods && sameClassMethods.has(callee)) {
         resolvedCallee = `${owner.name}.${callee}`;
+        isDeclaredOwnerCall = true;
       }
+      if (!isDeclaredOwnerCall && CALL_STOPWORDS.has(callee)) continue;
       addEdge(qualifiedName, resolvedCallee, 'calls');
       if (owner) {
         addEdge(owner.name, resolvedCallee, 'calls');
