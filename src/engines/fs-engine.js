@@ -93,7 +93,7 @@ export function isSensitiveEnvFile(filePath) {
   if (SAFE_ENV_SUFFIXES.some((suffix) => base.endsWith(suffix))) {
     return false;
   }
-  return base === '.env' || base.startsWith('.env.');
+  return base === '.env' || base.startsWith('.env.') || base.endsWith('.env');
 }
 
 /**
@@ -329,7 +329,9 @@ function globToRegExp(pattern) {
     return /^.*$/i;
   }
 
-  // Tokenize for deterministic O(M * L) unanchored case-insensitive DP glob evaluation (zero ReDoS).
+  const hasWildcard = trimmed.includes('*') || trimmed.includes('?');
+
+  // Tokenize for deterministic O(M * L) case-insensitive DP glob evaluation (zero ReDoS).
   const tokens = [];
   for (let i = 0; i < trimmed.length; i += 1) {
     const ch = trimmed[i];
@@ -349,11 +351,15 @@ function globToRegExp(pattern) {
     }
   }
 
-  const linearSubstringTest = (rawCandidate) => {
+  const linearGlobTest = (rawCandidate) => {
     const candidate = String(rawCandidate || '').slice(0, 1024).toLowerCase();
     const len = candidate.length;
     let dp = new Uint8Array(len + 1);
-    dp.fill(1); // unanchored substring match may start at any position
+    if (hasWildcard) {
+      dp[0] = 1; // anchored match for glob patterns containing * or ?
+    } else {
+      dp.fill(1); // unanchored substring match for wildcard-free patterns
+    }
 
     for (let t = 0; t < tokens.length; t += 1) {
       const tok = tokens[t];
@@ -381,6 +387,9 @@ function globToRegExp(pattern) {
       dp = next;
     }
 
+    if (hasWildcard) {
+      return dp[len] === 1;
+    }
     for (let j = 0; j <= len; j += 1) {
       if (dp[j]) return true;
     }
@@ -389,7 +398,7 @@ function globToRegExp(pattern) {
 
   const safeRe = new RegExp('^$', 'i');
   Object.defineProperty(safeRe, 'test', {
-    value: linearSubstringTest,
+    value: linearGlobTest,
     writable: false,
     configurable: true
   });
@@ -441,18 +450,31 @@ function splitIntoStructuralPages(content, filePath) {
     currentLines = [];
   }
 
+  let inFence = null;
   for (let i = 0; i < lines.length; i += 1) {
     const lineNum = i + 1;
     const line = lines[i];
 
     if (isMarkdown) {
-      const headingMatch = line.match(/^(#{1,2})\s+(.+?)\s*$/);
-      if (headingMatch) {
-        if (currentLines.length > 0) {
-          flushChunk(lineNum - 1);
-          currentStartLine = lineNum;
+      const fenceMatch = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+      if (fenceMatch) {
+        const fenceChar = fenceMatch[1][0];
+        const fenceLen = fenceMatch[1].length;
+        const rest = fenceMatch[2] || '';
+        if (!inFence) {
+          inFence = { char: fenceChar, len: fenceLen };
+        } else if (fenceChar === inFence.char && fenceLen >= inFence.len && rest.trim() === '') {
+          inFence = null;
         }
-        currentTitle = headingMatch[2].trim();
+      } else if (!inFence) {
+        const headingMatch = line.match(/^(#{1,2})\s+(.+?)\s*$/);
+        if (headingMatch) {
+          if (currentLines.length > 0) {
+            flushChunk(lineNum - 1);
+            currentStartLine = lineNum;
+          }
+          currentTitle = headingMatch[2].trim();
+        }
       }
     }
 
@@ -604,6 +626,14 @@ export function createFsEngine({ db, workspaceRoot = process.cwd() }) {
 
   const pruneTrailingPagesStmt = db.prepare(`
     DELETE FROM fs_pages WHERE file_path = ? AND page_number > ?
+  `);
+
+  const deletePagesByFileStmt = db.prepare(`
+    DELETE FROM fs_pages WHERE file_path = ?
+  `);
+
+  const selectDistinctPageFilesStmt = db.prepare(`
+    SELECT DISTINCT file_path FROM fs_pages
   `);
 
   const selectSinglePageStmt = db.prepare(`
@@ -779,10 +809,13 @@ export function createFsEngine({ db, workspaceRoot = process.cwd() }) {
           continue;
         }
 
-        const matchesPattern =
-          regex.test(entry.name) ||
-          regex.test(relPath) ||
-          relPath.toLowerCase().includes(String(pattern || '').replace(/\*/g, '').toLowerCase());
+        const patternStr = String(pattern || '').trim();
+        const hasWildcard = patternStr.includes('*') || patternStr.includes('?');
+        const matchesPattern = hasWildcard
+          ? regex.test(entry.name) || regex.test(relPath)
+          : regex.test(entry.name) ||
+            regex.test(relPath) ||
+            relPath.toLowerCase().includes(patternStr.toLowerCase());
 
         if (!matchesPattern) continue;
 
@@ -1050,15 +1083,113 @@ export function createFsEngine({ db, workspaceRoot = process.cwd() }) {
     const targetPaths = Array.isArray(paths) && paths.length > 0 ? paths : [root];
     let filesSynced = 0;
     let pagesSynced = 0;
+    let pagesRemoved = 0;
 
-    function syncTarget(entryPath) {
+    let realRoot = root;
+    try {
+      realRoot = fs.realpathSync(root);
+    } catch {
+      realRoot = root;
+    }
+    const isContainedInRoot = (realCandidate) =>
+      realCandidate === realRoot || realCandidate.startsWith(realRoot + path.sep);
+
+    const visitedRealDirs = new Set();
+    const scannedDirScopes = [];
+    const seenKeyPaths = new Set();
+    const explicitMissingKeyPaths = new Set();
+
+    function syncTarget(entryPath, isExplicitTop = false) {
       const absTarget = path.isAbsolute(entryPath)
         ? path.resolve(entryPath)
         : path.resolve(root, entryPath);
-      if (!fs.existsSync(absTarget)) return;
+      const { keyPath } = resolveTargetFile(absTarget);
 
-      const stat = fs.statSync(absTarget);
-      if (stat.isFile()) {
+      let lstat;
+      try {
+        lstat = fs.lstatSync(absTarget);
+      } catch {
+        if (isExplicitTop) {
+          explicitMissingKeyPaths.add(keyPath);
+        }
+        return;
+      }
+
+      if (lstat.isSymbolicLink()) {
+        let realLinkTarget;
+        try {
+          realLinkTarget = fs.realpathSync(absTarget);
+        } catch {
+          return;
+        }
+        if (!isContainedInRoot(realLinkTarget)) {
+          return;
+        }
+        let targetStat;
+        try {
+          targetStat = fs.statSync(realLinkTarget);
+        } catch {
+          return;
+        }
+        if (targetStat.isDirectory()) {
+          if (visitedRealDirs.has(realLinkTarget)) return;
+          visitedRealDirs.add(realLinkTarget);
+          let entries;
+          try {
+            entries = fs.readdirSync(absTarget, { withFileTypes: true });
+          } catch {
+            return;
+          }
+          const relScope = path.relative(root, absTarget).replace(/\\/g, '/');
+          if (!relScope.startsWith('..')) {
+            scannedDirScopes.push(relScope);
+          }
+          for (const entry of entries) {
+            if (IGNORED_DIRS.has(entry.name)) continue;
+            if (entry.isSymbolicLink()) {
+              const childAbs = path.join(absTarget, entry.name);
+              try {
+                const childReal = fs.realpathSync(childAbs);
+                if (!isContainedInRoot(childReal)) continue;
+              } catch {
+                continue;
+              }
+            }
+            syncTarget(path.join(absTarget, entry.name), false);
+          }
+          return;
+        }
+        if (targetStat.isFile()) {
+          const ext = path.extname(realLinkTarget).toLowerCase();
+          const base = path.basename(realLinkTarget).toLowerCase();
+          if (
+            TEXT_EXTENSIONS.has(ext) ||
+            base === 'dockerfile' ||
+            isSensitiveEnvFile(realLinkTarget) ||
+            isSensitiveEnvFile(absTarget)
+          ) {
+            const res = indexFilePages(absTarget);
+            if (res.ok) {
+              seenKeyPaths.add(res.keyPath);
+              filesSynced += 1;
+              pagesSynced += res.pages.length;
+            }
+          }
+        }
+        return;
+      }
+
+      let realTarget;
+      try {
+        realTarget = fs.realpathSync(absTarget);
+      } catch {
+        return;
+      }
+      if (!isContainedInRoot(realTarget)) {
+        return;
+      }
+
+      if (lstat.isFile()) {
         const ext = path.extname(absTarget).toLowerCase();
         const base = path.basename(absTarget).toLowerCase();
         if (
@@ -1069,6 +1200,7 @@ export function createFsEngine({ db, workspaceRoot = process.cwd() }) {
         ) {
           const res = indexFilePages(absTarget);
           if (res.ok) {
+            seenKeyPaths.add(res.keyPath);
             filesSynced += 1;
             pagesSynced += res.pages.length;
           }
@@ -1076,30 +1208,68 @@ export function createFsEngine({ db, workspaceRoot = process.cwd() }) {
         return;
       }
 
-      if (stat.isDirectory()) {
+      if (lstat.isDirectory()) {
+        if (visitedRealDirs.has(realTarget)) return;
+        visitedRealDirs.add(realTarget);
         let entries;
         try {
           entries = fs.readdirSync(absTarget, { withFileTypes: true });
         } catch {
           return;
         }
+        const relScope = path.relative(root, absTarget).replace(/\\/g, '/');
+        if (!relScope.startsWith('..')) {
+          scannedDirScopes.push(relScope);
+        }
         for (const entry of entries) {
           if (IGNORED_DIRS.has(entry.name)) continue;
-          syncTarget(path.join(absTarget, entry.name));
+          syncTarget(path.join(absTarget, entry.name), false);
         }
       }
     }
 
     for (const p of targetPaths) {
-      syncTarget(p);
+      syncTarget(p, true);
+    }
+
+    // Reconcile deleted files within successfully scanned directory scopes and explicit targets.
+    // Anchored notes in fs_page_memories are intentionally preserved for history/auditability.
+    if (scannedDirScopes.length > 0 || explicitMissingKeyPaths.size > 0) {
+      const existingFiles = selectDistinctPageFilesStmt.all();
+      for (const row of existingFiles) {
+        const fp = String(row.file_path || '');
+        if (!fp || seenKeyPaths.has(fp)) continue;
+        const inMissingExplicit = explicitMissingKeyPaths.has(fp);
+        const inScannedDir = scannedDirScopes.some((scope) => {
+          if (scope === '') {
+            return !path.isAbsolute(fp) && !fp.startsWith('..');
+          }
+          return fp === scope || fp.startsWith(`${scope}/`);
+        });
+        if (!inMissingExplicit && !inScannedDir) continue;
+        const { absPath } = resolveTargetFile(fp);
+        let stillValid = false;
+        try {
+          const st = fs.lstatSync(absPath);
+          const realAbs = fs.realpathSync(absPath);
+          stillValid = st.isFile() || (st.isSymbolicLink() && isContainedInRoot(realAbs) && fs.statSync(realAbs).isFile());
+        } catch {
+          stillValid = false;
+        }
+        if (!stillValid) {
+          const info = deletePagesByFileStmt.run(fp);
+          pagesRemoved += Number(info?.changes || 0);
+        }
+      }
     }
 
     return okEnvelope(
       'krusch_fs_sync',
-      `Synced ${filesSynced} file(s) (${pagesSynced} page(s)) into fs_pages.`,
+      `Synced ${filesSynced} file(s) (${pagesSynced} page(s)) into fs_pages${pagesRemoved > 0 ? `, pruned ${pagesRemoved} stale page(s)` : ''}.`,
       {
         files_synced: filesSynced,
         pages_synced: pagesSynced,
+        pages_removed: pagesRemoved,
         paths: targetPaths.map((p) => String(p))
       },
       true
@@ -1431,7 +1601,6 @@ export function createFsEngine({ db, workspaceRoot = process.cwd() }) {
         let memCost = trimmedMemories.reduce((sum, m) => sum + estimateTokens(m.note || ''), 0);
 
         if (idx === 0 && titleCost + memCost >= remaining) {
-          // Ensure at least 1 hit fits cleanly within tight budgets by trimming memory notes if needed
           const memAllowance = Math.max(0, remaining - titleCost - 4);
           let usedMem = 0;
           const fittedMems = [];
@@ -1453,18 +1622,28 @@ export function createFsEngine({ db, workspaceRoot = process.cwd() }) {
 
         const availSnippetTokens = remaining - (titleCost + memCost);
         if (idx === 0) {
+          if (titleCost + memCost > remaining) {
+            // Minimum title + metadata cost exceeds budget; never exceed limit_tokens silently.
+            break;
+          }
           const maxChars = Math.max(0, availSnippetTokens * 4);
-          const trimmedSnippet = buildPageSnippet(
-            pageText,
-            snippetPriorityTerms,
-            Math.min(DEFAULT_SNIPPET_MAX_CHARS, maxChars)
-          );
+          const trimmedSnippet = maxChars > 0
+            ? buildPageSnippet(
+                pageText,
+                snippetPriorityTerms,
+                Math.min(DEFAULT_SNIPPET_MAX_CHARS, maxChars)
+              )
+            : '';
           const fittedRow = {
             ...publicRow,
             snippet: trimmedSnippet,
             memories: trimmedMemories
           };
-          tokensUsed += estimateSearchHitTokens(fittedRow);
+          const fittedCost = estimateSearchHitTokens(fittedRow);
+          if (fittedCost > remaining) {
+            break;
+          }
+          tokensUsed += fittedCost;
           results.push(fittedRow);
           if (tokensUsed >= budget) break;
         } else if (availSnippetTokens >= 8) {
@@ -1475,7 +1654,11 @@ export function createFsEngine({ db, workspaceRoot = process.cwd() }) {
             snippet: trimmedSnippet,
             memories: trimmedMemories
           };
-          tokensUsed += estimateSearchHitTokens(fittedRow);
+          const fittedCost = estimateSearchHitTokens(fittedRow);
+          if (tokensUsed + fittedCost > budget) {
+            break;
+          }
+          tokensUsed += fittedCost;
           results.push(fittedRow);
           break;
         } else {

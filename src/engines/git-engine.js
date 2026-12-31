@@ -423,6 +423,185 @@ function offsetToLine(lineOffsets, offset) {
 }
 
 /**
+ * Mask Python comments (#...) and single/double/triple-quoted strings while preserving newlines.
+ * @param {string} source
+ * @returns {string}
+ */
+function maskPythonPreservingNewlines(source) {
+  const input = String(source ?? '');
+  const len = input.length;
+  const out = new Array(len);
+  let i = 0;
+
+  while (i < len) {
+    const ch = input[i];
+    if (ch === '#') {
+      while (i < len && input[i] !== '\n' && input[i] !== '\r') {
+        out[i] = ' ';
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      const triple = input[i + 1] === ch && input[i + 2] === ch;
+      const quote = triple ? ch + ch + ch : ch;
+      const qLen = quote.length;
+      for (let k = 0; k < qLen && i < len; k += 1) {
+        out[i] = ' ';
+        i += 1;
+      }
+      while (i < len) {
+        if (input[i] === '\\' && i + 1 < len) {
+          out[i] = ' ';
+          out[i + 1] = input[i + 1] === '\n' || input[i + 1] === '\r' ? input[i + 1] : ' ';
+          i += 2;
+          continue;
+        }
+        if (triple ? input.slice(i, i + 3) === quote : input[i] === ch) {
+          for (let k = 0; k < qLen && i < len; k += 1) {
+            out[i] = ' ';
+            i += 1;
+          }
+          break;
+        }
+        out[i] = input[i] === '\n' || input[i] === '\r' ? input[i] : ' ';
+        i += 1;
+      }
+      continue;
+    }
+    out[i] = ch;
+    i += 1;
+  }
+  return out.join('');
+}
+
+/**
+ * Skip a TypeScript return-type annotation starting right after `:` up to a top-level `{` or `=>`.
+ * Handles balanced `{}`, `()`, `[]`, and `<>` so object return types never truncate function bodies.
+ * @param {string} masked
+ * @param {number} startIndex
+ * @param {{ stopAtArrow?: boolean, maxScan?: number }} [options]
+ * @returns {{ openBraceIndex: number, arrowIndex: number, endTypeIndex: number }}
+ */
+function scanJsTsAfterParams(masked, startIndex, { stopAtArrow = false, maxScan = 1024 } = {}) {
+  const len = masked.length;
+  const limit = Math.min(len, startIndex + maxScan);
+  let i = startIndex;
+  while (i < limit && /\s/.test(masked[i])) i += 1;
+
+  if (masked[i] === ':') {
+    i += 1;
+    let curly = 0;
+    let paren = 0;
+    let bracket = 0;
+    let angle = 0;
+    let prevNonSpace = ':';
+    while (i < limit) {
+      const ch = masked[i];
+      const next = masked[i + 1];
+      if (/\s/.test(ch)) {
+        i += 1;
+        continue;
+      }
+      if (curly === 0 && paren === 0 && bracket === 0 && angle === 0) {
+        if (stopAtArrow && ch === '=' && next === '>') {
+          return { openBraceIndex: -1, arrowIndex: i, endTypeIndex: i };
+        }
+        if (
+          !stopAtArrow &&
+          ch === '{' &&
+          prevNonSpace !== ':' &&
+          prevNonSpace !== '|' &&
+          prevNonSpace !== '&' &&
+          prevNonSpace !== '=' &&
+          prevNonSpace !== '>' &&
+          prevNonSpace !== '<' &&
+          prevNonSpace !== ',' &&
+          prevNonSpace !== '(' &&
+          prevNonSpace !== '[' &&
+          prevNonSpace !== '?'
+        ) {
+          return { openBraceIndex: i, arrowIndex: -1, endTypeIndex: i };
+        }
+        if (ch === ';') {
+          return { openBraceIndex: -1, arrowIndex: -1, endTypeIndex: i };
+        }
+        if (ch === '=' && next !== '=' && next !== '>') {
+          return { openBraceIndex: -1, arrowIndex: -1, endTypeIndex: i };
+        }
+      }
+      if (ch === '{') curly += 1;
+      else if (ch === '}') curly = Math.max(0, curly - 1);
+      else if (ch === '(') paren += 1;
+      else if (ch === ')') paren = Math.max(0, paren - 1);
+      else if (ch === '[') bracket += 1;
+      else if (ch === ']') bracket = Math.max(0, bracket - 1);
+      else if (ch === '=' && next === '>') {
+        prevNonSpace = '>';
+        i += 2;
+        continue;
+      } else if (ch === '<') {
+        angle += 1;
+      } else if (ch === '>') {
+        angle = Math.max(0, angle - 1);
+      }
+      prevNonSpace = ch;
+      i += 1;
+    }
+    return { openBraceIndex: -1, arrowIndex: -1, endTypeIndex: i };
+  }
+
+  if (stopAtArrow) {
+    if (masked[i] === '=' && masked[i + 1] === '>') {
+      return { openBraceIndex: -1, arrowIndex: i, endTypeIndex: i };
+    }
+    if (masked[i] === '{') {
+      return { openBraceIndex: i, arrowIndex: -1, endTypeIndex: i };
+    }
+    return { openBraceIndex: -1, arrowIndex: -1, endTypeIndex: i };
+  }
+
+  return masked[i] === '{'
+    ? { openBraceIndex: i, arrowIndex: -1, endTypeIndex: i }
+    : { openBraceIndex: -1, arrowIndex: -1, endTypeIndex: i };
+}
+
+/**
+ * Find the end index (exclusive) of a concise arrow expression body inside masked JS/TS source.
+ * @param {string} masked
+ * @param {number} startIndex
+ * @returns {number}
+ */
+function findConciseExpressionEnd(masked, startIndex) {
+  let paren = 0;
+  let bracket = 0;
+  let curly = 0;
+  let i = startIndex;
+  while (i < masked.length) {
+    const ch = masked[i];
+    if (ch === '(') paren += 1;
+    else if (ch === ')') {
+      if (paren === 0) break;
+      paren -= 1;
+    } else if (ch === '[') bracket += 1;
+    else if (ch === ']') {
+      if (bracket === 0) break;
+      bracket -= 1;
+    } else if (ch === '{') curly += 1;
+    else if (ch === '}') {
+      if (curly === 0) break;
+      curly -= 1;
+    } else if (paren === 0 && bracket === 0 && curly === 0) {
+      if (ch === ';' || ch === '\n' || ch === '\r') {
+        break;
+      }
+    }
+    i += 1;
+  }
+  return i;
+}
+
+/**
  * Extract outbound function call identifiers from a masked symbol body.
  * @param {string} maskedBody
  * @param {string} selfSymbolName
@@ -454,12 +633,12 @@ function parseJsTsSymbols(source) {
   const edges = [];
   const seenKeys = new Set();
 
-  function recordSymbol(symbolName, type, declStartIndex, openBraceIndex) {
+  function recordSymbol(symbolName, type, declStartIndex, openBraceIndex, { emitEdges = true } = {}) {
     const closeBraceIndex = findMatchingBrace(masked, openBraceIndex);
     const startLine = offsetToLine(lineOffsets, declStartIndex);
     const endLine = offsetToLine(lineOffsets, closeBraceIndex);
     const key = `${symbolName}:${startLine}`;
-    if (seenKeys.has(key)) return;
+    if (seenKeys.has(key)) return { closeBraceIndex };
     seenKeys.add(key);
 
     const rawSignature = source
@@ -480,6 +659,49 @@ function parseJsTsSymbols(source) {
       snippet
     });
 
+    if (emitEdges) {
+      const bareName = symbolName.includes('.') ? symbolName.split('.').pop() : symbolName;
+      const callees = extractCalledSymbols(maskedBody, bareName);
+      for (const callee of callees) {
+        edges.push({
+          from_symbol: symbolName,
+          to_symbol: callee,
+          edge_type: 'calls'
+        });
+      }
+    }
+
+    return { closeBraceIndex };
+  }
+
+  function recordConciseArrow(symbolName, declStartIndex, arrowIndex) {
+    let exprStart = arrowIndex + 2;
+    while (exprStart < masked.length && /[ \t]/.test(masked[exprStart])) exprStart += 1;
+    const exprEnd = findConciseExpressionEnd(masked, exprStart);
+    const startLine = offsetToLine(lineOffsets, declStartIndex);
+    const endLine = offsetToLine(lineOffsets, Math.max(declStartIndex, exprEnd - 1));
+    const key = `${symbolName}:${startLine}`;
+    if (seenKeys.has(key)) return;
+    seenKeys.add(key);
+
+    const rawSignature = source
+      .slice(declStartIndex, arrowIndex + 2)
+      .replace(/\s+/g, ' ')
+      .trim();
+    const fullBody = source.slice(declStartIndex, exprEnd);
+    const maskedBody = masked.slice(exprStart, exprEnd);
+    const snippet = lines.slice(startLine - 1, Math.min(endLine, startLine + 24)).join('\n');
+
+    symbols.push({
+      symbol_name: symbolName,
+      symbol_type: 'function',
+      signature: rawSignature,
+      start_line: startLine,
+      end_line: endLine,
+      symbol_hash: sha256(fullBody),
+      snippet
+    });
+
     const callees = extractCalledSymbols(maskedBody, symbolName);
     for (const callee of callees) {
       edges.push({
@@ -490,40 +712,77 @@ function parseJsTsSymbols(source) {
     }
   }
 
-  // 1. Function declarations (supports nested parens/destructuring in default args)
+  // 1. Function declarations (supports nested parens/destructuring & TS object return annotations)
   const fnHeadRegex = /(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)\s*\(/g;
   for (const match of masked.matchAll(fnHeadRegex)) {
     const symbolName = match[1];
     const openParenIndex = match.index + match[0].length - 1;
     const closeParenIndex = findMatchingParen(masked, openParenIndex);
     if (closeParenIndex < 0) continue;
-    const afterParen = masked.slice(closeParenIndex + 1, closeParenIndex + 120);
-    const braceRel = afterParen.match(/^\s*(?::[^{;]+)?\{/);
-    if (!braceRel) continue;
-    const openBraceIndex = closeParenIndex + 1 + braceRel[0].length - 1;
+    const { openBraceIndex } = scanJsTsAfterParams(masked, closeParenIndex + 1, { stopAtArrow: false });
+    if (openBraceIndex < 0) continue;
     recordSymbol(symbolName, 'function', match.index, openBraceIndex);
   }
 
-  // 2. Class declarations
-  const classRegex = /(?:export\s+(?:default\s+)?)?class\s+([A-Za-z_$][\w$]*)(?:\s+extends\s+[A-Za-z0-9_$.]+)?\s*\{/g;
+  // 2. Class declarations + per-method extraction with isolated call scopes
+  const classRegex = /(?:export\s+(?:default\s+)?)?class\s+([A-Za-z_$][\w$]*)(?:\s+extends\s+[A-Za-z0-9_$.]+)?(?:\s+implements\s+[A-Za-z0-9_$.<>, ]+)?\s*\{/g;
   for (const match of masked.matchAll(classRegex)) {
-    const symbolName = match[1];
+    const className = match[1];
     const openBraceIndex = match.index + match[0].length - 1;
-    recordSymbol(symbolName, 'class', match.index, openBraceIndex);
+    const { closeBraceIndex } = recordSymbol(className, 'class', match.index, openBraceIndex, { emitEdges: false });
+    const classInnerStart = openBraceIndex + 1;
+    const classBodyMasked = masked.slice(classInnerStart, closeBraceIndex);
+    const methodRegex = /(?:^|\n)[ \t]*(?:(?:public|private|protected|static|async|override|readonly|get|set)\s+)*\*?([A-Za-z_$][\w$]*)\s*(?:<[^>{;]+>)?\s*\(/g;
+    let lastMethodEndAbs = -1;
+    for (const mMatch of classBodyMasked.matchAll(methodRegex)) {
+      const mName = mMatch[1];
+      if (!mName || CALL_STOPWORDS.has(mName)) continue;
+      const declOffset = classInnerStart + mMatch.index + (mMatch[0].startsWith('\n') ? 1 : 0);
+      if (declOffset <= lastMethodEndAbs) continue;
+      const mOpenParen = classInnerStart + mMatch.index + mMatch[0].length - 1;
+      const mCloseParen = findMatchingParen(masked, mOpenParen);
+      if (mCloseParen < 0 || mCloseParen >= closeBraceIndex) continue;
+      const { openBraceIndex: mOpenBrace } = scanJsTsAfterParams(masked, mCloseParen + 1, { stopAtArrow: false });
+      if (mOpenBrace < 0 || mOpenBrace >= closeBraceIndex) continue;
+      const { closeBraceIndex: mCloseBrace } = recordSymbol(`${className}.${mName}`, 'method', declOffset, mOpenBrace);
+      lastMethodEndAbs = mCloseBrace;
+    }
   }
 
-  // 3. Const/let/var assigned arrow or function expressions
-  const varFnHeadRegex = /(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:function\s*\*?\s*\(|\()/g;
+  // 3. Const/let/var assigned arrow (parenthesized or concise single-param) or function expressions
+  const varFnHeadRegex = /(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:function\s*\*?\s*\(|\(|([A-Za-z_$][\w$]*)\s*=>)/g;
   for (const match of masked.matchAll(varFnHeadRegex)) {
     const symbolName = match[1];
+    const singleParam = match[2];
+    if (singleParam) {
+      const arrowIdx = masked.indexOf('=>', match.index + match[0].length - 2);
+      if (arrowIdx < 0) continue;
+      let afterArrow = arrowIdx + 2;
+      while (afterArrow < masked.length && /[ \t]/.test(masked[afterArrow])) afterArrow += 1;
+      if (masked[afterArrow] === '{') {
+        recordSymbol(symbolName, 'function', match.index, afterArrow);
+      } else {
+        recordConciseArrow(symbolName, match.index, arrowIdx);
+      }
+      continue;
+    }
+
     const openParenIndex = match.index + match[0].length - 1;
     const closeParenIndex = findMatchingParen(masked, openParenIndex);
     if (closeParenIndex < 0) continue;
-    const afterParen = masked.slice(closeParenIndex + 1, closeParenIndex + 120);
-    const braceRel = afterParen.match(/^\s*(?::[^={;]+)?(?:\s*=>)?\s*\{/);
-    if (!braceRel) continue;
-    const openBraceIndex = closeParenIndex + 1 + braceRel[0].length - 1;
-    recordSymbol(symbolName, 'function', match.index, openBraceIndex);
+    const isFuncExpr = /function\s*\*?\s*\($/.test(match[0]);
+    const scanRes = scanJsTsAfterParams(masked, closeParenIndex + 1, { stopAtArrow: !isFuncExpr });
+    if (scanRes.openBraceIndex >= 0) {
+      recordSymbol(symbolName, 'function', match.index, scanRes.openBraceIndex);
+    } else if (scanRes.arrowIndex >= 0) {
+      let afterArrow = scanRes.arrowIndex + 2;
+      while (afterArrow < masked.length && /[ \t]/.test(masked[afterArrow])) afterArrow += 1;
+      if (masked[afterArrow] === '{') {
+        recordSymbol(symbolName, 'function', match.index, afterArrow);
+      } else {
+        recordConciseArrow(symbolName, match.index, scanRes.arrowIndex);
+      }
+    }
   }
 
   symbols.sort((a, b) => a.start_line - b.start_line);
@@ -537,9 +796,10 @@ function parseJsTsSymbols(source) {
  */
 function parsePythonSymbols(source) {
   const lines = source.split(/\r?\n/);
+  const maskedLines = maskPythonPreservingNewlines(source).split(/\r?\n/);
   const symbols = [];
   const edges = [];
-  const declRegex = /^(\s*)(?:async\s+)?(def|class)\s+([A-Za-z_]\w*)\s*(?:\(([^)]*)\))?\s*:/;
+  const declRegex = /^(\s*)(?:async\s+)?(def|class)\s+([A-Za-z_]\w*)\s*(?:\(([^)]*)\))?(?:\s*->\s*[^:]+)?\s*:/;
 
   for (let idx = 0; idx < lines.length; idx += 1) {
     const match = lines[idx].match(declRegex);
@@ -565,6 +825,7 @@ function parsePythonSymbols(source) {
     }
 
     const bodyLines = lines.slice(startLine - 1, endLine);
+    const maskedBodyLines = maskedLines.slice(startLine - 1, endLine);
     const bodyText = bodyLines.join('\n');
     const snippet = bodyLines.slice(0, 25).join('\n');
 
@@ -578,7 +839,7 @@ function parsePythonSymbols(source) {
       snippet
     });
 
-    const callees = extractCalledSymbols(bodyLines.slice(1).join('\n'), symbolName);
+    const callees = extractCalledSymbols(maskedBodyLines.slice(1).join('\n'), symbolName);
     for (const callee of callees) {
       edges.push({
         from_symbol: symbolName,
@@ -599,15 +860,31 @@ function parsePythonSymbols(source) {
 function parseMarkdownSymbols(source) {
   const lines = source.split(/\r?\n/);
   const headings = [];
+  let inFence = null;
 
   for (let idx = 0; idx < lines.length; idx += 1) {
-    const match = lines[idx].match(/^(#{1,6})\s+(.+?)\s*$/);
+    const line = lines[idx];
+    const fenceMatch = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+    if (fenceMatch) {
+      const fenceChar = fenceMatch[1][0];
+      const fenceLen = fenceMatch[1].length;
+      const rest = fenceMatch[2] || '';
+      if (!inFence) {
+        inFence = { char: fenceChar, len: fenceLen };
+      } else if (fenceChar === inFence.char && fenceLen >= inFence.len && rest.trim() === '') {
+        inFence = null;
+      }
+      continue;
+    }
+    if (inFence) continue;
+
+    const match = line.match(/^(#{1,6})\s+(.+?)\s*$/);
     if (match) {
       headings.push({
         level: match[1].length,
         title: match[2].trim(),
         line: idx + 1,
-        raw: lines[idx].trim()
+        raw: line.trim()
       });
     }
   }
@@ -744,6 +1021,8 @@ export function parseJavaSymbols(source) {
 
   // 3. Java Concrete Methods & Constructors ({-bodied)
   const methodScopes = [];
+  const pendingMethodCalls = [];
+  const declaredMethodsByOwner = new Map();
   const methodRegex = /(?:^|\n)[ \t]*(?:@[a-zA-Z0-9_.]+(?:\([^)]*\))?\s+)*(?:(?:public|protected|private|static|final|synchronized|abstract|default|native|strictfp)\s+)+(?:<[^>]+>\s+)?(?:[a-zA-Z0-9_$<>[\],.? ]+\s+)?([a-zA-Z_$][a-zA-Z0-9_$]*)\s*\([^;{}]*?\)\s*(?:throws\s+[a-zA-Z0-9_.,\s$]+)?\{/g;
   for (const match of masked.matchAll(methodRegex)) {
     const methodName = match[1];
@@ -759,6 +1038,15 @@ export function parseJavaSymbols(source) {
     const symKey = `${qualifiedName}:${startLine}`;
     if (seenSymbolKeys.has(symKey)) continue;
     seenSymbolKeys.add(symKey);
+
+    if (owner) {
+      let mSet = declaredMethodsByOwner.get(owner.name);
+      if (!mSet) {
+        mSet = new Set();
+        declaredMethodsByOwner.set(owner.name, mSet);
+      }
+      mSet.add(methodName);
+    }
 
     methodScopes.push({ startIdx: openBraceIdx, endIdx: closeBraceIdx });
 
@@ -777,11 +1065,24 @@ export function parseJavaSymbols(source) {
       snippet
     });
 
-    const callees = extractCalledSymbols(maskedBody, methodName);
-    for (const callee of callees) {
-      addEdge(qualifiedName, callee, 'calls');
+    pendingMethodCalls.push({ owner, methodName, qualifiedName, maskedBody });
+  }
+
+  for (const { owner, methodName, qualifiedName, maskedBody } of pendingMethodCalls) {
+    const sameClassMethods = owner ? declaredMethodsByOwner.get(owner.name) : null;
+    const callRegex = /(?:\bthis\s*\.\s*)?([A-Za-z_$][\w$]*)\s*\(/g;
+    for (const cMatch of maskedBody.matchAll(callRegex)) {
+      const callee = cMatch[1];
+      if (!callee || callee === methodName || CALL_STOPWORDS.has(callee)) continue;
+      const beforeChar = cMatch.index > 0 ? maskedBody[cMatch.index - 1] : '';
+      const isQualifiedMember = beforeChar === '.' && !/\bthis\s*\.\s*$/.test(cMatch[0]);
+      const resolvedCallee =
+        !isQualifiedMember && owner && sameClassMethods && sameClassMethods.has(callee)
+          ? `${owner.name}.${callee}`
+          : callee;
+      addEdge(qualifiedName, resolvedCallee, 'calls');
       if (owner) {
-        addEdge(owner.name, callee, 'calls');
+        addEdge(owner.name, resolvedCallee, 'calls');
       }
     }
   }
@@ -1161,24 +1462,41 @@ function walkIndexableFiles(rootDir) {
   return results.sort();
 }
 
+function escapeLikePattern(val) {
+  return String(val ?? '').replace(/[\\%_]/g, '\\$&');
+}
+
 /**
  * Attempt to read HEAD commit hash from .git directory without spawning a subprocess.
+ * Validates symlink/path containment inside .git/ and hex SHA format.
  * @param {string} repoRoot
  * @returns {string}
  */
 function readGitHeadCommit(repoRoot) {
   try {
-    const headFile = path.join(repoRoot, '.git', 'HEAD');
+    const gitDir = path.resolve(repoRoot, '.git');
+    if (!fs.existsSync(gitDir) || !fs.statSync(gitDir).isDirectory()) return 'working-tree';
+    const realGitDir = fs.realpathSync(gitDir);
+    const headFile = path.join(realGitDir, 'HEAD');
     if (!fs.existsSync(headFile)) return 'working-tree';
-    const headContent = fs.readFileSync(headFile, 'utf8').trim();
+    const realHeadFile = fs.realpathSync(headFile);
+    if (!realHeadFile.startsWith(realGitDir + path.sep)) return 'working-tree';
+
+    const headContent = fs.readFileSync(realHeadFile, 'utf8').trim();
     if (headContent.startsWith('ref:')) {
       const refRel = headContent.slice(4).trim();
-      const refFile = path.join(repoRoot, '.git', refRel);
-      if (fs.existsSync(refFile)) {
-        return fs.readFileSync(refFile, 'utf8').trim().slice(0, 40);
+      if (!refRel || path.isAbsolute(refRel) || refRel.includes('\\') || refRel.split('/').includes('..')) {
+        return 'working-tree';
       }
+      const refFile = path.resolve(realGitDir, refRel);
+      if (!refFile.startsWith(realGitDir + path.sep)) return 'working-tree';
+      if (!fs.existsSync(refFile)) return 'working-tree';
+      const realRefFile = fs.realpathSync(refFile);
+      if (!realRefFile.startsWith(realGitDir + path.sep)) return 'working-tree';
+      const sha = fs.readFileSync(realRefFile, 'utf8').trim();
+      return /^[0-9a-f]{7,40}$/i.test(sha) ? sha : 'working-tree';
     }
-    return headContent.slice(0, 40) || 'working-tree';
+    return /^[0-9a-f]{7,40}$/i.test(headContent) ? headContent : 'working-tree';
   } catch {
     return 'working-tree';
   }
@@ -1245,9 +1563,9 @@ export function createGitEngine({ db, workspaceRoot = process.cwd() }) {
       ? options
       : (options?.repoPath || options?.path || root);
     const repoRoot = path.resolve(rawPath);
-    const repoName = (typeof options === 'object' && options?.repoName)
-      ? String(options.repoName)
-      : (path.basename(repoRoot) || defaultRepoName);
+    const explicitRepoName = (typeof options === 'object' && options?.repoName)
+      ? String(options.repoName).trim()
+      : '';
 
     if (!fs.existsSync(repoRoot) || !fs.statSync(repoRoot).isDirectory()) {
       return okEnvelope(
@@ -1258,13 +1576,55 @@ export function createGitEngine({ db, workspaceRoot = process.cwd() }) {
       );
     }
 
-    const headCommit = readGitHeadCommit(repoRoot);
-    upsertRepoStmt.run(repoName, repoRoot, headCommit);
+    let realRepoRoot = repoRoot;
+    try {
+      realRepoRoot = fs.realpathSync(repoRoot);
+    } catch {
+      realRepoRoot = repoRoot;
+    }
 
+    const sameRoot = (existingRoot) => {
+      if (!existingRoot) return false;
+      const resA = path.resolve(existingRoot);
+      if (resA === repoRoot || resA === realRepoRoot) return true;
+      try {
+        return fs.realpathSync(resA) === realRepoRoot;
+      } catch {
+        return false;
+      }
+    };
+
+    let repoName = explicitRepoName || path.basename(repoRoot) || defaultRepoName;
+    if (explicitRepoName) {
+      const existing = db.prepare('SELECT name, root_path FROM git_repositories WHERE name = ?').get(explicitRepoName);
+      if (existing && !sameRoot(existing.root_path)) {
+        return okEnvelope(
+          'krusch_git_index_repo',
+          `Repository name collision: "${explicitRepoName}" is already registered for a different root path.`,
+          {
+            error: 'repo_name_collision',
+            repo: explicitRepoName,
+            existing_root: existing.root_path,
+            repo_path: repoRoot
+          },
+          false
+        );
+      }
+    } else {
+      const existing = db.prepare('SELECT name, root_path FROM git_repositories WHERE name = ?').get(repoName);
+      if (existing && !sameRoot(existing.root_path)) {
+        repoName = `${repoName}-${sha256(realRepoRoot).slice(0, 8)}`;
+      }
+    }
+
+    const headCommit = readGitHeadCommit(repoRoot);
     const relFiles = walkIndexableFiles(repoRoot);
+    const relFileSet = new Set(relFiles);
     let symbolsIndexed = 0;
     let edgesIndexed = 0;
 
+    // Pre-read and parse files outside transaction before committing atomically
+    const parsedFiles = [];
     for (const relFile of relFiles) {
       const absFile = path.join(repoRoot, relFile);
       let content = '';
@@ -1273,13 +1633,8 @@ export function createGitEngine({ db, workspaceRoot = process.cwd() }) {
       } catch {
         continue;
       }
-
-      // INV-GIT-02: Delete stale rows for (repo_name, file_path) before inserting
-      deleteFileSymbolsStmt.run(repoName, relFile);
-      deleteFileEdgesStmt.run(repoName, relFile);
-
       const ext = path.extname(relFile).toLowerCase();
-      let parsed = { symbols: [], edges: [] };
+      let parsed;
       if (ext === '.py') {
         parsed = parsePythonSymbols(content);
       } else if (ext === '.java') {
@@ -1289,32 +1644,68 @@ export function createGitEngine({ db, workspaceRoot = process.cwd() }) {
       } else {
         parsed = parseJsTsSymbols(content);
       }
+      parsedFiles.push({ relFile, parsed });
+    }
 
-      for (const sym of parsed.symbols) {
-        insertSymbolStmt.run(
-          repoName,
-          relFile,
-          sym.symbol_name,
-          sym.symbol_type,
-          sym.signature,
-          sym.start_line,
-          sym.end_line,
-          sym.symbol_hash,
-          sym.snippet
-        );
-        symbolsIndexed += 1;
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      upsertRepoStmt.run(repoName, repoRoot, headCommit);
+
+      // Remove symbols and edges belonging to files deleted since last index
+      const staleSymFiles = db
+        .prepare('SELECT DISTINCT file_path FROM git_symbols WHERE repo_name = ?')
+        .all(repoName);
+      for (const row of staleSymFiles) {
+        if (!relFileSet.has(row.file_path)) {
+          deleteFileSymbolsStmt.run(repoName, row.file_path);
+        }
+      }
+      const staleEdgeFiles = db
+        .prepare('SELECT DISTINCT from_file FROM git_edges WHERE repo_name = ?')
+        .all(repoName);
+      for (const row of staleEdgeFiles) {
+        if (!relFileSet.has(row.from_file)) {
+          deleteFileEdgesStmt.run(repoName, row.from_file);
+        }
       }
 
-      for (const edge of parsed.edges) {
-        insertEdgeStmt.run(
-          repoName,
-          relFile,
-          edge.from_symbol,
-          edge.to_symbol,
-          edge.edge_type
-        );
-        edgesIndexed += 1;
+      for (const { relFile, parsed } of parsedFiles) {
+        // INV-GIT-02: Delete stale rows for (repo_name, file_path) before inserting
+        deleteFileSymbolsStmt.run(repoName, relFile);
+        deleteFileEdgesStmt.run(repoName, relFile);
+
+        for (const sym of parsed.symbols) {
+          insertSymbolStmt.run(
+            repoName,
+            relFile,
+            sym.symbol_name,
+            sym.symbol_type,
+            sym.signature,
+            sym.start_line,
+            sym.end_line,
+            sym.symbol_hash,
+            sym.snippet
+          );
+          symbolsIndexed += 1;
+        }
+
+        for (const edge of parsed.edges) {
+          insertEdgeStmt.run(
+            repoName,
+            relFile,
+            edge.from_symbol,
+            edge.to_symbol,
+            edge.edge_type
+          );
+          edgesIndexed += 1;
+        }
       }
+      db.exec('COMMIT');
+    } catch (err) {
+      try {
+        db.exec('ROLLBACK');
+      } catch {}
+      throw err;
     }
 
     return okEnvelope(
@@ -1349,9 +1740,13 @@ export function createGitEngine({ db, workspaceRoot = process.cwd() }) {
    */
   function resolveRepoRecord(repo) {
     ensureIndexed();
-    if (repo && repo !== '*') {
-      const exact = db.prepare('SELECT * FROM git_repositories WHERE name = ?').get(String(repo));
+    const requested = repo !== undefined && repo !== null ? String(repo).trim() : '';
+    if (requested && requested !== '*') {
+      const exact = db.prepare('SELECT * FROM git_repositories WHERE name = ?').get(requested);
       if (exact) return exact;
+      if (requested !== 'default') {
+        return null;
+      }
     }
     const first = db.prepare('SELECT * FROM git_repositories ORDER BY id ASC LIMIT 1').get();
     return first || { name: defaultRepoName, root_path: root, head_commit: 'working-tree' };
@@ -1442,6 +1837,14 @@ export function createGitEngine({ db, workspaceRoot = process.cwd() }) {
 
   function readTree({ repo, path: relPath = '' } = {}) {
     const repoRecord = resolveRepoRecord(repo);
+    if (!repoRecord) {
+      return okEnvelope(
+        'krusch_git_read_tree',
+        `Repository not found: ${repo}`,
+        { repo: String(repo), error: 'repo_not_found', entries: [] },
+        false
+      );
+    }
     const cleanRel = String(relPath ?? '').replace(/^\/+/, '');
     const targetDir = path.resolve(repoRecord.root_path, cleanRel);
 
@@ -1463,24 +1866,49 @@ export function createGitEngine({ db, workspaceRoot = process.cwd() }) {
       );
     }
 
-    const dirEntries = fs.readdirSync(targetDir, { withFileTypes: true })
-      .filter((entry) => !IGNORED_DIRS.has(entry.name))
-      .map((entry) => {
-        const entryAbs = path.join(targetDir, entry.name);
-        const entryRel = path.relative(repoRecord.root_path, entryAbs).replace(/\\/g, '/');
-        const isDir = entry.isDirectory();
-        const size = isDir ? 0 : fs.statSync(entryAbs).size;
-        return {
+    const dirEntries = [];
+    for (const entry of fs.readdirSync(targetDir, { withFileTypes: true })) {
+      if (IGNORED_DIRS.has(entry.name)) continue;
+      const entryAbs = path.join(targetDir, entry.name);
+      const entryRel = path.relative(repoRecord.root_path, entryAbs).replace(/\\/g, '/');
+      let lstat;
+      try {
+        lstat = fs.lstatSync(entryAbs);
+      } catch {
+        continue;
+      }
+      if (lstat.isSymbolicLink()) {
+        if (!isContainedInRepoRoot(entryAbs, repoRecord.root_path)) {
+          continue;
+        }
+        let targetStat;
+        try {
+          targetStat = fs.statSync(entryAbs);
+        } catch {
+          // Broken symlink
+          continue;
+        }
+        const isDir = targetStat.isDirectory();
+        dirEntries.push({
           name: entry.name,
           path: entryRel,
           type: isDir ? 'directory' : 'file',
-          size
-        };
-      })
-      .sort((a, b) => {
-        if (a.type !== b.type) return a.type === 'directory' ? -1 : 1;
-        return a.name.localeCompare(b.name);
+          size: isDir ? 0 : targetStat.size
+        });
+        continue;
+      }
+      const isDir = lstat.isDirectory();
+      dirEntries.push({
+        name: entry.name,
+        path: entryRel,
+        type: isDir ? 'directory' : 'file',
+        size: isDir ? 0 : lstat.size
       });
+    }
+    dirEntries.sort((a, b) => {
+      if (a.type !== b.type) return a.type === 'directory' ? -1 : 1;
+      return a.name.localeCompare(b.name);
+    });
 
     return okEnvelope(
       'krusch_git_read_tree',
@@ -1504,6 +1932,14 @@ export function createGitEngine({ db, workspaceRoot = process.cwd() }) {
    */
   function readBlob({ repo, path: relPath, start_line, end_line } = {}) {
     const repoRecord = resolveRepoRecord(repo);
+    if (!repoRecord) {
+      return okEnvelope(
+        'krusch_git_read_blob',
+        `Repository not found: ${repo}`,
+        { repo: String(repo), error: 'repo_not_found' },
+        false
+      );
+    }
     const rawRel = String(relPath ?? '').trim();
     if (!rawRel) {
       return okEnvelope(
@@ -1572,8 +2008,16 @@ export function createGitEngine({ db, workspaceRoot = process.cwd() }) {
    */
   function searchSymbols({ repo, query = '', symbol_type } = {}) {
     const repoRecord = resolveRepoRecord(repo);
+    if (!repoRecord) {
+      return okEnvelope(
+        'krusch_git_search_symbols',
+        `Repository not found: ${repo}`,
+        { repo: String(repo), query: String(query ?? '').trim(), error: 'repo_not_found', symbols: [] },
+        false
+      );
+    }
     const trimmedQuery = String(query ?? '').trim();
-    const likePattern = !trimmedQuery || trimmedQuery === '*' ? '%' : `%${trimmedQuery}%`;
+    const likePattern = !trimmedQuery || trimmedQuery === '*' ? '%' : `%${escapeLikePattern(trimmedQuery)}%`;
 
     let rows;
     if (symbol_type) {
@@ -1591,7 +2035,7 @@ export function createGitEngine({ db, workspaceRoot = process.cwd() }) {
         FROM git_symbols
         WHERE repo_name = ?
           AND symbol_type = ?
-          AND (symbol_name LIKE ? OR signature LIKE ?)
+          AND (symbol_name LIKE ? ESCAPE '\\' OR signature LIKE ? ESCAPE '\\')
         ORDER BY file_path ASC, start_line ASC
         LIMIT 100
       `).all(repoRecord.name, String(symbol_type), likePattern, likePattern);
@@ -1609,7 +2053,7 @@ export function createGitEngine({ db, workspaceRoot = process.cwd() }) {
           snippet
         FROM git_symbols
         WHERE repo_name = ?
-          AND (symbol_name LIKE ? OR signature LIKE ?)
+          AND (symbol_name LIKE ? ESCAPE '\\' OR signature LIKE ? ESCAPE '\\')
         ORDER BY file_path ASC, start_line ASC
         LIMIT 100
       `).all(repoRecord.name, likePattern, likePattern);
@@ -1635,6 +2079,14 @@ export function createGitEngine({ db, workspaceRoot = process.cwd() }) {
    */
   function fileSymbols({ repo, file_path, path: altPath } = {}) {
     const repoRecord = resolveRepoRecord(repo);
+    if (!repoRecord) {
+      return okEnvelope(
+        'krusch_git_file_symbols',
+        `Repository not found: ${repo}`,
+        { repo: String(repo), error: 'repo_not_found', symbols: [] },
+        false
+      );
+    }
     const rawFile = String(file_path || altPath || '').trim();
     if (!rawFile) {
       return okEnvelope(
@@ -1645,12 +2097,9 @@ export function createGitEngine({ db, workspaceRoot = process.cwd() }) {
       );
     }
 
-    const normalizedFile = path.isAbsolute(rawFile)
-      ? path.relative(repoRecord.root_path, rawFile).replace(/\\/g, '/')
-      : rawFile.replace(/^\.\/+/, '').replace(/\\/g, '/');
-
-    // If file exists on disk inside repository root and has not been indexed yet, index it now
-    const absCandidate = path.resolve(repoRecord.root_path, normalizedFile);
+    const absCandidate = path.isAbsolute(rawFile)
+      ? path.resolve(rawFile)
+      : path.resolve(repoRecord.root_path, rawFile);
     if (!isContainedInRepoRoot(absCandidate, repoRecord.root_path)) {
       return okEnvelope(
         'krusch_git_file_symbols',
@@ -1659,6 +2108,7 @@ export function createGitEngine({ db, workspaceRoot = process.cwd() }) {
         false
       );
     }
+    const normalizedFile = path.relative(repoRecord.root_path, absCandidate).replace(/\\/g, '/');
     if (fs.existsSync(absCandidate) && fs.statSync(absCandidate).isFile()) {
       const existingCount = db.prepare(`
         SELECT COUNT(*) AS cnt FROM git_symbols WHERE repo_name = ? AND file_path = ?
@@ -1704,6 +2154,14 @@ export function createGitEngine({ db, workspaceRoot = process.cwd() }) {
    */
   function dependencyGraph({ repo, symbol } = {}) {
     const repoRecord = resolveRepoRecord(repo);
+    if (!repoRecord) {
+      return okEnvelope(
+        'krusch_git_dependency_graph',
+        `Repository not found: ${repo}`,
+        { repo: String(repo), error: 'repo_not_found', definitions: [], inbound: [], outbound: [] },
+        false
+      );
+    }
     const symbolName = String(symbol ?? '').trim();
     if (!symbolName) {
       return okEnvelope(
@@ -1781,6 +2239,21 @@ export function createGitEngine({ db, workspaceRoot = process.cwd() }) {
    */
   function semanticSearch({ repo, query = '', limit = 10, limit_tokens } = {}) {
     const repoRecord = resolveRepoRecord(repo);
+    if (!repoRecord) {
+      return okEnvelope(
+        'krusch_git_semantic_search',
+        `Repository not found: ${repo}`,
+        {
+          repo: String(repo),
+          query: String(query ?? '').trim(),
+          error: 'repo_not_found',
+          results: [],
+          unattested_query_identifiers: [],
+          tokens_used: 0
+        },
+        false
+      );
+    }
     const trimmedQuery = String(query ?? '').trim();
     const maxResults = Number.isFinite(Number(limit)) && Number(limit) > 0
       ? Math.max(1, Math.min(50, Math.floor(Number(limit))))
@@ -1847,9 +2320,11 @@ export function createGitEngine({ db, workspaceRoot = process.cwd() }) {
                 ? `${rawSnippet.slice(0, maxSnippetChars - 3).trimEnd()}...`
                 : rawSnippet.slice(0, maxSnippetChars);
           const firstBounded = formatSymbolResultRow(row, truncatedSnippet);
-          const usedForFirst = Math.min(tokenBudget, estimateSymbolRowTokens(firstBounded));
-          results.push(firstBounded);
-          tokensUsed += usedForFirst;
+          const actualFirstTokens = estimateSymbolRowTokens(firstBounded);
+          if (actualFirstTokens <= tokenBudget) {
+            results.push(firstBounded);
+            tokensUsed += actualFirstTokens;
+          }
           break;
         }
 
@@ -1999,10 +2474,10 @@ export function createGitEngine({ db, workspaceRoot = process.cwd() }) {
     if (scored.length === 0 && rawTerms.length > 0) {
       const fallbackScores = new Map();
       const likeSnippetStmt = db.prepare(`
-        SELECT id FROM git_symbols WHERE repo_name = ? AND lower(snippet) LIKE ?
+        SELECT id FROM git_symbols WHERE repo_name = ? AND lower(snippet) LIKE ? ESCAPE '\\'
       `);
       for (const term of rawTerms) {
-        const rows = likeSnippetStmt.all(repoRecord.name, `%${term}%`);
+        const rows = likeSnippetStmt.all(repoRecord.name, `%${escapeLikePattern(term)}%`);
         for (const r of rows) {
           const id = Number(r.id);
           if (symbolById.has(id)) {
@@ -2084,7 +2559,7 @@ export function createGitEngine({ db, workspaceRoot = process.cwd() }) {
           WHERE repo_name = ? AND (from_symbol = ? OR to_symbol = ?)
         `);
         const checkSnippetLikeStmt = !ftsAvailable
-          ? db.prepare('SELECT 1 AS hit FROM git_symbols WHERE id = ? AND lower(snippet) LIKE ?')
+          ? db.prepare("SELECT 1 AS hit FROM git_symbols WHERE id = ? AND lower(snippet) LIKE ? ESCAPE '\\'")
           : null;
 
         const bridgedById = new Map();
@@ -2108,7 +2583,7 @@ export function createGitEngine({ db, workspaceRoot = process.cwd() }) {
                 if (
                   coversToken(cand, tok, stems) ||
                   uncoveredFtsByToken.get(tok)?.has(candId) ||
-                  (checkSnippetLikeStmt && Boolean(checkSnippetLikeStmt.get(candId, `%${tok}%`)))
+                  (checkSnippetLikeStmt && Boolean(checkSnippetLikeStmt.get(candId, `%${escapeLikePattern(tok)}%`)))
                 ) {
                   matchedUncovered += 1;
                 }

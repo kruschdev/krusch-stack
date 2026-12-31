@@ -173,11 +173,11 @@ export function isSyntheticConstantVector(vec) {
  */
 export function cosineSimilarity(vecA, vecB) {
   if (!vecA || !vecB || !vecA.length || !vecB.length) return 0;
+  if (vecA.length !== vecB.length) return 0;
   let dotProduct = 0;
   let normA = 0;
   let normB = 0;
-  const len = Math.min(vecA.length, vecB.length);
-  for (let i = 0; i < len; i++) {
+  for (let i = 0; i < vecA.length; i++) {
     const a = vecA[i];
     const b = vecB[i];
     dotProduct += a * b;

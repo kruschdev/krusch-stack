@@ -127,6 +127,12 @@ export function isBlockedDecision(decision, status) {
 function countFallbackStaleDrift(db, workspaceRoot) {
   if (!workspaceRoot) return 0;
   const rootDir = path.resolve(workspaceRoot);
+  let canonicalRoot;
+  try {
+    canonicalRoot = fs.realpathSync(rootDir);
+  } catch {
+    return 0;
+  }
   const rows = safeAll(
     db,
     `SELECT provenance_file, quoted_sentence
@@ -140,8 +146,17 @@ function countFallbackStaleDrift(db, workspaceRoot) {
     const abs = path.resolve(rootDir, rel);
     if (abs !== rootDir && !abs.startsWith(rootDir + path.sep)) continue;
     try {
-      const content = fs.readFileSync(abs, 'utf8');
-      const quoted = String(row.quoted_sentence || '').trim();
+      const lstat = fs.lstatSync(abs);
+      const realAbs = fs.realpathSync(abs);
+      if (
+        (realAbs !== canonicalRoot && !realAbs.startsWith(canonicalRoot + path.sep)) ||
+        (!lstat.isFile() && !fs.statSync(realAbs).isFile())
+      ) {
+        drifted += 1;
+        continue;
+      }
+      const content = fs.readFileSync(realAbs, 'utf8').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+      const quoted = String(row.quoted_sentence || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
       if (quoted && !content.includes(quoted)) {
         drifted += 1;
       }
@@ -477,6 +492,9 @@ export function createObservabilityEngine({
 
     const collected = [];
 
+    const blockedStatusSql = (col) =>
+      `(UPPER(COALESCE(${col}, '')) LIKE 'BLOCK%' OR UPPER(COALESCE(${col}, '')) LIKE 'HOLD%' OR UPPER(COALESCE(${col}, '')) = 'HELD' OR UPPER(COALESCE(${col}, '')) LIKE 'REJECT%' OR UPPER(COALESCE(${col}, '')) LIKE 'ABORT%' OR UPPER(COALESCE(${col}, '')) LIKE 'ROLLED_BACK%')`;
+
     // 1. Tier 3A 2PC Harness Tasks + Crash Recovery Journal (`harness_tasks` LEFT JOIN `harness_apply_journal`)
     let taskRows = [];
     if (filterId) {
@@ -494,7 +512,7 @@ export function createObservabilityEngine({
         `SELECT t.*, j.state AS journal_state, j.last_error AS journal_error, j.updated_at AS journal_updated_at
          FROM harness_tasks t
          LEFT JOIN harness_apply_journal j ON j.task_id = t.task_id
-         WHERE t.task_id = ?`,
+         WHERE t.task_id = ?${filterOnlyBlocked ? ` AND (${blockedStatusSql('t.status')} OR UPPER(COALESCE(j.state, '')) = 'ROLLED_BACK')` : ''}`,
         [filterSessionId]
       );
     } else {
@@ -503,6 +521,7 @@ export function createObservabilityEngine({
         `SELECT t.*, j.state AS journal_state, j.last_error AS journal_error, j.updated_at AS journal_updated_at
          FROM harness_tasks t
          LEFT JOIN harness_apply_journal j ON j.task_id = t.task_id
+         ${filterOnlyBlocked ? `WHERE (${blockedStatusSql('t.status')} OR UPPER(COALESCE(j.state, '')) = 'ROLLED_BACK')` : ''}
          ORDER BY t.rowid DESC
          LIMIT 200`
       );
@@ -584,7 +603,7 @@ export function createObservabilityEngine({
       ahRows = safeAll(
         db,
         `SELECT * FROM action_harness_events
-         WHERE session_id = ?
+         WHERE session_id = ?${filterOnlyBlocked ? ` AND (${blockedStatusSql('decision')} OR ${blockedStatusSql('status')})` : ''}
          ORDER BY created_at_ms DESC, rowid DESC
          LIMIT 200`,
         [filterSessionId]
@@ -593,6 +612,7 @@ export function createObservabilityEngine({
       ahRows = safeAll(
         db,
         `SELECT * FROM action_harness_events
+         ${filterOnlyBlocked ? `WHERE (${blockedStatusSql('decision')} OR ${blockedStatusSql('status')})` : ''}
          ORDER BY created_at_ms DESC, rowid DESC
          LIMIT 200`
       );
@@ -663,7 +683,7 @@ export function createObservabilityEngine({
       ghRows = safeAll(
         db,
         `SELECT * FROM grounded_events
-         WHERE session_id = ?
+         WHERE session_id = ?${filterOnlyBlocked ? ` AND (${blockedStatusSql('decision')} OR ${blockedStatusSql('status')})` : ''}
          ORDER BY created_at_ms DESC, rowid DESC
          LIMIT 200`,
         [filterSessionId]
@@ -672,6 +692,7 @@ export function createObservabilityEngine({
       ghRows = safeAll(
         db,
         `SELECT * FROM grounded_events
+         ${filterOnlyBlocked ? `WHERE (${blockedStatusSql('decision')} OR ${blockedStatusSql('status')})` : ''}
          ORDER BY created_at_ms DESC, rowid DESC
          LIMIT 200`
       );
@@ -781,7 +802,7 @@ export function createObservabilityEngine({
       gateRows = safeAll(
         db,
         `SELECT * FROM stack_hitl_gates
-         WHERE task_id = ? OR gate_id = ?
+         WHERE (task_id = ? OR gate_id = ?)${filterOnlyBlocked ? ` AND ${blockedStatusSql('status')}` : ''}
          ORDER BY created_at_ms DESC
          LIMIT 100`,
         [filterSessionId, filterSessionId]
@@ -790,6 +811,7 @@ export function createObservabilityEngine({
       gateRows = safeAll(
         db,
         `SELECT * FROM stack_hitl_gates
+         ${filterOnlyBlocked ? `WHERE ${blockedStatusSql('status')}` : ''}
          ORDER BY created_at_ms DESC
          LIMIT 100`
       );

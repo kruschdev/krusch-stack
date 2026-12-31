@@ -173,6 +173,18 @@ export function createWorkspaceEngine({ db, workspaceRoot = process.cwd() } = {}
       rootDir
     );
 
+    const dir = path.dirname(verifiedDiskPath);
+    const tmpPath = path.join(dir, `.${path.basename(verifiedDiskPath)}.${process.pid}.${Date.now()}.tmp`);
+    try {
+      fs.writeFileSync(tmpPath, textContent, 'utf8');
+      fs.renameSync(tmpPath, verifiedDiskPath);
+    } catch (err) {
+      try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      } catch {}
+      throw err;
+    }
+
     db.prepare(`
       INSERT INTO workspace_files (path, mime_type, content, updated_at)
       VALUES (?, ?, ?, datetime('now'))
@@ -181,8 +193,6 @@ export function createWorkspaceEngine({ db, workspaceRoot = process.cwd() } = {}
         content = excluded.content,
         updated_at = datetime('now')
     `).run(cleanRel, resolvedMime, textContent);
-
-    fs.writeFileSync(verifiedDiskPath, textContent, 'utf8');
 
     return {
       path: cleanRel,
@@ -202,7 +212,29 @@ export function createWorkspaceEngine({ db, workspaceRoot = process.cwd() } = {}
       .get('STEERING.md');
 
     if (!row) {
-      persistAndMirror('STEERING.md', DEFAULT_STEERING_CONTENT, 'text/markdown');
+      let existingDiskContent = null;
+      try {
+        const { diskPath } = resolveSafeWorkspaceMirror(mirrorRoot, 'STEERING.md', rootDir);
+        if (fs.existsSync(diskPath) && fs.statSync(diskPath).isFile()) {
+          existingDiskContent = fs.readFileSync(diskPath, 'utf8');
+        }
+      } catch {
+        existingDiskContent = null;
+      }
+
+      if (existingDiskContent !== null) {
+        db.prepare(`
+          INSERT INTO workspace_files (path, mime_type, content, updated_at)
+          VALUES (?, ?, ?, datetime('now'))
+          ON CONFLICT(path) DO UPDATE SET
+            mime_type = excluded.mime_type,
+            content = excluded.content,
+            updated_at = datetime('now')
+        `).run('STEERING.md', 'text/markdown', existingDiskContent);
+      } else {
+        persistAndMirror('STEERING.md', DEFAULT_STEERING_CONTENT, 'text/markdown');
+      }
+
       row = db
         .prepare('SELECT path, mime_type, content, updated_at FROM workspace_files WHERE path = ?')
         .get('STEERING.md');

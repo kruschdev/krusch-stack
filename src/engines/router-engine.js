@@ -193,18 +193,22 @@ function extractValidatedSystemOneChoice(answers, key, allowedSet) {
     const probs = rawAns.probabilities;
     if (!isPlainObject(probs) || !Object.hasOwn(probs, choice)) return null;
     const cleanProbs = {};
+    const rawProbs = {};
     for (const k of Object.keys(probs)) {
       if (!Object.hasOwn(probs, k) || !isFiniteUnitProbability(probs[k])) {
         return null;
       }
       if (allowedSet.has(k)) {
+        rawProbs[k] = probs[k];
         cleanProbs[k] = Number(probs[k].toFixed(4));
       }
     }
     return {
       choice,
       probability: Number(probs[choice].toFixed(4)),
-      probabilities: cleanProbs
+      rawProbability: probs[choice],
+      probabilities: cleanProbs,
+      rawProbabilities: rawProbs
     };
   }
 
@@ -213,7 +217,9 @@ function extractValidatedSystemOneChoice(answers, key, allowedSet) {
     return {
       choice,
       probability: p,
-      probabilities: { [choice]: p }
+      rawProbability: rawAns.confidence,
+      probabilities: { [choice]: p },
+      rawProbabilities: { [choice]: rawAns.confidence }
     };
   }
 
@@ -363,30 +369,45 @@ export async function classifyTaskAndPillarsSystemOne({
     return null;
   }
 
-  const needsWriteHarnessProb = Number(answers.needs_write_harness.noul.toFixed(4));
-  const needsCloudEscalationProb = Number(answers.needs_cloud_escalation.noul.toFixed(4));
+  const rawWriteHarnessProb = answers.needs_write_harness.noul;
+  const rawCloudEscalationProb = answers.needs_cloud_escalation.noul;
+  const needsWriteHarnessProb = Number(rawWriteHarnessProb.toFixed(4));
+  const needsCloudEscalationProb = Number(rawCloudEscalationProb.toFixed(4));
 
   let selectedTier = tierParsed.choice;
-  if (needsCloudEscalationProb >= 0.80) {
+  let promotedBy = null;
+  if (rawCloudEscalationProb >= 0.80) {
+    if (selectedTier !== 'L3_FRONTIER_REFEREE') {
+      promotedBy = 'needs_cloud_escalation';
+    }
     selectedTier = 'L3_FRONTIER_REFEREE';
-  } else if (needsWriteHarnessProb >= 0.75 && selectedTier === 'L1_FAST_LOCAL') {
+  } else if (rawWriteHarnessProb >= 0.75 && selectedTier === 'L1_FAST_LOCAL') {
+    promotedBy = 'needs_write_harness';
     selectedTier = 'L2_SWE_MOE';
   }
 
   const primaryPillar = pillarParsed.choice;
-  const secondaryPillars = Object.entries(pillarParsed.probabilities)
+  const secondaryPillars = Object.entries(pillarParsed.rawProbabilities || pillarParsed.probabilities)
     .filter(([pillar, prob]) => pillar !== primaryPillar && prob >= 0.20)
     .sort((a, b) => b[1] - a[1])
     .map(([pillar]) => pillar);
 
   const recommendedPillars = [primaryPillar, ...secondaryPillars];
-  if (needsWriteHarnessProb >= 0.60 && !recommendedPillars.includes('harness')) {
+  if (rawWriteHarnessProb >= 0.60 && !recommendedPillars.includes('harness')) {
     recommendedPillars.push('harness');
   }
 
   return {
     tier: selectedTier,
-    tierConfidence: tierParsed.probability,
+    tierConfidence: promotedBy === 'needs_cloud_escalation'
+      ? needsCloudEscalationProb
+      : promotedBy === 'needs_write_harness'
+        ? needsWriteHarnessProb
+        : tierParsed.probability,
+    classifierTierChoice: tierParsed.choice,
+    classifierTierConfidence: tierParsed.probability,
+    tierPromoted: Boolean(promotedBy),
+    ...(promotedBy ? { tierPromotedBy: promotedBy } : {}),
     primaryPillar,
     pillarConfidence: pillarParsed.probability,
     recommendedPillars,
@@ -440,7 +461,11 @@ export function createRouterEngine({ config = {} } = {}) {
     let reason = 'Fast local L1 heuristic match for lightweight or bounded query';
     let confidence = 0.92;
 
-    if (budget === 'frontier' || budget === 'l3' || explicitType === 'referee' || explicitType === 'security_audit') {
+    if (budget === 'local_only' || budget === 'l1') {
+      selectedKey = 'L1_FAST_LOCAL';
+      reason = 'Strict L1 fast local budget constraint';
+      confidence = 0.99;
+    } else if (budget === 'frontier' || budget === 'l3' || explicitType === 'referee' || explicitType === 'security_audit') {
       selectedKey = 'L3_FRONTIER_REFEREE';
       reason = 'Explicit frontier/referee tier or security audit escalation';
       confidence = 0.98;
@@ -452,10 +477,6 @@ export function createRouterEngine({ config = {} } = {}) {
       selectedKey = 'L2_LOCAL_REASONING';
       reason = '1st-Chair local reasoning specialist requested';
       confidence = 0.96;
-    } else if (budget === 'local_only' || budget === 'l1') {
-      selectedKey = 'L1_FAST_LOCAL';
-      reason = 'Strict L1 fast local budget constraint';
-      confidence = 0.99;
     } else if (L3_RE.test(text)) {
       selectedKey = 'L3_FRONTIER_REFEREE';
       reason = 'Detected high-stakes referee/security/compliance signal in prompt';

@@ -93,6 +93,12 @@ function extractLocatorSpan(fileContent, range) {
   return slice.join('\n');
 }
 
+function isRangeOutOfBounds(fileContent, range) {
+  if (!range) return false;
+  const lines = String(fileContent).split(/\r?\n/);
+  return range.startLine < 1 || range.startLine > lines.length || range.endLine > lines.length;
+}
+
 /**
  * Safely resolve a relative or absolute provenance file path inside workspaceRoot.
  * Returns null if the resolved path escapes workspaceRoot.
@@ -132,14 +138,34 @@ function computeProvenanceAnchorHash(provenance, workspaceRoot) {
 
   if (relFile) {
     const absPath = resolveSafeWorkspacePath(relFile, workspaceRoot);
-    if (absPath && fs.existsSync(absPath) && fs.statSync(absPath).isFile()) {
-      const fileContent = fs.readFileSync(absPath, 'utf8');
-      if (quoted) {
-        return sha256(quoted);
+    if (absPath) {
+      let realAbsPath = null;
+      try {
+        const canonicalRoot = fs.realpathSync(path.resolve(workspaceRoot));
+        const lstat = fs.lstatSync(absPath);
+        const resolved = fs.realpathSync(absPath);
+        if (
+          resolved !== canonicalRoot &&
+          resolved.startsWith(canonicalRoot + path.sep) &&
+          (lstat.isFile() || fs.statSync(resolved).isFile())
+        ) {
+          realAbsPath = resolved;
+        }
+      } catch {
+        realAbsPath = null;
       }
-      const range = parseLineLocator(locator);
-      const spanText = extractLocatorSpan(fileContent, range).trim();
-      return sha256(spanText);
+      if (realAbsPath) {
+        const fileContent = fs.readFileSync(realAbsPath, 'utf8');
+        if (quoted) {
+          return sha256(quoted);
+        }
+        const range = parseLineLocator(locator);
+        if (range && isRangeOutOfBounds(fileContent, range)) {
+          return sha256(`${relFile}:${locator}`);
+        }
+        const spanText = extractLocatorSpan(fileContent, range).trim();
+        return sha256(spanText);
+      }
     }
     return sha256(quoted || `${relFile}:${locator}`);
   }
@@ -238,6 +264,31 @@ function containsIdentifierToken(text, identifier) {
   if (!text || !identifier) return false;
   const re = new RegExp(`(?<![A-Za-z0-9_$])${escapeRegExpLiteral(identifier)}(?![A-Za-z0-9_$])`);
   return re.test(text);
+}
+
+function isDeclarationLineForSymbol(line, symbolName) {
+  const trimmed = String(line ?? '').trim();
+  if (!trimmed || !symbolName) return false;
+  if (/^(?:import\b|export\s+\{[^}]*\}\s*from\b|from\s+\S+\s+import\b|\/\/|\/\*|\*|#)/.test(trimmed)) {
+    return false;
+  }
+  const esc = escapeRegExpLiteral(symbolName);
+  const kwRe = new RegExp(
+    `(?:^|[\\s;{])(?:export\\s+)?(?:default\\s+)?(?:async\\s+)?(?:public\\s+|private\\s+|protected\\s+|static\\s+|final\\s+|abstract\\s+)*(?:function\\s*\\*?|class|interface|type|enum|def|fn|struct|record)\\s+${esc}\\b`
+  );
+  if (kwRe.test(trimmed)) return true;
+  const bindRe = new RegExp(`(?:^|[\\s;{])(?:export\\s+)?(?:const|let|var)\\s+${esc}\\s*=`);
+  if (bindRe.test(trimmed)) return true;
+  const methodRe = new RegExp(
+    `^(?:@[\\w.]+(?:\\([^)]*\\))?\\s+)*(?:(?:public|private|protected|static|final|synchronized|abstract|default|native|override|async)\\s+)+(?:[\\w$<>\\[\\],.?]+\\s+)?${esc}\\s*\\(`
+  );
+  return methodRe.test(trimmed);
+}
+
+function hasDeclarationForSymbol(text, symbolName) {
+  if (!text || !symbolName) return false;
+  const lines = String(text).split(/\r?\n/);
+  return lines.some((ln) => isDeclarationLineForSymbol(ln, symbolName));
 }
 
 function hasIgnoredRelocationSegment(relPosix) {
@@ -607,7 +658,7 @@ export function findCrossFileRelocationCandidate({
         for (const r of symRows) {
           const diskEntry = readEligibleCandidateFile(r.file_path);
           if (!diskEntry) continue;
-          if (!containsIdentifierToken(diskEntry.normalizedText, declSymbol)) continue;
+          if (!hasDeclarationForSymbol(diskEntry.normalizedText, declSymbol)) continue;
           if (!byRealFile.has(diskEntry.realFile)) {
             byRealFile.set(diskEntry.realFile, {
               file: diskEntry.file,
@@ -636,9 +687,12 @@ export function findCrossFileRelocationCandidate({
             startLine >= 1 && startLine <= diskLines.length
               ? diskLines.slice(startLine - 1, endLine).join('\n')
               : '';
-          if (!containsIdentifierToken(indexedSlice, declSymbol)) {
-            const foundIdx = diskLines.findIndex((ln) => containsIdentifierToken(ln, declSymbol));
-            startLine = foundIdx >= 0 ? foundIdx + 1 : 1;
+          if (!hasDeclarationForSymbol(indexedSlice, declSymbol)) {
+            const foundIdx = diskLines.findIndex((ln) => isDeclarationLineForSymbol(ln, declSymbol));
+            if (foundIdx < 0) {
+              return null;
+            }
+            startLine = foundIdx + 1;
             endLine = startLine;
           }
           const locator = startLine === endLine ? `L${startLine}` : `L${startLine}-L${endLine}`;
@@ -949,6 +1003,9 @@ export function evaluateSpanDrift(row, workspaceRoot, db = null) {
     }
 
     if (anchorHash) {
+      if (range && isRangeOutOfBounds(normalizedFileContent, range)) {
+        return { status: 'STALE_DRIFT' };
+      }
       const spanText = extractLocatorSpan(fileContent, range).trim();
       const currentHash = sha256(spanText);
       if (currentHash === anchorHash) {
@@ -1334,6 +1391,74 @@ export function createContextEngine({
     LIMIT 250
   `);
 
+  const selectActiveByCatStmt = db.prepare(`
+    SELECT
+      id,
+      category,
+      content,
+      status,
+      superseded_by,
+      revocation_reason,
+      provenance_file,
+      provenance_locator,
+      quoted_sentence,
+      anchor_hash,
+      embedding,
+      created_at,
+      updated_at
+    FROM context_memories
+    WHERE status = 'active' AND category = ?
+    ORDER BY id DESC
+    LIMIT 250
+  `);
+
+  const selectActiveRulesStmt = db.prepare(`
+    SELECT
+      id,
+      category,
+      content,
+      status,
+      superseded_by,
+      revocation_reason,
+      provenance_file,
+      provenance_locator,
+      quoted_sentence,
+      anchor_hash,
+      embedding,
+      created_at,
+      updated_at
+    FROM context_memories
+    WHERE status = 'active' AND category IN ('invariant', 'decision', 'blocker')
+    ORDER BY id DESC
+    LIMIT ?
+  `);
+
+  const selectActivePageStmt = db.prepare(`
+    SELECT
+      id,
+      category,
+      content,
+      status,
+      superseded_by,
+      revocation_reason,
+      provenance_file,
+      provenance_locator,
+      quoted_sentence,
+      anchor_hash,
+      created_at,
+      updated_at
+    FROM context_memories
+    WHERE status = 'active' AND id < ?
+    ORDER BY id DESC
+    LIMIT 250
+  `);
+
+  const countActiveEmbeddedStmt = db.prepare(`
+    SELECT COUNT(*) AS cnt
+    FROM context_memories
+    WHERE status = 'active' AND embedding IS NOT NULL AND embedding != ''
+  `);
+
   const selectActivePoolStmt = db.prepare(`
     SELECT
       id,
@@ -1422,7 +1547,7 @@ export function createContextEngine({
         superseded_by = ?,
         revocation_reason = ?,
         updated_at = datetime('now')
-    WHERE id = ?
+    WHERE id = ? AND status = 'active'
   `);
 
   const markInvalidatedStmt = db.prepare(`
@@ -1430,7 +1555,7 @@ export function createContextEngine({
     SET status = 'invalidated',
         revocation_reason = ?,
         updated_at = datetime('now')
-    WHERE id = ?
+    WHERE id = ? AND status = 'active'
   `);
 
   const maxScanLimit = Math.max(400, Number(process.env.KRUSCH_MAX_ACTIVE_SCAN) || 5000);
@@ -1572,6 +1697,8 @@ export function createContextEngine({
     const evalTerms = domainTerms.length > 0 ? domainTerms : queryTerms;
     const evalStems = [...new Set(evalTerms.map(stemToken))];
     const distinctiveStems = [...new Set(distinctiveTerms.map(stemToken))];
+    const shouldLoadLineage =
+      include_lineage === true || (include_lineage !== false && !isWildcard);
     const temporalMode =
       include_lineage === true ||
       (include_lineage !== false && !isWildcard && isTemporalOrLineageQuery(rawQuery));
@@ -1598,11 +1725,26 @@ export function createContextEngine({
       }
 
       if (isWildcard) {
-        const activeRows = selectActiveStmt.all();
+        const activeRows = normalizedCat
+          ? selectActiveByCatStmt.all(normalizedCat)
+          : selectActiveStmt.all();
         for (const r of activeRows) {
-          if (!normalizedCat || r.category === normalizedCat) {
-            candidateRowMap.set(Number(r.id), r);
-            rowMap.set(Number(r.id), r);
+          candidateRowMap.set(Number(r.id), r);
+          rowMap.set(Number(r.id), r);
+        }
+        if (include_lineage === true && hasSupersededStmt.get()) {
+          for (const sRow of selectAllSupersededStmt.all()) {
+            const sId = Number(sRow.id);
+            rowMap.set(sId, sRow);
+            if (sRow.superseded_by) {
+              const childId = Number(sRow.superseded_by);
+              if (
+                !parentByChildId.has(childId) ||
+                sId < Number(parentByChildId.get(childId).id)
+              ) {
+                parentByChildId.set(childId, sRow);
+              }
+            }
           }
         }
       } else {
@@ -1762,7 +1904,7 @@ export function createContextEngine({
       let lineage = r._lineageChain || null;
       if (
         !lineage &&
-        !isWildcard &&
+        shouldLoadLineage &&
         (r.superseded_by || r.status === 'superseded' || parentByChildId.has(Number(r.id)))
       ) {
         lineage = buildStackLineageChain(
@@ -1775,7 +1917,9 @@ export function createContextEngine({
         r._lineageChain = lineage;
       }
       r._lineageText =
-        lineage && lineage.length > 1 ? lineage.map((step) => step.content).join(' ') : '';
+        shouldLoadLineage && lineage && lineage.length > 1
+          ? lineage.map((step) => step.content).join(' ')
+          : '';
 
       const provMeta = `${r.provenance_file || ''} ${r.quoted_sentence || ''}`.trim();
       const cacheKey = `${r.id}:${r.category || ''}:${r.updated_at || ''}:${fnv1a32(`${r.content || ''}|${provMeta}|${r._lineageText || ''}`)}`;
@@ -2206,13 +2350,18 @@ export function createContextEngine({
       headerAndTimelineReserve = Math.max(0, targetReserve - stateDeduction);
     }
 
+    const reserveMarkdownChrome =
+      isLargeEpisodicStore || Boolean(include_markdown && tokenBudget >= 400);
+    const fixedHeaderReserve = reserveMarkdownChrome ? 45 : 0;
     const availableTokens = isLargeEpisodicStore
       ? Math.max(100, tokenBudget - stateDeduction - headerAndTimelineReserve)
-      : tokenBudget;
+      : reserveMarkdownChrome
+        ? Math.max(40, tokenBudget - stateDeduction - fixedHeaderReserve)
+        : tokenBudget;
 
     const packed = packStackTokenBudget(filteredCandidates, availableTokens, evalTerms, {
       condense,
-      markdownAccounting: isLargeEpisodicStore || Boolean(include_markdown && tokenBudget >= 400),
+      markdownAccounting: reserveMarkdownChrome,
       preserveOrder: isWildcard
     });
 
@@ -2224,7 +2373,7 @@ export function createContextEngine({
 
     const items = [];
     for (const cand of packed.packedItems) {
-      const { row, score, lineage, condensedContent } = cand;
+      const { row, score, lineage, condensedContent, isCondensed } = cand;
       const drift = evaluateSpanDrift(row, root, db);
       if (drift.status === 'VALID') driftSummary.valid += 1;
       else if (drift.status === 'HEALED_LINE_SHIFT') driftSummary.healed_line_shift += 1;
@@ -2233,12 +2382,12 @@ export function createContextEngine({
       items.push({
         id: Number(row.id),
         category: row.category,
-        content: packed.isLargeEpisodic ? condensedContent : row.content,
+        content: isCondensed ? condensedContent : row.content,
         status: row.status,
         score: Number(score.toFixed(3)),
         drift_status: drift.status,
         ...(drift.moved_candidate ? { moved_candidate: drift.moved_candidate } : {}),
-        ...(lineage ? { lineage } : {}),
+        ...(shouldLoadLineage && lineage ? { lineage } : {}),
         provenance: {
           file: row.provenance_file || null,
           locator: drift.current_locator || row.provenance_locator || null,
@@ -2403,29 +2552,46 @@ export function createContextEngine({
       }
     }
 
-    const totalMarkdownTokens =
-      packed.totalTokens +
-      estimateTokens(stateHeader) +
-      estimateTokens(statusSection) +
-      estimateTokens(timelineSection) +
-      estimateTokens(fixedHeaderSample);
-
-    const reportedTokensUsed = packed.isLargeEpisodic
-      ? Math.min(tokenBudget, totalMarkdownTokens)
+    let reportedTokensUsed = packed.isLargeEpisodic || include_markdown
+      ? estimateTokens(
+          `${stateHeader}# 🔍 Unified Context Retrieval: "${rawQuery}"${stateBadge}\n` +
+            `**Epistemic Status**: ${epistemicStatus} | **Tokens**: ~${tokenBudget} / Budget: ${tokenBudget} | ` +
+            `**Items Packed**: ${packed.packedCount} / ${filteredCandidates.length} candidates${unattestedBadge}\n\n` +
+            statusSection +
+            packed.contextText +
+            (timelineSection ? `\n---\n${timelineSection}` : '')
+        )
       : packed.totalTokens;
+
+    let renderedContextText = packed.contextText;
+    let renderedTimeline = timelineSection;
+    if ((packed.isLargeEpisodic || include_markdown) && reportedTokensUsed > tokenBudget && renderedTimeline) {
+      renderedTimeline = '';
+      reportedTokensUsed = estimateTokens(
+        `${stateHeader}# 🔍 Unified Context Retrieval: "${rawQuery}"${stateBadge}\n` +
+          `**Epistemic Status**: ${epistemicStatus} | **Tokens**: ~${tokenBudget} / Budget: ${tokenBudget} | ` +
+          `**Items Packed**: ${packed.packedCount} / ${filteredCandidates.length} candidates${unattestedBadge}\n\n` +
+          statusSection +
+          renderedContextText
+      );
+    }
 
     const retrievalBody =
       `# 🔍 Unified Context Retrieval: "${rawQuery}"${stateBadge}\n` +
       `**Epistemic Status**: ${epistemicStatus} | **Tokens**: ~${reportedTokensUsed} / Budget: ${tokenBudget} | ` +
       `**Items Packed**: ${packed.packedCount} / ${filteredCandidates.length} candidates${unattestedBadge}\n\n` +
       statusSection +
-      packed.contextText +
-      (timelineSection ? `\n---\n${timelineSection}` : '');
+      renderedContextText +
+      (renderedTimeline ? `\n---\n${renderedTimeline}` : '');
 
     const renderedMarkdown =
       isPureDialogueTranscript && stateHeader
         ? `${retrievalBody}\n---\n${stateHeader}`
         : `${stateHeader}${retrievalBody}`;
+
+    if (packed.isLargeEpisodic || include_markdown) {
+      reportedTokensUsed = estimateTokens(renderedMarkdown);
+    }
 
     const state = include_state
       ? {
@@ -2527,6 +2693,20 @@ export function createContextEngine({
       );
     }
 
+    if (existing.status !== 'active') {
+      return okEnvelope(
+        'krusch_context_revise',
+        `Memory #${numericId} is already ${existing.status} and cannot be revised again.`,
+        {
+          target_id: numericId,
+          status: existing.status,
+          ...(existing.superseded_by ? { superseded_by: Number(existing.superseded_by) } : {}),
+          error: `already_${existing.status}`
+        },
+        false
+      );
+    }
+
     const revocationReason = String(reason || 'Revised').trim();
 
     if (normalizedAction === 'supersede') {
@@ -2597,7 +2777,22 @@ export function createContextEngine({
           serializedEmbedding
         );
         newId = Number(insertResult.lastInsertRowid);
-        markSupersededStmt.run(newId, revocationReason, numericId);
+        const upd = markSupersededStmt.run(newId, revocationReason, numericId);
+        if (Number(upd?.changes || 0) !== 1) {
+          db.exec('ROLLBACK');
+          const latest = selectByIdStmt.get(numericId);
+          return okEnvelope(
+            'krusch_context_revise',
+            `Memory #${numericId} is no longer active and cannot be superseded.`,
+            {
+              target_id: numericId,
+              status: latest?.status || 'unknown',
+              ...(latest?.superseded_by ? { superseded_by: Number(latest.superseded_by) } : {}),
+              error: `already_${latest?.status || 'revised'}`
+            },
+            false
+          );
+        }
         if (hasProvenanceUpdate) {
           recordExplicitProvenanceReanchor(db, newId);
         }
@@ -2625,7 +2820,31 @@ export function createContextEngine({
       );
     }
 
-    markInvalidatedStmt.run(revocationReason, numericId);
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const upd = markInvalidatedStmt.run(revocationReason, numericId);
+      if (Number(upd?.changes || 0) !== 1) {
+        db.exec('ROLLBACK');
+        const latest = selectByIdStmt.get(numericId);
+        return okEnvelope(
+          'krusch_context_revise',
+          `Memory #${numericId} is no longer active and cannot be invalidated.`,
+          {
+            target_id: numericId,
+            status: latest?.status || 'unknown',
+            ...(latest?.superseded_by ? { superseded_by: Number(latest.superseded_by) } : {}),
+            error: `already_${latest?.status || 'revised'}`
+          },
+          false
+        );
+      }
+      db.exec('COMMIT');
+    } catch (err) {
+      try {
+        db.exec('ROLLBACK');
+      } catch {}
+      throw err;
+    }
     return okEnvelope(
       'krusch_context_revise',
       `Invalidated memory #${numericId}.`,
@@ -2672,14 +2891,7 @@ export function createContextEngine({
   } = {}) {
     const codeText = String(code ?? '');
     const filePathText = String(file_path ?? '').trim();
-    const activeRows = selectActivePoolStmt
-      .all(maxScanLimit)
-      .filter(
-        (row) =>
-          row.category === 'invariant' ||
-          row.category === 'decision' ||
-          row.category === 'blocker'
-      );
+    const activeRows = selectActiveRulesStmt.all(maxScanLimit);
 
     const findings = [];
     const { rules: coChangeRules, malformedRules } = extractMemoryCoChangeRules(activeRows);
@@ -2882,22 +3094,27 @@ export function createContextEngine({
       }
     }
 
-    const activeRows = selectActiveStmt.all();
     let driftedCount = 0;
     let relocatedCandidatesCount = 0;
     let healedCount = 0;
-    let embeddedCount = 0;
-    for (const row of activeRows) {
-      if (row.embedding) embeddedCount += 1;
-      const drift = evaluateSpanDrift(row, root, db);
-      if (drift.status === 'STALE_DRIFT') {
-        driftedCount += 1;
-        if (drift.moved_candidate) {
-          relocatedCandidatesCount += 1;
+    const embeddedCount = Number(countActiveEmbeddedStmt.get()?.cnt || 0);
+    let cursorId = Number.MAX_SAFE_INTEGER;
+    while (true) {
+      const pageRows = selectActivePageStmt.all(cursorId);
+      if (!pageRows || pageRows.length === 0) break;
+      for (const row of pageRows) {
+        const drift = evaluateSpanDrift(row, root, db);
+        if (drift.status === 'STALE_DRIFT') {
+          driftedCount += 1;
+          if (drift.moved_candidate) {
+            relocatedCandidatesCount += 1;
+          }
+        } else if (drift.status === 'HEALED_LINE_SHIFT') {
+          healedCount += 1;
         }
-      } else if (drift.status === 'HEALED_LINE_SHIFT') {
-        healedCount += 1;
       }
+      if (pageRows.length < 250) break;
+      cursorId = Number(pageRows[pageRows.length - 1].id);
     }
 
     const staleScan =

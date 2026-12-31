@@ -619,6 +619,17 @@ function formatTailwindArbitraryValue(val) {
   return normalized;
 }
 
+/**
+ * Normalize ASCII-case-insensitive CSS tokens to lowercase while preserving exact case
+ * inside CSS custom property identifiers (e.g. `var(--PanelWidth)`).
+ */
+function normalizeCssValuePreservingCustomProps(rawVal) {
+  return String(rawVal || '').replace(
+    /(--[A-Za-z0-9_-]+)|([A-Z]+)/g,
+    (match, customProp) => (customProp ? customProp : match.toLowerCase())
+  );
+}
+
 const SPACING_PX_MAP = {
   '0': '0',
   '0px': '0',
@@ -649,7 +660,9 @@ const SPACING_PX_MAP = {
  */
 function mapDeclarationToTailwind(prop, val) {
   const p = prop.toLowerCase().trim();
-  const v = val.toLowerCase().trim().replace(/!important$/, '').trim();
+  const rawVal = val.trim().replace(/\s*!important\s*$/i, '').trim();
+  const v = rawVal.toLowerCase();
+  const arbVal = normalizeCssValuePreservingCustomProps(rawVal);
   if (!p || !v) return null;
 
   if (p === 'display') {
@@ -713,7 +726,7 @@ function mapDeclarationToTailwind(prop, val) {
     if (v === 'auto' && prefix === 'm') return 'm-auto';
     const spacingToken = ownLookup(SPACING_PX_MAP, v);
     if (spacingToken !== null) return `${prefix}-${spacingToken}`;
-    const safeArb = formatTailwindArbitraryValue(v);
+    const safeArb = formatTailwindArbitraryValue(arbVal);
     return safeArb ? `${prefix}-[${safeArb}]` : null;
   }
 
@@ -737,7 +750,7 @@ function mapDeclarationToTailwind(prop, val) {
     };
     const mapped = ownLookup(map, v);
     if (mapped) return mapped;
-    const safeArb = formatTailwindArbitraryValue(v);
+    const safeArb = formatTailwindArbitraryValue(arbVal);
     return safeArb ? `rounded-[${safeArb}]` : null;
   }
 
@@ -771,7 +784,7 @@ function mapDeclarationToTailwind(prop, val) {
     if (v === '100%') return 'w-full';
     if (v === '100vw') return 'w-screen';
     if (v === 'auto') return 'w-auto';
-    const safeArb = formatTailwindArbitraryValue(v);
+    const safeArb = formatTailwindArbitraryValue(arbVal);
     return safeArb ? `w-[${safeArb}]` : null;
   }
 
@@ -779,7 +792,7 @@ function mapDeclarationToTailwind(prop, val) {
     if (v === '100%') return 'h-full';
     if (v === '100vh') return 'h-screen';
     if (v === 'auto') return 'h-auto';
-    const safeArb = formatTailwindArbitraryValue(v);
+    const safeArb = formatTailwindArbitraryValue(arbVal);
     return safeArb ? `h-[${safeArb}]` : null;
   }
 

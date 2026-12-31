@@ -241,20 +241,23 @@ export function detectStackConflicts(activeItems = [], domainTerms = []) {
 
       let numericConflict = false;
       if (!isLongDialogue && a.nums.length > 0 && b.nums.length > 0) {
-        const rawSetA = new Set(a.nums.map((n) => n.raw));
-        const rawSetB = new Set(b.nums.map((n) => n.raw));
-        const hasExactOverlap = [...rawSetA].some((n) => rawSetB.has(n));
-        if (!hasExactOverlap) {
-          const comparableMetric = a.nums.some((na) =>
-            b.nums.some(
-              (nb) =>
-                na.unit === nb.unit &&
-                (na.unit !== '' || [...na.context].some((c) => nb.context.has(c)) || subjectJaccard >= 0.45)
-            )
-          );
-          if (comparableMetric && (subjectJaccard >= 0.35 || sharedSubjects.length >= 3)) {
-            numericConflict = true;
+        const sharesContext = (na, nb) =>
+          [...na.context].some((c) => nb.context.has(c));
+        const hasConflictingMetric = a.nums.some((na) => {
+          const sameUnitPeers = b.nums.filter((nb) => nb.unit === na.unit);
+          if (sameUnitPeers.length === 0) return false;
+          const contextPeers = sameUnitPeers.filter((nb) => sharesContext(na, nb));
+          if (contextPeers.length > 0) {
+            const hasExactContextMatch = contextPeers.some((nb) => nb.raw === na.raw);
+            return !hasExactContextMatch && contextPeers.some((nb) => nb.raw !== na.raw);
           }
+          // When both entries have no contextual words (e.g. "limit 10s" vs "limit 20s"), compare by unit + subject similarity
+          const hasExactUnitMatch = sameUnitPeers.some((nb) => nb.raw === na.raw);
+          if (hasExactUnitMatch) return false;
+          return na.unit !== '' && (subjectJaccard >= 0.35 || sharedSubjects.length >= 3);
+        });
+        if (hasConflictingMetric && (subjectJaccard >= 0.35 || sharedSubjects.length >= 3)) {
+          numericConflict = true;
         }
       }
 

@@ -39,7 +39,7 @@ function tokenizeWordSet(text = '') {
     String(text)
       .toLowerCase()
       .split(/\W+/)
-      .filter((w) => w.length > 2)
+      .filter((w) => w.length > 2 || /^(?:[a-z]\d+|\d+[a-z]|\d+)$/i.test(w))
   );
 }
 
@@ -148,10 +148,13 @@ export function prunePreSynthesis(text = '', options = {}) {
     const uBudget = Math.floor(avail * uRatio);
     const aBudget = Math.max(30, avail - uBudget);
 
-    const uCondText =
-      maxChars <= 360
-        ? String(uRaw).replace(/```[\s\S]*?```/g, ' ')
-        : condenseCodeBlocks(uRaw, 5);
+    let uCondText;
+    if (maxChars <= 360) {
+      const proseOnly = String(uRaw).replace(/```[\s\S]*?```/g, ' ').replace(/\s+/g, ' ').trim();
+      uCondText = proseOnly || condenseCodeBlocks(uRaw, 2) || String(uRaw).trim().slice(0, uBudget);
+    } else {
+      uCondText = condenseCodeBlocks(uRaw, 5);
+    }
     const uCondensed = uCondText.replace(/\s+/g, ' ').trim();
     let uFinal;
     if (uCondensed.length <= uBudget) {

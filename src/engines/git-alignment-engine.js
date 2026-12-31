@@ -290,6 +290,8 @@ export function parseUnifiedDiffFiles(diffText, options = {}) {
   let current = null;
   let activeHunk = null;
   let oldLineCursor = 0;
+  let hunkOldRemaining = 0;
+  let hunkNewRemaining = 0;
 
   const finalizeCurrent = () => {
     if (!current) return;
@@ -297,6 +299,8 @@ export function parseUnifiedDiffFiles(diffText, options = {}) {
     if (!primaryPath) {
       current = null;
       activeHunk = null;
+      hunkOldRemaining = 0;
+      hunkNewRemaining = 0;
       return;
     }
     current.filePath = primaryPath;
@@ -317,6 +321,8 @@ export function parseUnifiedDiffFiles(diffText, options = {}) {
     entries.push(current);
     current = null;
     activeHunk = null;
+    hunkOldRemaining = 0;
+    hunkNewRemaining = 0;
   };
 
   const createBlankEntry = (oldPath = null, newPath = null) => ({
@@ -393,19 +399,22 @@ export function parseUnifiedDiffFiles(diffText, options = {}) {
       continue;
     }
 
-    // Plain `diff -u` header pair (`--- ...` followed by `+++ ...`) without `diff --git`
+    // Plain `diff -u` header pair (`--- ...` followed by `+++ ...`) ONLY outside active hunks
     if (
+      !activeHunk &&
       /^---\s+([^\t\r\n]+)/.test(line) &&
       i + 1 < lines.length &&
       /^\+\+\+\s+([^\t\r\n]+)/.test(lines[i + 1])
     ) {
-      if (current && (current.oldHunks.length > 0 || current.addedLines.length > 0)) {
+      if (current && (current.oldHunks.length > 0 || current.addedLines.length > 0 || current.isDeleted || current.isNew)) {
         finalizeCurrent();
       }
       if (!current) {
         current = createBlankEntry(null, null);
       }
       activeHunk = null;
+      hunkOldRemaining = 0;
+      hunkNewRemaining = 0;
       const rawOld = /^---\s+([^\t\r\n]+)/.exec(line)[1].trim();
       const rawNew = /^\+\+\+\s+([^\t\r\n]+)/.exec(lines[i + 1])[1].trim();
       if (rawOld === '/dev/null' || unquoteGitPath(rawOld) === '/dev/null') {
@@ -426,14 +435,19 @@ export function parseUnifiedDiffFiles(diffText, options = {}) {
       continue;
     }
 
-    const hunkMatch = /^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@/.exec(line);
+    const hunkMatch = !activeHunk
+      ? /^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@/.exec(line)
+      : null;
     if (hunkMatch) {
       if (!current) {
         current = createBlankEntry(null, null);
       }
       const oldStart = Number(hunkMatch[1]);
       const oldCount = hunkMatch[2] === undefined ? 1 : Number(hunkMatch[2]);
+      const newCount = hunkMatch[4] === undefined ? 1 : Number(hunkMatch[4]);
       oldLineCursor = oldStart;
+      hunkOldRemaining = oldCount;
+      hunkNewRemaining = newCount;
       if (current.oldPath && Number.isInteger(oldStart) && oldStart >= 1 && oldCount > 0) {
         const boundedEnd = oldStart + Math.min(oldCount, maxHunkLines) - 1;
         activeHunk = {
@@ -443,21 +457,24 @@ export function parseUnifiedDiffFiles(diffText, options = {}) {
           rewrittenLines: []
         };
         current.oldHunks.push(activeHunk);
-      } else {
+      } else if (oldCount > 0 || newCount > 0) {
         activeHunk = {
           startLine: oldStart,
           endLine: oldStart,
           count: 0,
           rewrittenLines: []
         };
+      } else {
+        activeHunk = null;
       }
       continue;
     }
 
     if (activeHunk && current) {
-      if (line.startsWith('+') && !line.startsWith('+++')) {
+      if (line.startsWith('+')) {
         current.addedLines.push(line.slice(1));
-      } else if (line.startsWith('-') && !line.startsWith('---')) {
+        hunkNewRemaining = Math.max(0, hunkNewRemaining - 1);
+      } else if (line.startsWith('-')) {
         if (
           current.oldPath &&
           oldLineCursor >= 1 &&
@@ -466,8 +483,14 @@ export function parseUnifiedDiffFiles(diffText, options = {}) {
           activeHunk.rewrittenLines.push(oldLineCursor);
         }
         oldLineCursor += 1;
+        hunkOldRemaining = Math.max(0, hunkOldRemaining - 1);
       } else if (line.startsWith(' ')) {
         oldLineCursor += 1;
+        hunkOldRemaining = Math.max(0, hunkOldRemaining - 1);
+        hunkNewRemaining = Math.max(0, hunkNewRemaining - 1);
+      }
+      if (hunkOldRemaining <= 0 && hunkNewRemaining <= 0) {
+        activeHunk = null;
       }
     }
   }
@@ -1001,7 +1024,7 @@ export function evaluateCoChangeRules({
   const touchedSet = new Set(extractTouchedFilesFromDiff(diff));
   if (Array.isArray(changedFiles)) {
     for (const rawFile of changedFiles) {
-      const norm = normalizeRepoRelativePath(rawFile, { stripDiffPrefix: true });
+      const norm = normalizeRepoRelativePath(rawFile, { stripDiffPrefix: false });
       if (norm) touchedSet.add(norm);
     }
   }
@@ -1165,9 +1188,6 @@ function resolveSafeWorkspaceRepoFile(candidatePath, workspaceCtx, { fromDiffHea
       }
     } else {
       candidates.push(path.resolve(workspaceCtx.realRoot, rawUnquoted));
-      if (/^[ab]\//.test(rawUnquoted)) {
-        candidates.push(path.resolve(workspaceCtx.realRoot, rawUnquoted.slice(2)));
-      }
     }
 
     // If diff paths are relative to a parent monorepo gitRoot while workspaceRoot is a sub-folder
@@ -1663,19 +1683,34 @@ export function findBlamedDiffMemories(
     for (const pf of parsedFiles) {
       if (targets.length >= MAX_BLAME_FILES) break;
       if (!pf.oldPath || pf.oldHunks.length === 0) continue;
-      const resolved = resolveSafeWorkspaceRepoFile(pf.oldPath, wsCtx, { fromDiffHeader: true });
+      // pf.oldPath has already been stripped once during parseUnifiedDiffFiles().
+      const resolved = resolveSafeWorkspaceRepoFile(pf.oldPath, wsCtx, { fromDiffHeader: false });
       if (!resolved) continue;
+
+      let preimageTotalLines = resolved.totalLines;
+      let hasHeadPreimage = false;
+      try {
+        const repoRelForGit = wsCtx.gitRoot
+          ? path.relative(wsCtx.gitRoot, resolved.absPath).replace(/\\/g, '/')
+          : resolved.wsRelPath;
+        const headText = runGitExec(['show', `HEAD:${repoRelForGit}`], wsCtx.realRoot, DEFAULT_BLAME_TIMEOUT_MS);
+        preimageTotalLines = headText.length === 0 ? 0 : headText.split(/\r?\n/).length;
+        hasHeadPreimage = true;
+      } catch {
+        hasHeadPreimage = false;
+      }
 
       const hunkRanges = pf.oldHunks.map((h) => [h.startLine, h.endLine]);
       const rewritten = pf.oldHunks.flatMap((h) => h.rewrittenLines);
       const preferredRanges =
         rewritten.length > 0 ? coalesceLineRanges(rewritten) : hunkRanges;
-      const clampedBlame = clampRangesToFileLength(preferredRanges, resolved.totalLines);
-      const clampedOverlap = clampRangesToFileLength(hunkRanges, resolved.totalLines);
+      const clampedBlame = clampRangesToFileLength(preferredRanges, preimageTotalLines);
+      const clampedOverlap = clampRangesToFileLength(hunkRanges, preimageTotalLines);
       if (clampedBlame.length === 0 && clampedOverlap.length === 0) continue;
 
       targets.push({
         resolved,
+        revision: hasHeadPreimage ? 'HEAD' : null,
         blameRanges: clampedBlame.length > 0 ? clampedBlame : clampedOverlap,
         overlapRanges: clampedOverlap.length > 0 ? clampedOverlap : clampedBlame
       });
@@ -1692,6 +1727,7 @@ export function findBlamedDiffMemories(
     if (clamped.length > 0) {
       targets.push({
         resolved,
+        revision: null,
         blameRanges: clamped,
         overlapRanges: clamped
       });
@@ -1710,8 +1746,9 @@ export function findBlamedDiffMemories(
     let commits = new Map();
     try {
       const rangeArgs = target.blameRanges.flatMap(([s, e]) => ['-L', `${s},${e}`]);
+      const revArgs = target.revision ? [target.revision] : [];
       const stdout = runGitExec(
-        ['blame', '-w', '-M', '--porcelain', ...rangeArgs, '--', target.resolved.wsRelPath],
+        ['blame', '-w', '-M', '--porcelain', ...rangeArgs, ...revArgs, '--', target.resolved.wsRelPath],
         wsCtx.realRoot,
         remaining
       );
@@ -2448,6 +2485,8 @@ function extractInspectableSegments(codeText) {
   let current = null;
   let pendingDeleted = false;
   let inHunk = false;
+  let hunkOldRemaining = 0;
+  let hunkNewRemaining = 0;
 
   const ensureCurrent = (fp = null) => {
     if (!current) {
@@ -2462,14 +2501,38 @@ function extractInspectableSegments(codeText) {
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
 
-    if (line.startsWith('diff --git ')) {
+    if (!inHunk && line.startsWith('diff --git ')) {
       current = null;
       pendingDeleted = false;
       inHunk = false;
+      hunkOldRemaining = 0;
+      hunkNewRemaining = 0;
       const pair = splitDiffGitHeaderPair(line.slice(11));
       const newP = pair ? normalizeRepoRelativePath(pair[1], { stripDiffPrefix: true }) : null;
       const oldP = pair ? normalizeRepoRelativePath(pair[0], { stripDiffPrefix: true }) : null;
       ensureCurrent(newP || oldP);
+      continue;
+    }
+
+    if (
+      !inHunk &&
+      /^---\s+([^\t\r\n]+)/.test(line) &&
+      i + 1 < lines.length &&
+      /^\+\+\+\s+([^\t\r\n]+)/.test(lines[i + 1])
+    ) {
+      current = null;
+      pendingDeleted = false;
+      inHunk = false;
+      hunkOldRemaining = 0;
+      hunkNewRemaining = 0;
+      const rawNew = /^\+\+\+\s+([^\t\r\n]+)/.exec(lines[i + 1])[1].trim();
+      if (rawNew === '/dev/null' || unquoteGitPath(rawNew) === '/dev/null') {
+        pendingDeleted = true;
+      } else {
+        const norm = normalizeRepoRelativePath(rawNew, { stripDiffPrefix: true });
+        if (norm) ensureCurrent(norm);
+      }
+      i += 1;
       continue;
     }
 
@@ -2485,22 +2548,40 @@ function extractInspectableSegments(codeText) {
       continue;
     }
 
-    if (/^@@\s+-\d+/.test(line)) {
-      inHunk = true;
+    const hunkHeader = !inHunk ? /^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@/.exec(line) : null;
+    if (hunkHeader) {
+      const oldCount = hunkHeader[2] === undefined ? 1 : Number(hunkHeader[2]);
+      const newCount = hunkHeader[4] === undefined ? 1 : Number(hunkHeader[4]);
+      hunkOldRemaining = oldCount;
+      hunkNewRemaining = newCount;
+      inHunk = oldCount > 0 || newCount > 0;
       if (!pendingDeleted) ensureCurrent(null);
       continue;
     }
 
-    if (!inHunk || pendingDeleted) continue;
+    if (!inHunk) continue;
 
-    if (line.startsWith('+') && !line.startsWith('+++')) {
-      const seg = ensureCurrent(null);
-      const body = line.slice(1);
-      seg.addedLines.push(body);
-      seg.survivingLines.push(body);
+    if (line.startsWith('+')) {
+      if (!pendingDeleted) {
+        const seg = ensureCurrent(null);
+        const body = line.slice(1);
+        seg.addedLines.push(body);
+        seg.survivingLines.push(body);
+      }
+      hunkNewRemaining = Math.max(0, hunkNewRemaining - 1);
+    } else if (line.startsWith('-')) {
+      hunkOldRemaining = Math.max(0, hunkOldRemaining - 1);
     } else if (line.startsWith(' ')) {
-      const seg = ensureCurrent(null);
-      seg.survivingLines.push(line.slice(1));
+      if (!pendingDeleted) {
+        const seg = ensureCurrent(null);
+        seg.survivingLines.push(line.slice(1));
+      }
+      hunkOldRemaining = Math.max(0, hunkOldRemaining - 1);
+      hunkNewRemaining = Math.max(0, hunkNewRemaining - 1);
+    }
+
+    if (hunkOldRemaining <= 0 && hunkNewRemaining <= 0) {
+      inHunk = false;
     }
   }
 

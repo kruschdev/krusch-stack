@@ -190,7 +190,7 @@ const EMAIL_RE = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z
 const URL_RE = /\bhttps?:\/\/[^\s"'<>)\]]+/gi;
 const UUID_RE = /\b[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b/gi;
 const CHANNEL_HASH_RE = /(?:^|[\s(['"`])#([a-z0-9][a-z0-9_-]{0,79})\b/gi;
-const FILE_PATH_RE = /(?:^|[\s(['"`])((?:\.{1,2}\/|~\/|\/[A-Za-z0-9_.-]+\/)[A-Za-z0-9_./-]+|(?<![A-Za-z0-9_./-])[A-Za-z0-9_.-]+\.(?:js|mjs|cjs|ts|tsx|jsx|py|php|java|cs|go|rb|rs|kt|json|yaml|yml|toml|md|sql|sh|csv|pdf|html|css))\b/g;
+const FILE_PATH_RE = /(?:^|[\s(['"`])((?:\.{1,2}\/|~\/|\/[A-Za-z0-9_.-]+\/)[A-Za-z0-9_./-]+|(?:[A-Za-z0-9_.-]+\/)*[A-Za-z0-9_.-]+\.(?:js|mjs|cjs|ts|tsx|jsx|py|php|java|cs|go|rb|rs|kt|json|yaml|yml|toml|md|sql|sh|csv|pdf|html|css))\b/g;
 const REPO_SLUG_RE = /(?:^|[\s(['"`])([A-Za-z0-9_.-]{2,64}\/[A-Za-z0-9_.-]{2,64})(?=$|[\s)\]'":;,!?])/g;
 const HEX_SHA_RE = /\b[0-9a-f]{7,40}\b/gi;
 const TASK_ID_LITERAL_RE = /\btask[-_][A-Za-z0-9_-]{2,64}\b/gi;
@@ -877,8 +877,19 @@ export function createToolGraph(tools = [], options = {}) {
 
   function resolvePrerequisiteChain(toolName, satisfiedTypes, scoreMap, allowedComponent, visitedTools = new Set(), depth = 0) {
     const node = graph.nodeByName.get(toolName);
-    if (!node || depth >= maxDepth) {
-      return { feasible: true, steps: [] };
+    if (!node) {
+      return { feasible: false, steps: [], reason: 'unknown_tool' };
+    }
+    if (depth >= maxDepth) {
+      const hasUnmetWithProducer = getEffectiveConsumes(node).some((reqType) => {
+        if (satisfiedTypes.has(reqType)) return false;
+        const bareSuffix = reqType.includes('.') ? reqType.split('.').slice(1).join('.') : reqType;
+        if (satisfiedTypes.has(bareSuffix) && SHARED_TYPE_SET.has(bareSuffix)) return false;
+        return (graph.producersByType.get(reqType) || []).length > 0;
+      });
+      return hasUnmetWithProducer
+        ? { feasible: false, steps: [], reason: 'max_depth' }
+        : { feasible: true, steps: [] };
     }
 
     const nextVisited = new Set(visitedTools);
@@ -895,16 +906,20 @@ export function createToolGraph(tools = [], options = {}) {
         continue;
       }
 
-      const candidateProducers = (graph.producersByType.get(reqType) || [])
-        .filter((pName) => !nextVisited.has(pName))
+      const allProducers = (graph.producersByType.get(reqType) || [])
         .filter((pName) => {
           if (!allowedComponent) return true;
           const pNode = graph.nodeByName.get(pName);
           return pNode && pNode.component === allowedComponent;
         });
 
-      if (candidateProducers.length === 0) {
+      if (allProducers.length === 0) {
         continue;
+      }
+
+      const candidateProducers = allProducers.filter((pName) => !nextVisited.has(pName));
+      if (candidateProducers.length === 0) {
+        return { feasible: false, steps: [], reason: 'cycle', missingType: reqType };
       }
 
       let bestPlan = null;
@@ -951,27 +966,29 @@ export function createToolGraph(tools = [], options = {}) {
         }
       }
 
-      if (bestPlan) {
-        for (const sub of bestPlan.subSteps) {
-          if (!steps.some((s) => s.toolName === sub.toolName)) {
-            steps.push(sub);
-            const sNode = graph.nodeByName.get(sub.toolName);
-            if (sNode) {
-              for (const outT of sNode.produces) localSatisfied.add(outT);
-            }
+      if (!bestPlan) {
+        return { feasible: false, steps: [], reason: 'infeasible_prerequisite', missingType: reqType };
+      }
+
+      for (const sub of bestPlan.subSteps) {
+        if (!steps.some((s) => s.toolName === sub.toolName)) {
+          steps.push(sub);
+          const sNode = graph.nodeByName.get(sub.toolName);
+          if (sNode) {
+            for (const outT of sNode.produces) localSatisfied.add(outT);
           }
         }
-        if (!steps.some((s) => s.toolName === bestPlan.prodName)) {
-          steps.push({
-            toolName: bestPlan.prodName,
-            produces: reqType,
-            forTool: toolName,
-            depth: depth + 1
-          });
-        }
-        for (const outT of bestPlan.prodNode.produces) {
-          localSatisfied.add(outT);
-        }
+      }
+      if (!steps.some((s) => s.toolName === bestPlan.prodName)) {
+        steps.push({
+          toolName: bestPlan.prodName,
+          produces: reqType,
+          forTool: toolName,
+          depth: depth + 1
+        });
+      }
+      for (const outT of bestPlan.prodNode.produces) {
+        localSatisfied.add(outT);
       }
     }
 
@@ -1121,6 +1138,7 @@ export function createToolGraph(tools = [], options = {}) {
     }
 
     const selectedMap = new Map();
+    const missingPrerequisites = [];
 
     const admitBundle = (primaryName, isClauseAnchor) => {
       if (selectedMap.has(primaryName)) return true;
@@ -1132,13 +1150,22 @@ export function createToolGraph(tools = [], options = {}) {
         combinedScores,
         allowedComponent
       );
+      if (!chain.feasible) {
+        missingPrerequisites.push({
+          forTool: primaryName,
+          reason: chain.reason || 'infeasible_prerequisite',
+          ...(chain.missingType ? { missingType: chain.missingType } : {})
+        });
+      }
       const missingSteps = chain.steps.filter((s) => !selectedMap.has(s.toolName));
       const neededSlots = missingSteps.length + 1;
 
       if (selectedMap.size + neededSlots > effectiveBudget) {
         if (selectedMap.size === 0) {
           const maxPrereqs = Math.max(0, effectiveBudget - 1);
-          for (const step of missingSteps.slice(0, maxPrereqs)) {
+          const admittedSteps = missingSteps.slice(0, maxPrereqs);
+          const droppedSteps = missingSteps.slice(maxPrereqs);
+          for (const step of admittedSteps) {
             const sNode = graph.nodeByName.get(step.toolName);
             selectedMap.set(step.toolName, {
               node: sNode,
@@ -1151,6 +1178,14 @@ export function createToolGraph(tools = [], options = {}) {
             });
             for (const pType of sNode.produces) satisfiedTypes.add(pType);
           }
+          for (const dropped of droppedSteps) {
+            missingPrerequisites.push({
+              toolName: dropped.toolName,
+              produces: dropped.produces,
+              forTool: dropped.forTool,
+              reason: 'budget_exhausted'
+            });
+          }
           const pNode = graph.nodeByName.get(primaryName);
           selectedMap.set(primaryName, {
             node: pNode,
@@ -1159,10 +1194,13 @@ export function createToolGraph(tools = [], options = {}) {
               score: Math.round((combinedScores.get(primaryName) || 0) * 1000) / 1000,
               matchedTerms: matchedTermsByTool.get(primaryName) || [],
               intentBoost: Math.round((intentBoostByTool.get(primaryName) || 0) * 1000) / 1000,
-              clauseAnchor: Boolean(isClauseAnchor)
+              clauseAnchor: Boolean(isClauseAnchor),
+              ...(droppedSteps.length > 0 ? { incompletePrerequisites: true } : {})
             }
           });
-          for (const pType of pNode.produces) satisfiedTypes.add(pType);
+          if (droppedSteps.length === 0 && chain.feasible) {
+            for (const pType of pNode.produces) satisfiedTypes.add(pType);
+          }
           return true;
         }
         return false;
@@ -1289,9 +1327,10 @@ export function createToolGraph(tools = [], options = {}) {
       inputSchema: node.rawTool.inputSchema || { type: 'object', properties: {} }
     }));
 
+    const hasIncomplete = missingPrerequisites.length > 0;
     return okEnvelope(
       'tool_graph.find_tools',
-      `Selected ${toolsOut.length}/${graph.nodes.length} tools (${tokenReductionPct}% schema byte reduction)`,
+      `Selected ${toolsOut.length}/${graph.nodes.length} tools (${tokenReductionPct}% schema byte reduction)${hasIncomplete ? ` [incomplete: ${missingPrerequisites.length} unresolved prerequisite(s)]` : ''}`,
       {
         task,
         intentSignature,
@@ -1301,6 +1340,7 @@ export function createToolGraph(tools = [], options = {}) {
         totalCatalogTools: graph.nodes.length,
         selectedTools: toolsOut.map((t) => t.name),
         tools: toolsOut,
+        ...(hasIncomplete ? { incomplete: true, missingPrerequisites } : { incomplete: false }),
         metrics: {
           fullCatalogSchemaBytes,
           selectedSchemaBytes,
@@ -1563,9 +1603,44 @@ export function createToolGraph(tools = [], options = {}) {
       );
     }
 
+    const requiredSchemaArgs = Array.isArray(node.rawTool?.inputSchema?.required)
+      ? node.rawTool.inputSchema.required.filter((k) => typeof k === 'string' && k.length > 0)
+      : [];
+    const missingRequired = requiredSchemaArgs.filter(
+      (k) => !Object.hasOwn(safeArgs, k) || safeArgs[k] === undefined
+    );
+    if (missingRequired.length > 0) {
+      return errorEnvelope(
+        'MISSING_REQUIRED_ARGUMENT',
+        `Tool "${cleanName}" is missing required argument(s): ${missingRequired.join(', ')}`,
+        { toolName: cleanName, missing: missingRequired },
+        'tool_graph.call_tool'
+      );
+    }
+
     try {
       if (typeof handler === 'function') {
         const result = await handler(safeArgs);
+        if (
+          result &&
+          typeof result === 'object' &&
+          !Array.isArray(result) &&
+          typeof result.ok === 'boolean' &&
+          typeof result.tool === 'string' &&
+          typeof result.summary === 'string'
+        ) {
+          return result.data !== undefined || result.error !== undefined
+            ? result
+            : { ...result, data: {} };
+        }
+        if (result && typeof result === 'object' && !Array.isArray(result) && result.ok === false) {
+          return errorEnvelope(
+            result.error?.code || 'TOOL_EXECUTION_FAILED',
+            String(result.summary || result.error?.message || result.error || `Tool ${cleanName} returned ok: false`),
+            { toolName: cleanName, result },
+            'tool_graph.call_tool'
+          );
+        }
         return okEnvelope(
           'tool_graph.call_tool',
           `Executed deferred tool ${cleanName}`,
