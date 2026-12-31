@@ -1111,4 +1111,115 @@ describe('Dual-Audit Lens 1 Regression Suite (Transport, Persistence, CLI & Inst
       fs.rmSync(ws, { recursive: true, force: true });
     }
   });
+
+  test('R05-1: Concurrent AGENTS.md creation after .mcp.json rename is preserved via exclusive wx create', () => {
+    const ws = makeTempDir('krusch-l1-r05-agents-');
+    const origRenameSync = fs.renameSync;
+    try {
+      const claudePath = path.join(ws, '.mcp.json');
+      const agentsMdPath = path.join(ws, '.agent', 'AGENTS.md');
+      const userAgentsContent = '# User Authored AGENTS.md\n\nDo not overwrite this file.\n';
+
+      const dryRes = writeIdeConfigs({
+        targetDir: ws,
+        ide: 'claude',
+        profile: 'coding-agent',
+        dryRun: true
+      });
+      assert.equal(dryRes.ok, true);
+      assert.equal(fs.existsSync(agentsMdPath), false);
+
+      let injected = false;
+      fs.renameSync = (src, dest) => {
+        origRenameSync.call(fs, src, dest);
+        if (!injected && path.resolve(String(dest)) === path.resolve(claudePath)) {
+          injected = true;
+          fs.mkdirSync(path.dirname(agentsMdPath), { recursive: true });
+          fs.writeFileSync(agentsMdPath, userAgentsContent, 'utf8');
+        }
+      };
+
+      const committed = dryRes.commit();
+      assert.equal(injected, true);
+      assert.equal(committed.ok, true);
+      assert.equal(committed.data.agents_md_created, false);
+      assert.equal(committed.data.files_written.includes(agentsMdPath), false);
+      assert.equal(committed.filesWritten.includes(agentsMdPath), false);
+      assert.equal(committed.data.files_written.includes(claudePath), true);
+      assert.equal(fs.readFileSync(agentsMdPath, 'utf8'), userAgentsContent);
+    } finally {
+      fs.renameSync = origRenameSync;
+      fs.rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  test('R05-2: CLI init exits non-zero and reports IDE_CONFIG_PREFLIGHT_STALE when target changes between preflight and commit', () => {
+    const runWithStaleTarget = (extraArgs) => {
+      const ws = makeTempDir('krusch-l1-r05-cli-');
+      try {
+        const claudePath = path.join(ws, '.mcp.json');
+        const intervening = JSON.stringify({
+          mcpServers: {
+            'custom-user-server': { command: 'node', args: ['intervening.js'] }
+          }
+        }, null, 2);
+        const hookPath = path.join(ws, 'inject-stale.mjs');
+        fs.writeFileSync(
+          hookPath,
+          [
+            "import fs from 'node:fs';",
+            "import path from 'node:path';",
+            `const target = path.resolve(${JSON.stringify(claudePath)});`,
+            `const payload = ${JSON.stringify(intervening)};`,
+            'const origReadFileSync = fs.readFileSync;',
+            'let reads = 0;',
+            'fs.readFileSync = function patchedReadFileSync(filePath, ...rest) {',
+            "  if (typeof filePath === 'string' && path.resolve(filePath) === target) {",
+            '    reads += 1;',
+            '    if (reads === 2) {',
+            "      fs.writeFileSync(target, payload, 'utf8');",
+            '    }',
+            '  }',
+            '  return origReadFileSync.call(this, filePath, ...rest);',
+            '};'
+          ].join('\n'),
+          'utf8'
+        );
+
+        const cliRes = spawnSync(
+          process.execPath,
+          ['--import', `file://${hookPath}`, CLI_PATH, 'init', '--ide', 'claude', '--workspace', ws, ...extraArgs],
+          { encoding: 'utf8' }
+        );
+        return {
+          cliRes,
+          intervening,
+          targetExists: fs.existsSync(claudePath),
+          targetText: fs.existsSync(claudePath) ? fs.readFileSync(claudePath, 'utf8') : null,
+          agentsExists: fs.existsSync(path.join(ws, '.agent', 'AGENTS.md'))
+        };
+      } finally {
+        fs.rmSync(ws, { recursive: true, force: true });
+      }
+    };
+
+    // JSON mode
+    const jsonRun = runWithStaleTarget(['--json']);
+    assert.equal(jsonRun.cliRes.status, 1);
+    const jsonPayload = JSON.parse(jsonRun.cliRes.stdout);
+    assert.equal(jsonPayload.ok, false);
+    assert.equal(jsonPayload.data.error, 'IDE_CONFIG_PREFLIGHT_STALE');
+    assert.equal(jsonPayload.data.code, 'IDE_CONFIG_PREFLIGHT_STALE');
+    assert.equal(jsonRun.targetExists, true);
+    assert.equal(jsonRun.targetText, jsonRun.intervening);
+    assert.equal(jsonRun.agentsExists, false);
+
+    // Human-readable stderr mode
+    const textRun = runWithStaleTarget([]);
+    assert.equal(textRun.cliRes.status, 1);
+    assert.match(textRun.cliRes.stderr, /Error:.*changed after preflight validation/);
+    assert.equal(textRun.targetExists, true);
+    assert.equal(textRun.targetText, textRun.intervening);
+    assert.equal(textRun.agentsExists, false);
+  });
 });

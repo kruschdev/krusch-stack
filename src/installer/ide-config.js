@@ -836,17 +836,22 @@ export function writeIdeConfigs({
     let agentsMdCreated = false;
     if (!agentsSnapshot.existed) {
       fs.mkdirSync(path.dirname(agentsMdPath), { recursive: true });
-      fs.writeFileSync(
-        agentsMdPath,
-        buildDefaultAgentsMd({
-          mode: normalizedMode,
-          profile: normalizedProfile,
-          includeExtended
-        }),
-        'utf8'
-      );
-      agentsMdCreated = true;
-      filesWritten.push(agentsMdPath);
+      try {
+        fs.writeFileSync(
+          agentsMdPath,
+          buildDefaultAgentsMd({
+            mode: normalizedMode,
+            profile: normalizedProfile,
+            includeExtended
+          }),
+          { encoding: 'utf8', flag: 'wx' }
+        );
+        agentsMdCreated = true;
+        filesWritten.push(agentsMdPath);
+      } catch (err) {
+        if (err?.code !== 'EEXIST') throw err;
+        agentsMdCreated = false;
+      }
     }
 
     const envelope = okEnvelope(

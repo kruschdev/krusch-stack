@@ -1389,6 +1389,15 @@ async function main() {
       ephemeral: flags.ephemeral
     });
     const ideRes = preflightRes.commit();
+    if (!ideRes.ok) {
+      if (flags.json) {
+        console.log(JSON.stringify(ideRes, null, 2));
+      } else {
+        console.error(`Error: ${ideRes.summary}`);
+      }
+      process.exitCode = 1;
+      return;
+    }
     const docRes = stack.doctor();
     const activeToolCount = getStackTools({
       profile: flags.profile,
