@@ -755,3 +755,24 @@ export function verifySealedBrickBundle(
     }
   );
 }
+
+/**
+ * Map a brick blueprint `language` hint to its vendored entry filename.
+ * Preserves CB-08: omitted or unrecognized language defaults to `index.js`.
+ *
+ * @param {unknown} language
+ * @returns {'index.js' | 'index.ts' | 'index.tsx' | 'index.py'}
+ */
+export function resolveBrickEntryFileName(language) {
+  const raw = typeof language === 'string' ? language.trim().toLowerCase() : '';
+  if (raw === 'ts' || raw === 'typescript' || raw === 'mts' || raw === 'cts') {
+    return 'index.ts';
+  }
+  if (raw === 'tsx') {
+    return 'index.tsx';
+  }
+  if (raw === 'py' || raw === 'python') {
+    return 'index.py';
+  }
+  return 'index.js';
+}

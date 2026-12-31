@@ -53,6 +53,7 @@ import {
   computeBrickMetadataHash,
   derivePublicKeyId,
   generateEd25519BrickKeys,
+  resolveBrickEntryFileName,
   verifySealedBrickBundle
 } from './brick-exchange/seal-crypto.js';
 import {
@@ -860,6 +861,7 @@ function transpileBrickSourceToCjs(source) {
   let braceDepth = 0;
   let parenDepth = 0;
   let bracketDepth = 0;
+  let ternaryDepth = 0;
   let stmtBoundary = true;
   let pendingBlockBrace = false;
   let pendingDeclHeader = false;
@@ -867,6 +869,7 @@ function transpileBrickSourceToCjs(source) {
   const braceStack = [];
   const parenStack = [];
   const templateBraceStack = [];
+  const exprTernaryStack = [];
 
   while (i < len) {
     const ch = code[i];
@@ -918,7 +921,12 @@ function transpileBrickSourceToCjs(source) {
       pendingClassDecl = false;
       const prevLen = templateBraceStack.length;
       i = consumeTemplateBody(code, i + 1, [], templateBraceStack, braceDepth);
-      canStartRegex = templateBraceStack.length > prevLen;
+      const openedExpr = templateBraceStack.length > prevLen;
+      if (openedExpr) {
+        exprTernaryStack.push(ternaryDepth);
+        ternaryDepth = 0;
+      }
+      canStartRegex = openedExpr;
       stmtBoundary = false;
       continue;
     }
@@ -928,6 +936,7 @@ function transpileBrickSourceToCjs(source) {
       braceDepth === templateBraceStack[templateBraceStack.length - 1]
     ) {
       templateBraceStack.pop();
+      ternaryDepth = exprTernaryStack.length > 0 ? exprTernaryStack.pop() : 0;
       afterPropertyDot = false;
       pendingControlKeyword = null;
       pendingBlockBrace = false;
@@ -935,7 +944,12 @@ function transpileBrickSourceToCjs(source) {
       pendingClassDecl = false;
       const prevLen = templateBraceStack.length;
       i = consumeTemplateBody(code, i + 1, [], templateBraceStack, braceDepth);
-      canStartRegex = templateBraceStack.length > prevLen;
+      const openedExpr = templateBraceStack.length > prevLen;
+      if (openedExpr) {
+        exprTernaryStack.push(ternaryDepth);
+        ternaryDepth = 0;
+      }
+      canStartRegex = openedExpr;
       stmtBoundary = false;
       continue;
     }
@@ -1218,6 +1232,8 @@ function transpileBrickSourceToCjs(source) {
             ? 'decl-header'
             : 'expr';
       parenStack.push(frameKind);
+      exprTernaryStack.push(ternaryDepth);
+      ternaryDepth = 0;
       pendingControlKeyword = null;
       pendingDeclHeader = false;
       pendingBlockBrace = false;
@@ -1232,6 +1248,7 @@ function transpileBrickSourceToCjs(source) {
     if (ch === ')') {
       parenDepth = Math.max(0, parenDepth - 1);
       const frame = parenStack.length > 0 ? parenStack.pop() : 'expr';
+      ternaryDepth = exprTernaryStack.length > 0 ? exprTernaryStack.pop() : 0;
       if (frame === 'control-header') {
         canStartRegex = true;
         pendingBlockBrace = true;
@@ -1252,6 +1269,8 @@ function transpileBrickSourceToCjs(source) {
     if (ch === '{') {
       const isBlockBrace = pendingBlockBrace || pendingClassDecl || stmtBoundary;
       braceStack.push(isBlockBrace ? 'block' : 'expr');
+      exprTernaryStack.push(ternaryDepth);
+      ternaryDepth = 0;
       braceDepth += 1;
       pendingBlockBrace = false;
       pendingDeclHeader = false;
@@ -1261,6 +1280,7 @@ function transpileBrickSourceToCjs(source) {
     } else if (ch === '}') {
       braceDepth = Math.max(0, braceDepth - 1);
       const braceKind = braceStack.length > 0 ? braceStack.pop() : 'block';
+      ternaryDepth = exprTernaryStack.length > 0 ? exprTernaryStack.pop() : 0;
       pendingBlockBrace = false;
       pendingDeclHeader = false;
       pendingClassDecl = false;
@@ -1268,6 +1288,7 @@ function transpileBrickSourceToCjs(source) {
       canStartRegex = isBlockClose;
       stmtBoundary = isBlockClose;
     } else if (ch === ';') {
+      ternaryDepth = 0;
       pendingBlockBrace = false;
       pendingDeclHeader = false;
       pendingClassDecl = false;
@@ -1278,16 +1299,20 @@ function transpileBrickSourceToCjs(source) {
       stmtBoundary = false;
     } else if (ch === '[') {
       bracketDepth += 1;
+      exprTernaryStack.push(ternaryDepth);
+      ternaryDepth = 0;
       pendingBlockBrace = false;
       pendingDeclHeader = false;
-      pendingClassDecl = false;
       canStartRegex = true;
       stmtBoundary = false;
     } else if (ch === ']') {
       bracketDepth = Math.max(0, bracketDepth - 1);
+      ternaryDepth = exprTernaryStack.length > 0 ? exprTernaryStack.pop() : 0;
       pendingBlockBrace = false;
       pendingDeclHeader = false;
-      pendingClassDecl = false;
+      if (parenStack.length === 0 && bracketDepth === 0) {
+        pendingClassDecl = false;
+      }
       canStartRegex = false;
       stmtBoundary = false;
     } else if ((ch === '+' && next === '+') || (ch === '-' && next === '-')) {
@@ -1298,10 +1323,43 @@ function transpileBrickSourceToCjs(source) {
       canStartRegex = false;
       stmtBoundary = false;
       continue;
+    } else if (ch === '?' && next === '?') {
+      i += 2;
+      pendingBlockBrace = false;
+      pendingDeclHeader = false;
+      if (parenStack.length === 0 && bracketDepth === 0) {
+        pendingClassDecl = false;
+      }
+      canStartRegex = true;
+      stmtBoundary = false;
+      continue;
+    } else if (ch === '?') {
+      ternaryDepth += 1;
+      pendingBlockBrace = false;
+      pendingDeclHeader = false;
+      if (parenStack.length === 0 && bracketDepth === 0) {
+        pendingClassDecl = false;
+      }
+      canStartRegex = true;
+      stmtBoundary = false;
+    } else if (ch === ':') {
+      pendingBlockBrace = false;
+      pendingDeclHeader = false;
+      if (parenStack.length === 0 && bracketDepth === 0) {
+        pendingClassDecl = false;
+      }
+      if (ternaryDepth > 0) {
+        ternaryDepth -= 1;
+        stmtBoundary = false;
+      } else {
+        const inBlockFrame = braceStack.length === 0 || braceStack[braceStack.length - 1] === 'block';
+        stmtBoundary = inBlockFrame && parenStack.length === 0 && bracketDepth === 0;
+      }
+      canStartRegex = true;
     } else {
       pendingBlockBrace = false;
       pendingDeclHeader = false;
-      if (ch === ',' || ch === '=' || ch === ':' || ch === '?') {
+      if ((ch === ',' || ch === '=') && parenStack.length === 0 && bracketDepth === 0) {
         pendingClassDecl = false;
       }
       canStartRegex = true;
@@ -1878,7 +1936,9 @@ function parseFileSymbolsAndImports(source, relPath) {
     exportsSet.add(m[1]);
   }
 
-  for (const m of masked.matchAll(/\bimport\s+(?!type\b)([^;]*?)\s+from\s*(['"])((?:\\.|(?!\2)[\s\S])*)\2/gd)) {
+  for (const m of masked.matchAll(
+    /\bimport\s+(?!type\b)((?:(?!\bimport\b|\bexport\b)[^;])*?)\s+from\s*(['"])((?:\\.|(?!\2)[\s\S])*)\2/gd
+  )) {
     const clause = sliceMatch(m, 1).trim();
     const specifier = sliceMatch(m, 3).trim();
     const names = [];
@@ -4189,18 +4249,7 @@ export function createBrickExchangeEngine({ db, workspaceRoot = process.cwd() } 
       return failEnvelope(tool, 'BRICK_PATH_ESCAPE', 'Resolved brick directory escapes targetRepoDir');
     }
 
-    const rawBrickLang =
-      typeof bundle.blueprint?.language === 'string'
-        ? bundle.blueprint.language.trim().toLowerCase()
-        : '';
-    const entryFileName =
-      rawBrickLang === 'ts' || rawBrickLang === 'typescript' || rawBrickLang === 'mts' || rawBrickLang === 'cts'
-        ? 'index.ts'
-        : rawBrickLang === 'tsx'
-          ? 'index.tsx'
-          : rawBrickLang === 'py' || rawBrickLang === 'python'
-            ? 'index.py'
-            : 'index.js';
+    const entryFileName = resolveBrickEntryFileName(bundle.blueprint?.language);
     const entryPath = path.join(realBrickDir, entryFileName);
     const bundleSealPath = path.join(realBrickDir, 'bundle.seal.json');
     const bindingPath = path.join(realBrickDir, resolvedAdapterFileName);

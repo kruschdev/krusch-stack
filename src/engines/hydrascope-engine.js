@@ -1643,8 +1643,15 @@ function extractRelativeImports(content, filePath = '') {
     return span ? commentStrippedJs.slice(span[0], span[1]) : matchObj[groupIdx];
   };
 
+  for (const match of maskedJs.matchAll(/\bimport\s*(['"])((?:\\.|(?!\1)[\s\S])*)\1/gd)) {
+    const spec = sliceSpec(match, 2);
+    if (spec && (spec.startsWith('./') || spec.startsWith('../'))) {
+      specifiers.push(spec);
+    }
+  }
+
   for (const match of maskedJs.matchAll(
-    /\b(?:import|export)\s+(?:type\s+)?(?:[^;]{0,240}?\s+from\s+)?(['"])((?:\\.|(?!\1)[\s\S])*)\1/gd
+    /\b(?:import|export)\s+(?:type\s+)?(?:(?!\bimport\b|\bexport\b)[^;]){1,240}?\s+from\s*(['"])((?:\\.|(?!\1)[\s\S])*)\1/gd
   )) {
     const spec = sliceSpec(match, 2);
     if (spec && (spec.startsWith('./') || spec.startsWith('../'))) {
@@ -3703,6 +3710,17 @@ function getCachedStmt(db, sql) {
   return stmt;
 }
 
+function buildDefaultStorageWorkspaceName(resolvedWorkspaceRoot, displayName = 'fintech-core') {
+  const safeDisplay = scrubSensitiveText(displayName || 'fintech-core').trim() || 'fintech-core';
+  if (!resolvedWorkspaceRoot) return safeDisplay;
+  const rootHash = crypto
+    .createHash('sha256')
+    .update(String(resolvedWorkspaceRoot), 'utf8')
+    .digest('hex')
+    .slice(0, 10);
+  return `${safeDisplay}#${rootHash}`;
+}
+
 function buildRootPointerKey(resolvedWorkspaceRoot) {
   const digest = crypto
     .createHash('sha256')
@@ -3818,7 +3836,11 @@ function persistGraphToSqlite(db, graph, resolvedWorkspaceRoot = null) {
   if (!db) return;
   const nowMs = Date.now();
   const displayWsName = graph.workspaceName || 'fintech-core';
-  const wsName = graph.storageWorkspaceName || displayWsName;
+  const wsName =
+    graph.storageWorkspaceName ||
+    (resolvedWorkspaceRoot
+      ? buildDefaultStorageWorkspaceName(resolvedWorkspaceRoot, displayWsName)
+      : displayWsName);
   const ns = graph.namespace || 'brick-ontology';
   const graphNodes = (Array.isArray(graph.nodes) ? graph.nodes : []).filter(
     (n) => !isWorkspaceMetaRow(n)
@@ -4037,15 +4059,23 @@ function loadGraphFromSqlite(db, namespace = 'brick-ontology', resolvedWorkspace
 
     const anyPtr = getCachedStmt(db, SQL_HAS_ANY_ROOT_PTR).get();
     if (anyPtr) {
-      const existingDefault = hydrateLoadedWorkspaceRows(db, 'fintech-core', namespace, false);
+      const scopedDefaultWs = buildDefaultStorageWorkspaceName(resolvedWorkspaceRoot, 'fintech-core');
+      const existingDefault = hydrateLoadedWorkspaceRows(
+        db,
+        scopedDefaultWs,
+        namespace,
+        false,
+        'fintech-core'
+      );
       if (existingDefault) {
         const insertNodeStmt = getCachedStmt(db, SQL_INSERT_NODE);
         upsertWorkspacePointerStmtRun(
           insertNodeStmt,
           resolvedWorkspaceRoot,
-          'fintech-core',
+          scopedDefaultWs,
           false,
-          Date.now()
+          Date.now(),
+          'fintech-core'
         );
         return existingDefault;
       }
@@ -4271,6 +4301,10 @@ export function createHydraScopeEngine({
       workspaceName: 'fintech-core',
       namespace: cleanNamespace
     });
+    activeGraph.storageWorkspaceName = buildDefaultStorageWorkspaceName(
+      resolvedWorkspaceRoot,
+      'fintech-core'
+    );
     if (db) {
       persistGraphToSqlite(db, activeGraph, resolvedWorkspaceRoot);
     }
@@ -5491,6 +5525,10 @@ export function createHydraScopeEngine({
           workspaceName: 'fintech-core',
           namespace: cleanNamespace
         });
+        resetGraph.storageWorkspaceName = buildDefaultStorageWorkspaceName(
+          resolvedWorkspaceRoot,
+          'fintech-core'
+        );
         if (db) {
           try {
             persistGraphToSqlite(db, resetGraph, resolvedWorkspaceRoot);

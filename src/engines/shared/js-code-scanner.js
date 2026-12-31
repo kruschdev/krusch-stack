@@ -457,6 +457,8 @@ export function stripJsCommentsPreservingLiterals(source) {
   let afterPropertyDot = false;
   let pendingControlKeyword = null;
   let braceDepth = 0;
+  let bracketDepth = 0;
+  let ternaryDepth = 0;
   let stmtBoundary = true;
   let pendingBlockBrace = false;
   let pendingDeclHeader = false;
@@ -464,6 +466,7 @@ export function stripJsCommentsPreservingLiterals(source) {
   const braceStack = [];
   const parenStack = [];
   const templateBraceStack = [];
+  const exprTernaryStack = [];
 
   while (i < len) {
     const ch = text[i];
@@ -536,6 +539,10 @@ export function stripJsCommentsPreservingLiterals(source) {
       const prevStackLen = templateBraceStack.length;
       i = consumeUnmaskedTemplateBody(text, i + 1, out, templateBraceStack, braceDepth);
       const openedExpr = templateBraceStack.length > prevStackLen;
+      if (openedExpr) {
+        exprTernaryStack.push(ternaryDepth);
+        ternaryDepth = 0;
+      }
       canStartRegex = openedExpr;
       stmtBoundary = false;
       continue;
@@ -548,6 +555,7 @@ export function stripJsCommentsPreservingLiterals(source) {
       braceDepth === templateBraceStack[templateBraceStack.length - 1]
     ) {
       templateBraceStack.pop();
+      ternaryDepth = exprTernaryStack.length > 0 ? exprTernaryStack.pop() : 0;
       out.push(ch);
       afterPropertyDot = false;
       pendingControlKeyword = null;
@@ -557,6 +565,10 @@ export function stripJsCommentsPreservingLiterals(source) {
       const prevStackLen = templateBraceStack.length;
       i = consumeUnmaskedTemplateBody(text, i + 1, out, templateBraceStack, braceDepth);
       const openedExpr = templateBraceStack.length > prevStackLen;
+      if (openedExpr) {
+        exprTernaryStack.push(ternaryDepth);
+        ternaryDepth = 0;
+      }
       canStartRegex = openedExpr;
       stmtBoundary = false;
       continue;
@@ -748,6 +760,8 @@ export function stripJsCommentsPreservingLiterals(source) {
             ? 'decl-header'
             : 'expr';
       parenStack.push(frameKind);
+      exprTernaryStack.push(ternaryDepth);
+      ternaryDepth = 0;
       pendingControlKeyword = null;
       pendingDeclHeader = false;
       pendingBlockBrace = false;
@@ -762,6 +776,7 @@ export function stripJsCommentsPreservingLiterals(source) {
 
     if (ch === ')') {
       const frame = parenStack.length > 0 ? parenStack.pop() : 'expr';
+      ternaryDepth = exprTernaryStack.length > 0 ? exprTernaryStack.pop() : 0;
       if (frame === 'control-header') {
         canStartRegex = true;
         pendingBlockBrace = true;
@@ -783,6 +798,8 @@ export function stripJsCommentsPreservingLiterals(source) {
     if (ch === '{') {
       const isBlockBrace = pendingBlockBrace || pendingClassDecl || stmtBoundary;
       braceStack.push(isBlockBrace ? 'block' : 'expr');
+      exprTernaryStack.push(ternaryDepth);
+      ternaryDepth = 0;
       braceDepth += 1;
       pendingBlockBrace = false;
       pendingDeclHeader = false;
@@ -792,6 +809,7 @@ export function stripJsCommentsPreservingLiterals(source) {
     } else if (ch === '}') {
       braceDepth = Math.max(0, braceDepth - 1);
       const braceKind = braceStack.length > 0 ? braceStack.pop() : 'block';
+      ternaryDepth = exprTernaryStack.length > 0 ? exprTernaryStack.pop() : 0;
       pendingBlockBrace = false;
       pendingDeclHeader = false;
       pendingClassDecl = false;
@@ -799,6 +817,7 @@ export function stripJsCommentsPreservingLiterals(source) {
       canStartRegex = isBlockClose;
       stmtBoundary = isBlockClose;
     } else if (ch === ';') {
+      ternaryDepth = 0;
       pendingBlockBrace = false;
       pendingDeclHeader = false;
       pendingClassDecl = false;
@@ -807,10 +826,22 @@ export function stripJsCommentsPreservingLiterals(source) {
     } else if (ch === '*' && pendingDeclHeader) {
       canStartRegex = false;
       stmtBoundary = false;
-    } else if (ch === ']') {
+    } else if (ch === '[') {
+      bracketDepth += 1;
+      exprTernaryStack.push(ternaryDepth);
+      ternaryDepth = 0;
       pendingBlockBrace = false;
       pendingDeclHeader = false;
-      pendingClassDecl = false;
+      canStartRegex = true;
+      stmtBoundary = false;
+    } else if (ch === ']') {
+      bracketDepth = Math.max(0, bracketDepth - 1);
+      ternaryDepth = exprTernaryStack.length > 0 ? exprTernaryStack.pop() : 0;
+      pendingBlockBrace = false;
+      pendingDeclHeader = false;
+      if (parenStack.length === 0 && bracketDepth === 0) {
+        pendingClassDecl = false;
+      }
       canStartRegex = false;
       stmtBoundary = false;
     } else if ((ch === '+' && next === '+') || (ch === '-' && next === '-')) {
@@ -822,10 +853,44 @@ export function stripJsCommentsPreservingLiterals(source) {
       canStartRegex = false;
       stmtBoundary = false;
       continue;
+    } else if (ch === '?' && next === '?') {
+      out.push('?', '?');
+      i += 2;
+      pendingBlockBrace = false;
+      pendingDeclHeader = false;
+      if (parenStack.length === 0 && bracketDepth === 0) {
+        pendingClassDecl = false;
+      }
+      canStartRegex = true;
+      stmtBoundary = false;
+      continue;
+    } else if (ch === '?') {
+      ternaryDepth += 1;
+      pendingBlockBrace = false;
+      pendingDeclHeader = false;
+      if (parenStack.length === 0 && bracketDepth === 0) {
+        pendingClassDecl = false;
+      }
+      canStartRegex = true;
+      stmtBoundary = false;
+    } else if (ch === ':') {
+      pendingBlockBrace = false;
+      pendingDeclHeader = false;
+      if (parenStack.length === 0 && bracketDepth === 0) {
+        pendingClassDecl = false;
+      }
+      if (ternaryDepth > 0) {
+        ternaryDepth -= 1;
+        stmtBoundary = false;
+      } else {
+        const inBlockFrame = braceStack.length === 0 || braceStack[braceStack.length - 1] === 'block';
+        stmtBoundary = inBlockFrame && parenStack.length === 0 && bracketDepth === 0;
+      }
+      canStartRegex = true;
     } else {
       pendingBlockBrace = false;
       pendingDeclHeader = false;
-      if (ch === ',' || ch === '=' || ch === ':' || ch === '[' || ch === '?') {
+      if ((ch === ',' || ch === '=') && parenStack.length === 0 && bracketDepth === 0) {
         pendingClassDecl = false;
       }
       canStartRegex = true;
@@ -860,6 +925,8 @@ export function maskStringAndTemplateBodies(commentStrippedCode) {
   let afterPropertyDot = false;
   let pendingControlKeyword = null;
   let braceDepth = 0;
+  let bracketDepth = 0;
+  let ternaryDepth = 0;
   let stmtBoundary = true;
   let pendingBlockBrace = false;
   let pendingDeclHeader = false;
@@ -867,6 +934,7 @@ export function maskStringAndTemplateBodies(commentStrippedCode) {
   const braceStack = [];
   const parenStack = [];
   const templateBraceStack = [];
+  const exprTernaryStack = [];
 
   while (i < len) {
     const ch = code[i];
@@ -912,7 +980,12 @@ export function maskStringAndTemplateBodies(commentStrippedCode) {
       pendingClassDecl = false;
       const prevStackLen = templateBraceStack.length;
       i = consumeMaskedTemplateBody(code, i + 1, out, templateBraceStack, braceDepth);
-      canStartRegex = templateBraceStack.length > prevStackLen;
+      const openedExpr = templateBraceStack.length > prevStackLen;
+      if (openedExpr) {
+        exprTernaryStack.push(ternaryDepth);
+        ternaryDepth = 0;
+      }
+      canStartRegex = openedExpr;
       stmtBoundary = false;
       continue;
     }
@@ -923,6 +996,7 @@ export function maskStringAndTemplateBodies(commentStrippedCode) {
       braceDepth === templateBraceStack[templateBraceStack.length - 1]
     ) {
       templateBraceStack.pop();
+      ternaryDepth = exprTernaryStack.length > 0 ? exprTernaryStack.pop() : 0;
       out.push('}');
       afterPropertyDot = false;
       pendingControlKeyword = null;
@@ -931,7 +1005,12 @@ export function maskStringAndTemplateBodies(commentStrippedCode) {
       pendingClassDecl = false;
       const prevStackLen = templateBraceStack.length;
       i = consumeMaskedTemplateBody(code, i + 1, out, templateBraceStack, braceDepth);
-      canStartRegex = templateBraceStack.length > prevStackLen;
+      const openedExpr = templateBraceStack.length > prevStackLen;
+      if (openedExpr) {
+        exprTernaryStack.push(ternaryDepth);
+        ternaryDepth = 0;
+      }
+      canStartRegex = openedExpr;
       stmtBoundary = false;
       continue;
     }
@@ -1129,6 +1208,8 @@ export function maskStringAndTemplateBodies(commentStrippedCode) {
             ? 'decl-header'
             : 'expr';
       parenStack.push(frameKind);
+      exprTernaryStack.push(ternaryDepth);
+      ternaryDepth = 0;
       pendingControlKeyword = null;
       pendingDeclHeader = false;
       pendingBlockBrace = false;
@@ -1143,6 +1224,7 @@ export function maskStringAndTemplateBodies(commentStrippedCode) {
 
     if (ch === ')') {
       const frame = parenStack.length > 0 ? parenStack.pop() : 'expr';
+      ternaryDepth = exprTernaryStack.length > 0 ? exprTernaryStack.pop() : 0;
       if (frame === 'control-header') {
         canStartRegex = true;
         pendingBlockBrace = true;
@@ -1164,6 +1246,8 @@ export function maskStringAndTemplateBodies(commentStrippedCode) {
     if (ch === '{') {
       const isBlockBrace = pendingBlockBrace || pendingClassDecl || stmtBoundary;
       braceStack.push(isBlockBrace ? 'block' : 'expr');
+      exprTernaryStack.push(ternaryDepth);
+      ternaryDepth = 0;
       braceDepth += 1;
       pendingBlockBrace = false;
       pendingDeclHeader = false;
@@ -1173,6 +1257,7 @@ export function maskStringAndTemplateBodies(commentStrippedCode) {
     } else if (ch === '}') {
       braceDepth = Math.max(0, braceDepth - 1);
       const braceKind = braceStack.length > 0 ? braceStack.pop() : 'block';
+      ternaryDepth = exprTernaryStack.length > 0 ? exprTernaryStack.pop() : 0;
       pendingBlockBrace = false;
       pendingDeclHeader = false;
       pendingClassDecl = false;
@@ -1180,6 +1265,7 @@ export function maskStringAndTemplateBodies(commentStrippedCode) {
       canStartRegex = isBlockClose;
       stmtBoundary = isBlockClose;
     } else if (ch === ';') {
+      ternaryDepth = 0;
       pendingBlockBrace = false;
       pendingDeclHeader = false;
       pendingClassDecl = false;
@@ -1188,10 +1274,22 @@ export function maskStringAndTemplateBodies(commentStrippedCode) {
     } else if (ch === '*' && pendingDeclHeader) {
       canStartRegex = false;
       stmtBoundary = false;
-    } else if (ch === ']') {
+    } else if (ch === '[') {
+      bracketDepth += 1;
+      exprTernaryStack.push(ternaryDepth);
+      ternaryDepth = 0;
       pendingBlockBrace = false;
       pendingDeclHeader = false;
-      pendingClassDecl = false;
+      canStartRegex = true;
+      stmtBoundary = false;
+    } else if (ch === ']') {
+      bracketDepth = Math.max(0, bracketDepth - 1);
+      ternaryDepth = exprTernaryStack.length > 0 ? exprTernaryStack.pop() : 0;
+      pendingBlockBrace = false;
+      pendingDeclHeader = false;
+      if (parenStack.length === 0 && bracketDepth === 0) {
+        pendingClassDecl = false;
+      }
       canStartRegex = false;
       stmtBoundary = false;
     } else if ((ch === '+' && next === '+') || (ch === '-' && next === '-')) {
@@ -1203,10 +1301,44 @@ export function maskStringAndTemplateBodies(commentStrippedCode) {
       canStartRegex = false;
       stmtBoundary = false;
       continue;
+    } else if (ch === '?' && next === '?') {
+      out.push('?', '?');
+      i += 2;
+      pendingBlockBrace = false;
+      pendingDeclHeader = false;
+      if (parenStack.length === 0 && bracketDepth === 0) {
+        pendingClassDecl = false;
+      }
+      canStartRegex = true;
+      stmtBoundary = false;
+      continue;
+    } else if (ch === '?') {
+      ternaryDepth += 1;
+      pendingBlockBrace = false;
+      pendingDeclHeader = false;
+      if (parenStack.length === 0 && bracketDepth === 0) {
+        pendingClassDecl = false;
+      }
+      canStartRegex = true;
+      stmtBoundary = false;
+    } else if (ch === ':') {
+      pendingBlockBrace = false;
+      pendingDeclHeader = false;
+      if (parenStack.length === 0 && bracketDepth === 0) {
+        pendingClassDecl = false;
+      }
+      if (ternaryDepth > 0) {
+        ternaryDepth -= 1;
+        stmtBoundary = false;
+      } else {
+        const inBlockFrame = braceStack.length === 0 || braceStack[braceStack.length - 1] === 'block';
+        stmtBoundary = inBlockFrame && parenStack.length === 0 && bracketDepth === 0;
+      }
+      canStartRegex = true;
     } else {
       pendingBlockBrace = false;
       pendingDeclHeader = false;
-      if (ch === ',' || ch === '=' || ch === ':' || ch === '[' || ch === '?') {
+      if ((ch === ',' || ch === '=') && parenStack.length === 0 && bracketDepth === 0) {
         pendingClassDecl = false;
       }
       canStartRegex = true;
@@ -1506,6 +1638,217 @@ export function extractExportedDeclaratorNames(code, startIdx) {
     }
     return len;
   };
+  const skipRegexLiteral = (idx) => {
+    let p = idx + 1;
+    let inCharClass = false;
+    while (p < len) {
+      const c = code[p];
+      if (c === '\n' || c === '\r') return p;
+      if (c === '\\' && p + 1 < len && code[p + 1] !== '\n' && code[p + 1] !== '\r') {
+        p += 2;
+        continue;
+      }
+      if (c === '[') {
+        inCharClass = true;
+        p += 1;
+        continue;
+      }
+      if (c === ']') {
+        inCharClass = false;
+        p += 1;
+        continue;
+      }
+      if (c === '/' && !inCharClass) {
+        p += 1;
+        while (p < len && isIdentPart(code.charCodeAt(p))) p += 1;
+        return p;
+      }
+      p += 1;
+    }
+    return len;
+  };
+  const matchGenericArgListEnd = (openIdx) => {
+    let p = openIdx + 1;
+    let angle = 1;
+    let paren = 0;
+    let brace = 0;
+    let bracket = 0;
+    while (p < len) {
+      const c = code[p];
+      const n = p + 1 < len ? code[p + 1] : '';
+      if (c === '/' && n === '/') {
+        while (p < len && code[p] !== '\n') p += 1;
+        continue;
+      }
+      if (c === '/' && n === '*') {
+        p += 2;
+        while (p < len && !(code[p] === '*' && code[p + 1] === '/')) p += 1;
+        p = Math.min(len, p + 2);
+        continue;
+      }
+      if (c === "'" || c === '"' || c === '`') {
+        p = skipStringOrTemplate(p);
+        continue;
+      }
+      if (c === '(') paren += 1;
+      else if (c === ')') {
+        if (paren === 0) return -1;
+        paren -= 1;
+      } else if (c === '{') brace += 1;
+      else if (c === '}') {
+        if (brace === 0) return -1;
+        brace -= 1;
+      } else if (c === '[') bracket += 1;
+      else if (c === ']') {
+        if (bracket === 0) return -1;
+        bracket -= 1;
+      } else if (paren === 0 && brace === 0 && bracket === 0) {
+        if (c === ';' || (c === '&' && n === '&') || (c === '|' && n === '|')) {
+          return -1;
+        }
+        if (c === '=' && n !== '>') {
+          return -1;
+        }
+        if (c === '<') {
+          angle += 1;
+        } else if (c === '>') {
+          angle -= 1;
+          if (angle === 0) {
+            const after = skipWs(p + 1);
+            const aft = code[after] || '';
+            const aftNext = code[after + 1] || '';
+            if (
+              after >= len ||
+              aft === '(' ||
+              aft === '`' ||
+              aft === '.' ||
+              (aft === '?' && aftNext === '.') ||
+              aft === '[' ||
+              aft === ',' ||
+              aft === ';' ||
+              aft === ')' ||
+              aft === '}' ||
+              aft === ']'
+            ) {
+              return p + 1;
+            }
+            return -1;
+          }
+        }
+      }
+      p += 1;
+    }
+    return -1;
+  };
+  const skipInitializer = (startPos, { stopOnBrace = false, stopOnBracket = false, stopOnSemi = false } = {}) => {
+    let p = startPos;
+    let paren = 0;
+    let brace = 0;
+    let bracket = 0;
+    let canStartRegex = true;
+    let afterDot = false;
+    while (p < len) {
+      const c = code[p];
+      const n = p + 1 < len ? code[p + 1] : '';
+      if (c === ' ' || c === '\t' || c === '\n' || c === '\r' || c === '\f' || c === '\v') {
+        p += 1;
+        continue;
+      }
+      if (c === '/' && n === '/') {
+        while (p < len && code[p] !== '\n') p += 1;
+        continue;
+      }
+      if (c === '/' && n === '*') {
+        p += 2;
+        while (p < len && !(code[p] === '*' && code[p + 1] === '/')) p += 1;
+        p = Math.min(len, p + 2);
+        continue;
+      }
+      if (c === "'" || c === '"' || c === '`') {
+        p = skipStringOrTemplate(p);
+        canStartRegex = false;
+        afterDot = false;
+        continue;
+      }
+      if (c === '/' && canStartRegex && n !== '/' && n !== '*') {
+        p = skipRegexLiteral(p);
+        canStartRegex = false;
+        afterDot = false;
+        continue;
+      }
+      if (isIdentStart(c.charCodeAt(0))) {
+        const id = readId(p);
+        const word = id ? id.name : c;
+        p = id ? id.end : p + 1;
+        if (afterDot) {
+          canStartRegex = false;
+          afterDot = false;
+        } else {
+          canStartRegex = REGEX_PRECEDING_KEYWORDS.has(word);
+        }
+        continue;
+      }
+      if (c >= '0' && c <= '9') {
+        while (p < len && (isIdentPart(code.charCodeAt(p)) || code[p] === '.')) p += 1;
+        canStartRegex = false;
+        afterDot = false;
+        continue;
+      }
+      if (c === '<' && !canStartRegex) {
+        const genericEnd = matchGenericArgListEnd(p);
+        if (genericEnd !== -1) {
+          p = genericEnd;
+          canStartRegex = false;
+          afterDot = false;
+          continue;
+        }
+      }
+      if (c === '.' || (c === '?' && n === '.' && !(code[p + 2] >= '0' && code[p + 2] <= '9'))) {
+        if (c === '.' && n === '.' && code[p + 2] === '.') {
+          p += 3;
+          canStartRegex = true;
+          afterDot = false;
+          continue;
+        }
+        p += c === '?' ? 2 : 1;
+        canStartRegex = false;
+        afterDot = true;
+        continue;
+      }
+      afterDot = false;
+      if (c === '(') {
+        paren += 1;
+        canStartRegex = true;
+      } else if (c === ')') {
+        paren = Math.max(0, paren - 1);
+        canStartRegex = false;
+      } else if (c === '{') {
+        brace += 1;
+        canStartRegex = true;
+      } else if (c === '}') {
+        if (stopOnBrace && paren === 0 && brace === 0 && bracket === 0) break;
+        brace = Math.max(0, brace - 1);
+        canStartRegex = false;
+      } else if (c === '[') {
+        bracket += 1;
+        canStartRegex = true;
+      } else if (c === ']') {
+        if (stopOnBracket && paren === 0 && brace === 0 && bracket === 0) break;
+        bracket = Math.max(0, bracket - 1);
+        canStartRegex = false;
+      } else if ((c === ',' || (stopOnSemi && c === ';')) && paren === 0 && brace === 0 && bracket === 0) {
+        break;
+      } else if ((c === '+' && n === '+') || (c === '-' && n === '-')) {
+        p += 2;
+        canStartRegex = false;
+        continue;
+      } else {
+        canStartRegex = true;
+      }
+      p += 1;
+    }
+    return p;
+  };
   const collectPattern = (idx) => {
     let p = skipWs(idx);
     const ch = code[p];
@@ -1554,27 +1897,7 @@ export function extractExportedDeclaratorNames(code, startIdx) {
         }
         p = skipWs(p);
         if (code[p] === '=') {
-          p += 1;
-          let paren = 0;
-          let brace = 0;
-          let bracket = 0;
-          while (p < len) {
-            const c = code[p];
-            if (c === "'" || c === '"' || c === '`') {
-              p = skipStringOrTemplate(p);
-              continue;
-            }
-            if (c === '(') paren += 1;
-            else if (c === ')') paren = Math.max(0, paren - 1);
-            else if (c === '{') brace += 1;
-            else if (c === '}') {
-              if (paren === 0 && brace === 0 && bracket === 0) break;
-              brace = Math.max(0, brace - 1);
-            } else if (c === '[') bracket += 1;
-            else if (c === ']') bracket = Math.max(0, bracket - 1);
-            else if (c === ',' && paren === 0 && brace === 0 && bracket === 0) break;
-            p += 1;
-          }
+          p = skipInitializer(p + 1, { stopOnBrace: true });
         }
       }
       return p;
@@ -1595,27 +1918,7 @@ export function extractExportedDeclaratorNames(code, startIdx) {
         p = collectPattern(p);
         p = skipWs(p);
         if (code[p] === '=') {
-          p += 1;
-          let paren = 0;
-          let brace = 0;
-          let bracket = 0;
-          while (p < len) {
-            const c = code[p];
-            if (c === "'" || c === '"' || c === '`') {
-              p = skipStringOrTemplate(p);
-              continue;
-            }
-            if (c === '(') paren += 1;
-            else if (c === ')') paren = Math.max(0, paren - 1);
-            else if (c === '{') brace += 1;
-            else if (c === '}') brace = Math.max(0, brace - 1);
-            else if (c === '[') bracket += 1;
-            else if (c === ']') {
-              if (paren === 0 && brace === 0 && bracket === 0) break;
-              bracket = Math.max(0, bracket - 1);
-            } else if (c === ',' && paren === 0 && brace === 0 && bracket === 0) break;
-            p += 1;
-          }
+          p = skipInitializer(p + 1, { stopOnBracket: true });
         }
       }
       return p;
@@ -1661,25 +1964,7 @@ export function extractExportedDeclaratorNames(code, startIdx) {
     }
     i = skipWs(i);
     if (code[i] === '=') {
-      i += 1;
-      let paren = 0;
-      let brace = 0;
-      let bracket = 0;
-      while (i < len) {
-        const c = code[i];
-        if (c === "'" || c === '"' || c === '`') {
-          i = skipStringOrTemplate(i);
-          continue;
-        }
-        if (c === '(') paren += 1;
-        else if (c === ')') paren = Math.max(0, paren - 1);
-        else if (c === '{') brace += 1;
-        else if (c === '}') brace = Math.max(0, brace - 1);
-        else if (c === '[') bracket += 1;
-        else if (c === ']') bracket = Math.max(0, bracket - 1);
-        else if ((c === ',' || c === ';') && paren === 0 && brace === 0 && bracket === 0) break;
-        i += 1;
-      }
+      i = skipInitializer(i + 1, { stopOnSemi: true });
     }
     i = skipWs(i);
     if (code[i] === ',') {

@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 
 import { createKruschStack } from '../src/index.js';
@@ -16,7 +17,8 @@ import {
 } from '../src/engines/shared/js-code-scanner.js';
 import {
   computeCanonicalHash,
-  computeCanonicalJsonHash
+  computeCanonicalJsonHash,
+  resolveBrickEntryFileName
 } from '../src/engines/brick-exchange/seal-crypto.js';
 import {
   compileDirectoryToHydraGraph,
@@ -680,6 +682,445 @@ test('Lens 4 [P1-7/11/12/14/16/17]: symlink cycle guard, unmasked literal import
     const brokenLinkAudit = stack.brickExchange.auditBrickLocks({ targetRepoDir: goodRepo });
     assert.equal(brokenLinkAudit.data.clean, false);
     assert.ok(brokenLinkAudit.data.findings.some((f) => f.ruleId === 'BRICK_PATH_ESCAPE'));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Lens 4 R02 [P0-1]: block-brace lexer handles case/default/label blocks and class extends ternary', async () => {
+  const cases = [
+    `export function f(x) { switch (x) { case 1: { 1; } /'/; return process.env; } }`,
+    `export function f(x) { switch (x) { default: { 1; } /'/; return process.env; } }`,
+    `export function f() { lbl: { 1; } /'/; return process.env; }`,
+    `class A extends (true ? Object : Array) {} /'/; export const env = process.env;`,
+    `export function f(x) { switch (x) { case true ? 1 : 2: { 1; } /'/; return process.env; } }`
+  ];
+  for (const src of cases) {
+    const stripped = stripJsCommentsPreservingLiterals(src);
+    const masked = maskStringAndTemplateBodies(stripped);
+    assert.match(masked, /\bprocess\b/, `process must remain visible in: ${src}`);
+    assert.equal(isWebStandardPureBrickSource(src), false, `Must reject impure code in: ${src}`);
+  }
+
+  const pureCase = `export function ok(x) { switch (x) { case 1: {} /process/.test(x); break; } return true; }`;
+  assert.equal(/\bprocess\b/.test(maskStringAndTemplateBodies(stripJsCommentsPreservingLiterals(pureCase))), false);
+  assert.equal(isWebStandardPureBrickSource(pureCase), true);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kruschstack-r02-lexer-'));
+  try {
+    const stack = createKruschStack({ workspaceRoot: tmpDir, ephemeral: true });
+    // Verify transpileBrickSourceToCjs also keeps case/default/label/class-extends in sync
+    const sealPure = await stack.brickExchange.sealBrick({
+      orgId: 'org-alpha',
+      authorId: 'alice',
+      blueprint: {
+        id: 'r02-switch-pure',
+        exportName: 'runSwitch',
+        inputSchema: { type: 'integer' },
+        outputSchema: { type: 'boolean' }
+      },
+      source: `export function runSwitch(x) { if (x === null) throw new Error('bad'); switch (x) { case 1: {} /process/.test(String(x)); break; default: { 1; } /'/.test("'"); break; } return true; }`,
+      positiveChecks: [{ name: 'ok', input: 1, expectedOutput: true }],
+      faultChecks: [{ name: 'flt', input: null, expectThrow: true }]
+    });
+    assert.equal(sealPure.ok, true, JSON.stringify(sealPure));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Lens 4 R02 [P0-2]: default HydraScope workspaces isolate mutable decisions across roots', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kruschstack-r02-hydra-iso-'));
+  const dbPath = path.join(tmpDir, 'shared.db');
+  const rootA = path.join(tmpDir, 'A', 'app');
+  const rootB = path.join(tmpDir, 'B', 'app');
+  fs.mkdirSync(rootA, { recursive: true });
+  fs.mkdirSync(rootB, { recursive: true });
+  const db = new DatabaseSync(dbPath);
+  try {
+    const engA = createHydraScopeEngine({ db, workspaceRoot: rootA });
+    const engB = createHydraScopeEngine({ db, workspaceRoot: rootB });
+
+    const decIdA = engA.getState().data.decisions.find((d) => d.isCurrent)?.id;
+    assert.ok(decIdA);
+
+    const supA = await engA.supersedeDecision({
+      oldId: decIdA,
+      newId: 'ADR-R02-A-ONLY',
+      title: 'A-only mutation',
+      content: 'Changed exclusively in workspace A.',
+      effectiveAt: '2026-12-31'
+    });
+    assert.equal(supA.ok, true, JSON.stringify(supA));
+
+    const bDecisions = engB.getState().data.decisions;
+    assert.equal(bDecisions.some((d) => d.id.endsWith('ADR-R02-A-ONLY')), false);
+    assert.equal(bDecisions.find((d) => d.id === decIdA)?.isCurrent, true);
+
+    // Reopen fresh engine for B against same DB: must still be isolated
+    const engBReopen = createHydraScopeEngine({ db, workspaceRoot: rootB });
+    assert.equal(engBReopen.getState().data.decisions.some((d) => d.id.endsWith('ADR-R02-A-ONLY')), false);
+    assert.equal(engBReopen.getState().data.decisions.find((d) => d.id === decIdA)?.isCurrent, true);
+
+    // Reset A must not disturb B or overwrite A's isolation key
+    const supB = await engB.supersedeDecision({
+      oldId: decIdA,
+      newId: 'ADR-R02-B-ONLY',
+      title: 'B-only mutation',
+      content: 'Changed exclusively in workspace B.',
+      effectiveAt: '2026-12-31'
+    });
+    assert.equal(supB.ok, true, JSON.stringify(supB));
+
+    const resetA = await engA.ingestDirectory('reset');
+    assert.equal(resetA.ok, true, JSON.stringify(resetA));
+    assert.equal(engA.getState().data.decisions.some((d) => d.id.endsWith('ADR-R02-A-ONLY')), false);
+    assert.equal(engA.getState().data.decisions.some((d) => d.id.endsWith('ADR-R02-B-ONLY')), false);
+    assert.equal(engB.getState().data.decisions.some((d) => d.id.endsWith('ADR-R02-B-ONLY')), true);
+    const engBReopen2 = createHydraScopeEngine({ db, workspaceRoot: rootB });
+    assert.equal(engBReopen2.getState().data.decisions.some((d) => d.id.endsWith('ADR-R02-B-ONLY')), true);
+  } finally {
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Lens 4 R02 [P0-3]: inferred aliases never overwrite existing canonical financial keys', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kruschstack-r02-alias-'));
+  try {
+    const stack = createKruschStack({ workspaceRoot: tmpDir, ephemeral: true });
+    const sealed = await stack.brickExchange.sealBrick({
+      orgId: 'org-alpha',
+      authorId: 'alice',
+      blueprint: {
+        id: 'ledger-canon-brick',
+        exportName: 'readAmount',
+        inputSchema: { type: 'object' },
+        outputSchema: { type: 'object' },
+        ontology: {
+          domain: 'fintech',
+          consumes: ['ledger_event']
+        }
+      },
+      source: `export function readAmount(input) { if (!input || typeof input !== 'object') throw new Error('bad'); return { gross: input.gross }; }`,
+      positiveChecks: [{ name: 'ok', input: { gross: 100 }, expectedOutput: { gross: 100 } }],
+      faultChecks: [{ name: 'flt', input: null, expectThrow: true }]
+    });
+    assert.equal(sealed.ok, true, JSON.stringify(sealed));
+
+    const objBind = await synthesizeHexagonalBinding({
+      bundle: sealed.data.bundle,
+      targetStack: 'node-esm',
+      localSample: { gross: 100, amount: 42 }
+    });
+    assert.equal(objBind.ok, true);
+    assert.equal(objBind.data.adaptedSample.gross, 100);
+    assert.equal(objBind.data.adaptedSample.amount, undefined);
+
+    const jsModPath = path.join(tmpDir, 'ledger-binding.mjs');
+    fs.writeFileSync(jsModPath, objBind.data.adapterSource.replace(/import .*;\n/, 'const brickEntry = (x) => x;\n'), 'utf8');
+    const jsMod = await import(`${pathToFileURL(jsModPath).href}?t=${Date.now()}`);
+    assert.equal(jsMod.adaptInput({ gross: 100, amount: 42 }).gross, 100);
+    assert.equal(jsMod.adaptInput({ amount: 42 }).gross, 42);
+
+    // Matrix header case with inferred alias `amount -> gross` in both column orders
+    const matBind = await synthesizeHexagonalBinding({
+      bundle: sealed.data.bundle,
+      targetStack: 'node-esm',
+      localSample: [['gross', 'amount'], [100, 42]]
+    });
+    assert.equal(matBind.ok, true);
+    assert.equal(matBind.data.adaptedSample.points[0].gross, 100);
+
+    const matJsPath = path.join(tmpDir, 'ledger-mat.mjs');
+    fs.writeFileSync(matJsPath, matBind.data.adapterSource.replace(/import .*;\n/, 'const brickEntry = (x) => x;\n'), 'utf8');
+    const matJs = await import(`${pathToFileURL(matJsPath).href}?t=${Date.now()}`);
+    assert.equal(matJs.adaptInput([['gross', 'amount'], [100, 42]]).points[0].gross, 100);
+    assert.equal(matJs.adaptInput([['amount', 'gross'], [42, 100]]).points[0].gross, 100);
+
+    // Python adapter parity
+    const pyBind = await synthesizeHexagonalBinding({
+      bundle: sealed.data.bundle,
+      targetStack: 'python-fastapi',
+      localSample: { gross: 100, amount: 42 }
+    });
+    assert.equal(pyBind.ok, true);
+    const pyPath = path.join(tmpDir, 'ledger_adapter.py');
+    fs.writeFileSync(pyPath, pyBind.data.adapterSource, 'utf8');
+    const pyRun = spawnSync(
+      'python3',
+      [
+        '-c',
+        `import importlib.util, json; s = importlib.util.spec_from_file_location('a', ${JSON.stringify(pyPath)}); m = importlib.util.module_from_spec(s); s.loader.exec_module(m); print(json.dumps({"obj": m.adapt_input({"gross": 100, "amount": 42}), "onlyAlias": m.adapt_input({"amount": 42}), "mat": m.adapt_input([["amount", "gross"], [42, 100]])}))`
+      ],
+      { encoding: 'utf8' }
+    );
+    assert.equal(pyRun.status, 0, pyRun.stderr);
+    const pyOut = JSON.parse(pyRun.stdout);
+    assert.equal(pyOut.obj.gross, 100);
+    assert.equal(pyOut.onlyAlias.gross, 42);
+    assert.equal(pyOut.mat.points[0].gross, 100);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Lens 4 R02 [P0-4, P0-5, P1-6]: nested series item schema, undeclared seriesKey guard, no double header skip, and headerless record mapping', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kruschstack-r02-nested-'));
+  try {
+    const stack = createKruschStack({ workspaceRoot: tmpDir, ephemeral: true });
+    const sealed = await stack.brickExchange.sealBrick({
+      orgId: 'org-alpha',
+      authorId: 'alice',
+      blueprint: {
+        id: 'nested-strict-series',
+        exportName: 'summarize',
+        inputSchema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            points: {
+              type: 'array',
+              items: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  recorded_at: { type: 'integer' },
+                  reading: { type: 'number' }
+                }
+              }
+            }
+          }
+        },
+        outputSchema: { type: 'object' },
+        bindingSchema: {
+          type: 'object',
+          properties: { skipHeaderRow: { type: 'boolean', default: false } }
+        },
+        ontology: {
+          domain: 'telemetry',
+          consumes: ['timeseries_window']
+        }
+      },
+      source: `export function summarize(input, binding) { if (!input || !Array.isArray(input.points)) throw new Error('bad'); const rows = binding?.skipHeaderRow ? input.points.slice(1) : input.points; return { count: rows.length, first: rows[0] || null }; }`,
+      positiveChecks: [
+        { name: 'ok', input: { points: [{ recorded_at: 1, reading: 2.5 }] }, expectedOutput: { count: 1, first: { recorded_at: 1, reading: 2.5 } } }
+      ],
+      faultChecks: [{ name: 'flt', input: null, expectThrow: true }]
+    });
+    assert.equal(sealed.ok, true, JSON.stringify(sealed));
+
+    // P0-4 & P0-5: nested 2D matrix under `rows` (undeclared!) must map items using series schema, NOT re-add `rows`, and NOT set skipHeaderRow: true
+    const matBind = await synthesizeHexagonalBinding({
+      bundle: sealed.data.bundle,
+      targetStack: 'node-esm',
+      fieldMap: { ts: 'recorded_at', val: 'reading' },
+      localSample: {
+        rows: [
+          ['ts', 'val', 'extra'],
+          [1000, 12.5, 'drop'],
+          [2000, 15.0, 'drop']
+        ]
+      }
+    });
+    assert.equal(matBind.ok, true);
+    assert.equal(Object.hasOwn(matBind.data.adaptedSample, 'rows'), false, 'Undeclared seriesKey must not be re-added');
+    assert.equal(matBind.data.binding.skipHeaderRow, false, 'Already-stripped nested 2D matrix header must not set skipHeaderRow: true');
+    assert.equal(matBind.data.adaptedSample.points.length, 2, 'Must keep both data rows without double-skipping header');
+    assert.equal(matBind.data.adaptedSample.points[0].recorded_at, 1000);
+    assert.equal(matBind.data.adaptedSample.points[0].reading, 12.5);
+
+    // Declared `points` 2D matrix header must also strip `extra` via points.items schema AND not set skipHeaderRow: true
+    const pointsMatBind = await synthesizeHexagonalBinding({
+      bundle: sealed.data.bundle,
+      targetStack: 'node-esm',
+      fieldMap: { ts: 'recorded_at', val: 'reading' },
+      localSample: {
+        points: [
+          ['ts', 'val', 'extra'],
+          [1000, 12.5, 'drop'],
+          [2000, 15.0, 'drop']
+        ]
+      }
+    });
+    assert.equal(pointsMatBind.ok, true);
+    assert.equal(pointsMatBind.data.binding.skipHeaderRow, false);
+    assert.deepEqual(pointsMatBind.data.adaptedSample.points, [
+      { recorded_at: 1000, reading: 12.5 },
+      { recorded_at: 2000, reading: 15.0 }
+    ]);
+
+    // Strict item schema test under declared `points` with additionalProperties: false
+    const strictBind = await synthesizeHexagonalBinding({
+      bundle: sealed.data.bundle,
+      targetStack: 'node-esm',
+      fieldMap: { ts: 'recorded_at', val: 'reading' },
+      localSample: {
+        points: [
+          { ts: 1000, val: 12.5, extra: 'drop' },
+          { ts: 2000, val: 15.0, extra: 'drop' }
+        ]
+      }
+    });
+    assert.equal(strictBind.ok, true);
+    assert.deepEqual(
+      strictBind.data.adaptedSample.points,
+      [
+        { recorded_at: 1000, reading: 12.5 },
+        { recorded_at: 2000, reading: 15.0 }
+      ],
+      'Headerless nested records must be adapted and filtered by points.items schema, not parent schema'
+    );
+
+    const jsPath = path.join(tmpDir, 'nested-binding.mjs');
+    fs.writeFileSync(jsPath, strictBind.data.adapterSource.replace(/import .*;\n/, 'const brickEntry = (x) => x;\n'), 'utf8');
+    const jsMod = await import(`${pathToFileURL(jsPath).href}?t=${Date.now()}`);
+    const jsOut = jsMod.adaptInput({
+      rows: [{ ts: 3000, val: 9.5, extra: 'drop' }]
+    });
+    assert.equal(Object.hasOwn(jsOut, 'rows'), false);
+    assert.equal(jsOut.points[0].recorded_at, 3000);
+    assert.equal(jsOut.points[0].reading, 9.5);
+    const jsPtsOut = jsMod.adaptInput({
+      points: [{ ts: 3000, val: 9.5, extra: 'drop' }]
+    });
+    assert.deepEqual(jsPtsOut.points, [{ recorded_at: 3000, reading: 9.5 }]);
+
+    // Python adapter parity for P0-4 & P1-6
+    const pyBind = await synthesizeHexagonalBinding({
+      bundle: sealed.data.bundle,
+      targetStack: 'python-fastapi',
+      fieldMap: { ts: 'recorded_at', val: 'reading' },
+      localSample: { points: [{ ts: 1000, val: 12.5, extra: 'drop' }] }
+    });
+    assert.equal(pyBind.ok, true);
+    const pyPath = path.join(tmpDir, 'nested_adapter.py');
+    fs.writeFileSync(pyPath, pyBind.data.adapterSource, 'utf8');
+    const pyRun = spawnSync(
+      'python3',
+      [
+        '-c',
+        `import importlib.util, json; s = importlib.util.spec_from_file_location('n', ${JSON.stringify(pyPath)}); m = importlib.util.module_from_spec(s); s.loader.exec_module(m); print(json.dumps({"points": m.adapt_input({"points": [{"ts": 3000, "val": 9.5, "extra": "drop"}]}), "rows": m.adapt_input({"rows": [{"ts": 4000, "val": 7.5, "extra": "drop"}]})}))`
+      ],
+      { encoding: 'utf8' }
+    );
+    assert.equal(pyRun.status, 0, pyRun.stderr);
+    const pyOut = JSON.parse(pyRun.stdout);
+    assert.deepEqual(pyOut.points, { points: [{ recorded_at: 3000, reading: 9.5 }] });
+    assert.equal(Object.hasOwn(pyOut.rows, 'rows'), false);
+    assert.equal(pyOut.rows.points[0].recorded_at, 4000);
+    assert.equal(pyOut.rows.points[0].reading, 7.5);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Lens 4 R02 [P1-7]: explicit TypeScript adoption and adapter generation share entry filename helper', async () => {
+  assert.equal(resolveBrickEntryFileName(undefined), 'index.js');
+  assert.equal(resolveBrickEntryFileName('typescript'), 'index.ts');
+  assert.equal(resolveBrickEntryFileName('TS'), 'index.ts');
+  assert.equal(resolveBrickEntryFileName('mts'), 'index.ts');
+  assert.equal(resolveBrickEntryFileName('cts'), 'index.ts');
+  assert.equal(resolveBrickEntryFileName('tsx'), 'index.tsx');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kruschstack-r02-ts-entry-'));
+  try {
+    const stack = createKruschStack({ workspaceRoot: tmpDir, ephemeral: true });
+    for (const [lang, expectedFile] of [
+      ['typescript', 'index.ts'],
+      ['mts', 'index.ts'],
+      ['cts', 'index.ts'],
+      ['tsx', 'index.tsx']
+    ]) {
+      const sealed = await stack.brickExchange.sealBrick({
+        orgId: 'org-alpha',
+        authorId: 'alice',
+        blueprint: {
+          id: `r02-lang-${lang}`,
+          language: lang,
+          exportName: 'echo',
+          inputSchema: { type: 'object' },
+          outputSchema: { type: 'object' }
+        },
+        source: `export function echo(x: any) { if (!x || typeof x !== 'object') throw new Error('bad'); return x; }`,
+        positiveChecks: [{ name: 'ok', input: { a: 1 }, expectedOutput: { a: 1 } }],
+        faultChecks: [{ name: 'flt', input: null, expectThrow: true }]
+      });
+      assert.equal(sealed.ok, true, JSON.stringify(sealed));
+      const bind = await synthesizeHexagonalBinding({
+        bundle: sealed.data.bundle,
+        targetStack: 'typescript-node'
+      });
+      assert.equal(bind.ok, true, JSON.stringify(bind));
+      assert.match(bind.data.adapterSource, new RegExp(`from "\\./${expectedFile.replace('.', '\\.')}"`));
+
+      const adoptDir = path.join(tmpDir, `adopt-${lang}`);
+      const adoptRes = await stack.brickExchange.adoptBrick({
+        bundle: sealed.data.bundle,
+        targetRepoDir: adoptDir,
+        viewerOrgId: 'org-alpha',
+        viewerId: 'alice',
+        bindingSource: bind.data.adapterSource
+      });
+      assert.equal(adoptRes.ok, true, JSON.stringify(adoptRes));
+      assert.ok(fs.existsSync(path.join(adoptDir, 'bricks', `r02-lang-${lang}`, expectedFile)));
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Lens 4 R02 [P1-8]: multi-declarator extraction handles regex and TS generic initializers', () => {
+  const reSrc = `re = /;/, ok = true;`;
+  assert.deepEqual(extractExportedDeclaratorNames(reSrc, 0), ['re', 'ok']);
+
+  const reClassSrc = `re = /[,;]/g, ok = true;`;
+  assert.deepEqual(extractExportedDeclaratorNames(reClassSrc, 0), ['re', 'ok']);
+
+  const genericSrc = `cache = new Map<string, number>(), size = cache.size;`;
+  assert.deepEqual(extractExportedDeclaratorNames(genericSrc, 0), ['cache', 'size']);
+
+  const nestedGenericSrc = `m = new Map<string, Map<string, number>>(), count = m.size;`;
+  assert.deepEqual(extractExportedDeclaratorNames(nestedGenericSrc, 0), ['m', 'count']);
+
+  const cmpSrc = `a = x < y, b = y > z;`;
+  assert.deepEqual(extractExportedDeclaratorNames(cmpSrc, 0), ['a', 'b']);
+});
+
+test('Lens 4 R02 [P1-9]: semicolonless side-effect import does not merge with following import statement', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kruschstack-r02-imports-'));
+  try {
+    const repoDir = path.join(tmpDir, 'repo');
+    fs.mkdirSync(repoDir, { recursive: true });
+    fs.writeFileSync(path.join(repoDir, 'init.js'), `export const initialized = true;\n`, 'utf8');
+    fs.writeFileSync(path.join(repoDir, 'modA.js'), `export const a = 1;\nexport const b = 2;\n`, 'utf8');
+    fs.writeFileSync(
+      path.join(repoDir, 'consumer.js'),
+      `import './init.js'\nimport { a, b } from './modA.js'\nexport const sum = a + b;\n`,
+      'utf8'
+    );
+
+    const compiled = compileDirectoryToHydraGraph(repoDir);
+    assert.equal(compiled.ok, true);
+    const consumerEdges = compiled.data.edges.filter(
+      (e) => e.type === 'IMPORTS' && e.from.includes('consumer.js')
+    );
+    assert.ok(
+      consumerEdges.some((e) => e.to.includes('init.js')),
+      `Expected edge to init.js, got ${JSON.stringify(consumerEdges)}`
+    );
+    assert.ok(
+      consumerEdges.some((e) => e.to.includes('modA.js')),
+      `Expected edge to modA.js, got ${JSON.stringify(consumerEdges)}`
+    );
+
+    // Brick-exchange blast radius must NOT fabricate a missing default import from modA.js
+    const stack = createKruschStack({ workspaceRoot: tmpDir, ephemeral: true });
+    const verifyRes = await stack.brickExchange.verifyBlastRadius({
+      repoDir,
+      candidateEdits: { 'modA.js': `export const a = 10;\nexport const b = 20;\n` }
+    });
+    assert.equal(verifyRes.ok, true, `Unexpected blast radius error: ${JSON.stringify(verifyRes)}`);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
