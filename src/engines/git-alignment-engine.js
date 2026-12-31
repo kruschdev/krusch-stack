@@ -331,6 +331,8 @@ export function parseUnifiedDiffFiles(diffText, options = {}) {
     oldPath,
     newPath,
     status: 'modified',
+    isDiffGit: false,
+    hasFileHeaders: false,
     isRename: false,
     isCopy: false,
     isNew: false,
@@ -348,6 +350,7 @@ export function parseUnifiedDiffFiles(diffText, options = {}) {
       const oldP = pair ? normalizeRepoRelativePath(pair[0], { stripDiffPrefix: true }) : null;
       const newP = pair ? normalizeRepoRelativePath(pair[1], { stripDiffPrefix: true }) : null;
       current = createBlankEntry(oldP, newP);
+      current.isDiffGit = true;
       continue;
     }
 
@@ -406,7 +409,10 @@ export function parseUnifiedDiffFiles(diffText, options = {}) {
       i + 1 < lines.length &&
       /^\+\+\+\s+([^\t\r\n]+)/.test(lines[i + 1])
     ) {
-      if (current && (current.oldHunks.length > 0 || current.addedLines.length > 0 || current.isDeleted || current.isNew)) {
+      if (
+        current &&
+        (current.hasFileHeaders || current.oldHunks.length > 0 || current.addedLines.length > 0)
+      ) {
         finalizeCurrent();
       }
       if (!current) {
@@ -417,20 +423,31 @@ export function parseUnifiedDiffFiles(diffText, options = {}) {
       hunkNewRemaining = 0;
       const rawOld = /^---\s+([^\t\r\n]+)/.exec(line)[1].trim();
       const rawNew = /^\+\+\+\s+([^\t\r\n]+)/.exec(lines[i + 1])[1].trim();
-      if (rawOld === '/dev/null' || unquoteGitPath(rawOld) === '/dev/null') {
+      const unquotedOld = unquoteGitPath(rawOld);
+      const unquotedNew = unquoteGitPath(rawNew);
+      const oldIsNull = rawOld === '/dev/null' || unquotedOld === '/dev/null';
+      const newIsNull = rawNew === '/dev/null' || unquotedNew === '/dev/null';
+      const oldHasA = /^a\//.test(unquotedOld);
+      const newHasB = /^b\//.test(unquotedNew);
+      const shouldStripPrefix =
+        (oldHasA && newHasB) ||
+        (Boolean(current.isDiffGit) && ((oldIsNull && newHasB) || (newIsNull && oldHasA)));
+
+      if (oldIsNull) {
         current.oldPath = null;
         current.isNew = true;
       } else {
-        const parsedOld = normalizeRepoRelativePath(rawOld, { stripDiffPrefix: true });
+        const parsedOld = normalizeRepoRelativePath(rawOld, { stripDiffPrefix: shouldStripPrefix });
         if (parsedOld) current.oldPath = parsedOld;
       }
-      if (rawNew === '/dev/null' || unquoteGitPath(rawNew) === '/dev/null') {
+      if (newIsNull) {
         current.newPath = null;
         current.isDeleted = true;
       } else {
-        const parsedNew = normalizeRepoRelativePath(rawNew, { stripDiffPrefix: true });
+        const parsedNew = normalizeRepoRelativePath(rawNew, { stripDiffPrefix: shouldStripPrefix });
         if (parsedNew) current.newPath = parsedNew;
       }
+      current.hasFileHeaders = true;
       i += 1;
       continue;
     }
@@ -1232,6 +1249,84 @@ function resolveSafeWorkspaceRepoFile(candidatePath, workspaceCtx, { fromDiffHea
   return null;
 }
 
+/**
+ * Safely resolves a repository-relative preimage path inside `workspaceCtx.realRoot`
+ * (independent of working-tree existence or file size) for `HEAD` lookup and `git blame HEAD`.
+ */
+function resolveSafeWorkspaceHeadPreimage(candidatePath, workspaceCtx) {
+  if (!candidatePath || typeof candidatePath !== 'string' || candidatePath.includes('\0')) {
+    return null;
+  }
+  const trimmed = candidatePath.trim();
+  if (!trimmed || trimmed === '/dev/null') return null;
+
+  const candidates = [];
+  if (path.isAbsolute(trimmed)) {
+    const abs = path.resolve(trimmed);
+    if (
+      abs !== workspaceCtx.resolvedRoot &&
+      !abs.startsWith(workspaceCtx.resolvedRoot + path.sep) &&
+      abs !== workspaceCtx.realRoot &&
+      !abs.startsWith(workspaceCtx.realRoot + path.sep)
+    ) {
+      return null;
+    }
+    candidates.push(abs);
+  } else {
+    const rawUnquoted = unquoteGitPath(trimmed).replace(/\\/g, '/').replace(/^(?:\.\/)+/, '');
+    if (!rawUnquoted || rawUnquoted.startsWith('/')) return null;
+    const rawParts = rawUnquoted.split('/');
+    if (rawParts.some((p) => !p || p === '.' || p === '..')) return null;
+    candidates.push(path.resolve(workspaceCtx.realRoot, rawUnquoted));
+
+    if (workspaceCtx.gitRoot && workspaceCtx.realRoot.startsWith(workspaceCtx.gitRoot + path.sep)) {
+      const wsSubPrefix =
+        path.relative(workspaceCtx.gitRoot, workspaceCtx.realRoot).replace(/\\/g, '/') + '/';
+      if (rawUnquoted.startsWith(wsSubPrefix)) {
+        const subRel = rawUnquoted.slice(wsSubPrefix.length);
+        if (subRel && !subRel.split('/').some((p) => !p || p === '.' || p === '..')) {
+          candidates.unshift(path.resolve(workspaceCtx.realRoot, subRel));
+        }
+      }
+    }
+  }
+
+  for (const candAbs of candidates) {
+    try {
+      // Ensure longest existing ancestor stays inside workspaceCtx.realRoot (blocks symlink escapes)
+      let probe = candAbs;
+      while (!fs.existsSync(probe)) {
+        const parent = path.dirname(probe);
+        if (parent === probe) break;
+        probe = parent;
+      }
+      if (fs.existsSync(probe)) {
+        const realProbe = fs.realpathSync(probe);
+        if (
+          realProbe !== workspaceCtx.realRoot &&
+          !realProbe.startsWith(workspaceCtx.realRoot + path.sep)
+        ) {
+          continue;
+        }
+      }
+      const wsRelPath = path.relative(workspaceCtx.realRoot, candAbs).replace(/\\/g, '/');
+      if (!wsRelPath || wsRelPath.startsWith('..') || path.isAbsolute(wsRelPath)) continue;
+      if (isLockfilePath(wsRelPath)) continue;
+      const repoRelForGit = workspaceCtx.gitRoot
+        ? path.relative(workspaceCtx.gitRoot, candAbs).replace(/\\/g, '/')
+        : wsRelPath;
+      if (!repoRelForGit || repoRelForGit.startsWith('..') || path.isAbsolute(repoRelForGit)) {
+        continue;
+      }
+      return { absPath: candAbs, wsRelPath, repoRelForGit };
+    } catch {
+      continue;
+    }
+  }
+
+  return null;
+}
+
 function coalesceLineRanges(lines) {
   if (!Array.isArray(lines) || lines.length === 0) return [];
   const sorted = [...new Set(lines.filter((n) => Number.isInteger(n) && n >= 1))].sort(
@@ -1684,20 +1779,42 @@ export function findBlamedDiffMemories(
       if (targets.length >= MAX_BLAME_FILES) break;
       if (!pf.oldPath || pf.oldHunks.length === 0) continue;
       // pf.oldPath has already been stripped once during parseUnifiedDiffFiles().
-      const resolved = resolveSafeWorkspaceRepoFile(pf.oldPath, wsCtx, { fromDiffHeader: false });
-      if (!resolved) continue;
-
-      let preimageTotalLines = resolved.totalLines;
+      // Resolve preimage candidate independently of working-tree existence so deleted,
+      // renamed-away, or emptied tracked files can still blame removed HEAD lines.
+      const headCandidate = resolveSafeWorkspaceHeadPreimage(pf.oldPath, wsCtx);
+      let resolved = null;
+      let preimageTotalLines = 0;
       let hasHeadPreimage = false;
-      try {
-        const repoRelForGit = wsCtx.gitRoot
-          ? path.relative(wsCtx.gitRoot, resolved.absPath).replace(/\\/g, '/')
-          : resolved.wsRelPath;
-        const headText = runGitExec(['show', `HEAD:${repoRelForGit}`], wsCtx.realRoot, DEFAULT_BLAME_TIMEOUT_MS);
-        preimageTotalLines = headText.length === 0 ? 0 : headText.split(/\r?\n/).length;
-        hasHeadPreimage = true;
-      } catch {
-        hasHeadPreimage = false;
+
+      if (headCandidate) {
+        try {
+          const headText = runGitExec(
+            ['show', `HEAD:${headCandidate.repoRelForGit}`],
+            wsCtx.realRoot,
+            DEFAULT_BLAME_TIMEOUT_MS
+          );
+          if (
+            Buffer.byteLength(headText, 'utf8') <= MAX_BLAMEABLE_FILE_BYTES &&
+            headText.indexOf('\0') === -1
+          ) {
+            preimageTotalLines = headText.length === 0 ? 0 : headText.split(/\r?\n/).length;
+            hasHeadPreimage = true;
+            resolved = {
+              absPath: headCandidate.absPath,
+              wsRelPath: headCandidate.wsRelPath,
+              text: headText,
+              totalLines: preimageTotalLines
+            };
+          }
+        } catch {
+          hasHeadPreimage = false;
+        }
+      }
+
+      if (!resolved) {
+        resolved = resolveSafeWorkspaceRepoFile(pf.oldPath, wsCtx, { fromDiffHeader: false });
+        if (!resolved) continue;
+        preimageTotalLines = resolved.totalLines;
       }
 
       const hunkRanges = pf.oldHunks.map((h) => [h.startLine, h.endLine]);

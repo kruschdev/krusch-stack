@@ -1156,6 +1156,7 @@ export function createToolGraph(tools = [], options = {}) {
           reason: chain.reason || 'infeasible_prerequisite',
           ...(chain.missingType ? { missingType: chain.missingType } : {})
         });
+        return false;
       }
       const missingSteps = chain.steps.filter((s) => !selectedMap.has(s.toolName));
       const neededSlots = missingSteps.length + 1;
@@ -1278,6 +1279,14 @@ export function createToolGraph(tools = [], options = {}) {
           combinedScores,
           allowedComponent
         );
+        if (!chain.feasible) {
+          missingPrerequisites.push({
+            forTool: lc.targetName,
+            reason: chain.reason || 'infeasible_prerequisite',
+            ...(chain.missingType ? { missingType: chain.missingType } : {})
+          });
+          continue;
+        }
         const missingSteps = chain.steps.filter((s) => !selectedMap.has(s.toolName));
         if (selectedMap.size + missingSteps.length + 1 > effectiveBudget) continue;
 
@@ -1618,40 +1627,7 @@ export function createToolGraph(tools = [], options = {}) {
       );
     }
 
-    try {
-      if (typeof handler === 'function') {
-        const result = await handler(safeArgs);
-        if (
-          result &&
-          typeof result === 'object' &&
-          !Array.isArray(result) &&
-          typeof result.ok === 'boolean' &&
-          typeof result.tool === 'string' &&
-          typeof result.summary === 'string'
-        ) {
-          return result.data !== undefined || result.error !== undefined
-            ? result
-            : { ...result, data: {} };
-        }
-        if (result && typeof result === 'object' && !Array.isArray(result) && result.ok === false) {
-          return errorEnvelope(
-            result.error?.code || 'TOOL_EXECUTION_FAILED',
-            String(result.summary || result.error?.message || result.error || `Tool ${cleanName} returned ok: false`),
-            { toolName: cleanName, result },
-            'tool_graph.call_tool'
-          );
-        }
-        return okEnvelope(
-          'tool_graph.call_tool',
-          `Executed deferred tool ${cleanName}`,
-          {
-            toolName: cleanName,
-            result
-          }
-        );
-      }
-
-      const result = await dispatcher(cleanName, safeArgs);
+    const normalizeDeferredToolResult = (result) => {
       if (
         result &&
         typeof result === 'object' &&
@@ -1664,6 +1640,14 @@ export function createToolGraph(tools = [], options = {}) {
           ? result
           : { ...result, data: {} };
       }
+      if (result && typeof result === 'object' && !Array.isArray(result) && result.ok === false) {
+        return errorEnvelope(
+          result.error?.code || 'TOOL_EXECUTION_FAILED',
+          String(result.summary || result.error?.message || result.error || `Tool ${cleanName} returned ok: false`),
+          { toolName: cleanName, result },
+          'tool_graph.call_tool'
+        );
+      }
       return okEnvelope(
         'tool_graph.call_tool',
         `Executed deferred tool ${cleanName}`,
@@ -1672,6 +1656,16 @@ export function createToolGraph(tools = [], options = {}) {
           result
         }
       );
+    };
+
+    try {
+      if (typeof handler === 'function') {
+        const result = await handler(safeArgs);
+        return normalizeDeferredToolResult(result);
+      }
+
+      const result = await dispatcher(cleanName, safeArgs);
+      return normalizeDeferredToolResult(result);
     } catch (err) {
       return errorEnvelope(
         'TOOL_EXECUTION_FAILED',

@@ -175,6 +175,20 @@ export function createWorkspaceEngine({ db, workspaceRoot = process.cwd() } = {}
 
     const dir = path.dirname(verifiedDiskPath);
     const tmpPath = path.join(dir, `.${path.basename(verifiedDiskPath)}.${process.pid}.${Date.now()}.tmp`);
+    let hadPreviousFile = false;
+    let previousContent = null;
+    try {
+      const prevStat = fs.statSync(verifiedDiskPath);
+      if (prevStat.isFile()) {
+        previousContent = fs.readFileSync(verifiedDiskPath);
+        hadPreviousFile = true;
+      }
+    } catch (statErr) {
+      if (statErr?.code !== 'ENOENT') {
+        throw statErr;
+      }
+    }
+
     try {
       fs.writeFileSync(tmpPath, textContent, 'utf8');
       fs.renameSync(tmpPath, verifiedDiskPath);
@@ -185,14 +199,36 @@ export function createWorkspaceEngine({ db, workspaceRoot = process.cwd() } = {}
       throw err;
     }
 
-    db.prepare(`
-      INSERT INTO workspace_files (path, mime_type, content, updated_at)
-      VALUES (?, ?, ?, datetime('now'))
-      ON CONFLICT(path) DO UPDATE SET
-        mime_type = excluded.mime_type,
-        content = excluded.content,
-        updated_at = datetime('now')
-    `).run(cleanRel, resolvedMime, textContent);
+    try {
+      db.prepare(`
+        INSERT INTO workspace_files (path, mime_type, content, updated_at)
+        VALUES (?, ?, ?, datetime('now'))
+        ON CONFLICT(path) DO UPDATE SET
+          mime_type = excluded.mime_type,
+          content = excluded.content,
+          updated_at = datetime('now')
+      `).run(cleanRel, resolvedMime, textContent);
+    } catch (err) {
+      if (hadPreviousFile && previousContent !== null) {
+        const rollbackTmp = path.join(
+          dir,
+          `.${path.basename(verifiedDiskPath)}.${process.pid}.${Date.now()}.rollback.tmp`
+        );
+        try {
+          fs.writeFileSync(rollbackTmp, previousContent);
+          fs.renameSync(rollbackTmp, verifiedDiskPath);
+        } catch {
+          try {
+            if (fs.existsSync(rollbackTmp)) fs.unlinkSync(rollbackTmp);
+          } catch {}
+        }
+      } else {
+        try {
+          if (fs.existsSync(verifiedDiskPath)) fs.unlinkSync(verifiedDiskPath);
+        } catch {}
+      }
+      throw err;
+    }
 
     return {
       path: cleanRel,
@@ -213,13 +249,20 @@ export function createWorkspaceEngine({ db, workspaceRoot = process.cwd() } = {}
 
     if (!row) {
       let existingDiskContent = null;
+      const { diskPath } = resolveSafeWorkspaceMirror(mirrorRoot, 'STEERING.md', rootDir);
+      let diskStat = null;
       try {
-        const { diskPath } = resolveSafeWorkspaceMirror(mirrorRoot, 'STEERING.md', rootDir);
-        if (fs.existsSync(diskPath) && fs.statSync(diskPath).isFile()) {
-          existingDiskContent = fs.readFileSync(diskPath, 'utf8');
+        diskStat = fs.statSync(diskPath);
+      } catch (err) {
+        if (err?.code !== 'ENOENT') {
+          throw err;
         }
-      } catch {
-        existingDiskContent = null;
+      }
+      if (diskStat) {
+        if (!diskStat.isFile()) {
+          throw new Error(`STEERING.md mirror path is not a regular file: ${diskPath}`);
+        }
+        existingDiskContent = fs.readFileSync(diskPath, 'utf8');
       }
 
       if (existingDiskContent !== null) {

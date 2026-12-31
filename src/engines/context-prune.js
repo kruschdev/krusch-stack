@@ -29,18 +29,25 @@ export function prunePreRetrieval(query) {
 }
 
 /**
- * Extracts a lowercase word set (words > 2 chars) for Jaccard similarity.
+ * Extracts a lowercase word set (words > 2 chars, alphanumeric codes, or 2-letter uppercase
+ * identifiers such as US/EU/UK) for Jaccard similarity.
  * @param {string} [text='']
  * @returns {Set<string>}
  */
 function tokenizeWordSet(text = '') {
   if (!text) return new Set();
-  return new Set(
-    String(text)
-      .toLowerCase()
-      .split(/\W+/)
-      .filter((w) => w.length > 2 || /^(?:[a-z]\d+|\d+[a-z]|\d+)$/i.test(w))
-  );
+  const out = new Set();
+  for (const raw of String(text).split(/\W+/)) {
+    if (!raw) continue;
+    if (
+      raw.length > 2 ||
+      /^(?:[a-z]\d+|\d+[a-z]|\d+)$/i.test(raw) ||
+      /^[A-Z]{2}$/.test(raw)
+    ) {
+      out.add(raw.toLowerCase());
+    }
+  }
+  return out;
 }
 
 function jaccardSimilaritySets(setA, setB) {

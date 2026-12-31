@@ -15,7 +15,7 @@ import {
   findBlamedDiffMemories
 } from '../src/engines/git-alignment-engine.js';
 import { createContextEngine, evaluateSpanDrift } from '../src/engines/context-engine.js';
-import { cosineSimilarity } from '../src/engines/context-lexical.js';
+import { cosineSimilarity, estimateTokens } from '../src/engines/context-lexical.js';
 import { detectStackConflicts } from '../src/engines/context-epistemic.js';
 import { prunePostRetrieval, prunePreSynthesis } from '../src/engines/context-prune.js';
 import {
@@ -657,5 +657,483 @@ describe('Dual Audit Lens 2 — Regression Suite (P0/P1 items 1..42)', () => {
         db.close();
       }
     });
+  });
+
+  // === R02 P0/P1 Regression Suite (items 1..14) ===
+  test('R02-1 [P0]: git-engine generated repoName never overwrites colliding repository row', () => {
+    withTempWorkspace('lens2-r02-gitcol-', ({ dir }) => {
+      const repoA = path.join(dir, 'alpha', 'service');
+      const repoB = path.join(dir, 'beta', 'service');
+      fs.mkdirSync(repoA, { recursive: true });
+      fs.mkdirSync(repoB, { recursive: true });
+      fs.writeFileSync(path.join(repoA, 'a.js'), 'export function alphaFn() { return 1; }\n', 'utf8');
+      fs.writeFileSync(path.join(repoB, 'b.js'), 'export function betaFn() { return 2; }\n', 'utf8');
+
+      const db = openStackDatabase({ dbPath: ':memory:' });
+      try {
+        const gitEng = createGitEngine({ db, workspaceRoot: dir });
+        const idxA = gitEng.indexRepo({ repoPath: repoA });
+        assert.equal(idxA.ok, true);
+
+        // Pre-seed the exact 8-char hash name that repoB would normally generate, pointing elsewhere
+        const fakeOther = path.join(dir, 'other');
+        fs.mkdirSync(fakeOther, { recursive: true });
+        const realB = fs.realpathSync(repoB);
+        // Compute expected sha256 via indexRepo's behavior by using node:crypto dynamic import-free approach:
+        // insert collision via existing db row from repoA? Use createHash via fs/child_process or import.
+        const hash8 = execFileSync(
+          '/usr/bin/node',
+          ['-e', `import('node:crypto').then(c => console.log(c.createHash('sha256').update(process.argv[1]).digest('hex').slice(0,8)))`, realB],
+          { encoding: 'utf8' }
+        ).trim();
+        const collidingName = `service-${hash8}`;
+        db.prepare(
+          `INSERT INTO git_repositories (name, root_path, head_commit, indexed_at) VALUES (?, ?, 'deadbeef', datetime('now'))`
+        ).run(collidingName, fakeOther);
+
+        const idxB = gitEng.indexRepo({ repoPath: repoB });
+        assert.equal(idxB.ok, true);
+        assert.notEqual(idxB.data.repo, idxA.data.repo);
+        assert.notEqual(idxB.data.repo, collidingName);
+
+        const preserved = db.prepare('SELECT root_path FROM git_repositories WHERE name = ?').get(collidingName);
+        assert.equal(preserved.root_path, fakeOther, 'Existing repository row must not be overwritten');
+      } finally {
+        db.close();
+      }
+    });
+  });
+
+  test('R02-2 [P0] & R02-12 [P1]: workspace-engine propagates STEERING read error and rolls back mirror on SQLite failure', () => {
+    withTempWorkspace('lens2-r02-ws-', ({ dir }) => {
+      const mirrorDir = path.join(dir, '.krusch-stack', 'workspace');
+      fs.mkdirSync(mirrorDir, { recursive: true });
+      const steeringPath = path.join(mirrorDir, 'STEERING.md');
+      fs.writeFileSync(steeringPath, '# Custom Preserved Steering\n', 'utf8');
+
+      // Use a directory named STEERING.md to guarantee a non-ENOENT read error even as root
+      fs.unlinkSync(steeringPath);
+      fs.mkdirSync(steeringPath);
+
+      const db = openStackDatabase({ dbPath: ':memory:' });
+      try {
+        const ws = createWorkspaceEngine({ db, workspaceRoot: dir });
+        assert.throws(() => ws.getAgentSteering(), /not a regular file|EISDIR/i);
+        assert.equal(fs.statSync(steeringPath).isDirectory(), true, 'Must not overwrite existing STEERING.md path on non-ENOENT error');
+
+        // Also test EACCES read error when running as non-root
+        if (process.getuid && process.getuid() !== 0) {
+          fs.rmdirSync(steeringPath);
+          fs.writeFileSync(steeringPath, '# Secret Steering\n', 'utf8');
+          fs.chmodSync(steeringPath, 0o000);
+          try {
+            assert.throws(() => ws.getAgentSteering(), /EACCES|permission/i);
+            fs.chmodSync(steeringPath, 0o600);
+            assert.equal(fs.readFileSync(steeringPath, 'utf8'), '# Secret Steering\n');
+          } finally {
+            try { fs.chmodSync(steeringPath, 0o600); } catch {}
+          }
+        }
+
+        // R02-12: SQLite failure on update restores previous mirror bytes; on create unlinks new mirror
+        const ok1 = ws.writeDriveFile({ path: 'notes.md', content: 'version-1' });
+        assert.equal(ok1.ok, true);
+        const notesDisk = path.join(mirrorDir, 'notes.md');
+        assert.equal(fs.readFileSync(notesDisk, 'utf8'), 'version-1');
+
+        db.exec(`
+          CREATE TRIGGER block_ws_writes BEFORE UPDATE ON workspace_files
+          BEGIN
+            SELECT RAISE(ABORT, 'simulated sqlite update failure');
+          END;
+          CREATE TRIGGER block_ws_inserts BEFORE INSERT ON workspace_files
+          WHEN NEW.path = 'brand-new.md'
+          BEGIN
+            SELECT RAISE(ABORT, 'simulated sqlite insert failure');
+          END;
+        `);
+
+        const failUpdate = ws.writeDriveFile({ path: 'notes.md', content: 'version-2-uncommitted' });
+        assert.equal(failUpdate.ok, false);
+        assert.equal(fs.readFileSync(notesDisk, 'utf8'), 'version-1', 'Mirror must roll back to version-1 when SQLite update throws');
+
+        const failInsert = ws.writeDriveFile({ path: 'brand-new.md', content: 'ghost' });
+        assert.equal(failInsert.ok, false);
+        assert.equal(fs.existsSync(path.join(mirrorDir, 'brand-new.md')), false, 'Newly created mirror must be unlinked when SQLite insert throws');
+      } finally {
+        db.close();
+      }
+    });
+  });
+
+  test('R02-3 [P1]: fs-engine redacts symlinked .env via both alias and target and prunes deleted directory descendants', () => {
+    withTempWorkspace('lens2-r02-fs-', ({ dir }) => {
+      fs.writeFileSync(path.join(dir, 'secret.env'), 'DB_PASS=ultra_secret_987\n', 'utf8');
+      fs.symlinkSync(path.join(dir, 'secret.env'), path.join(dir, 'runtime-config.txt'));
+
+      fs.writeFileSync(path.join(dir, 'plain.txt'), 'TOKEN=also_secret_654\n', 'utf8');
+      fs.symlinkSync(path.join(dir, 'plain.txt'), path.join(dir, 'alias.env'));
+
+      const docsDir = path.join(dir, 'docs');
+      fs.mkdirSync(docsDir, { recursive: true });
+      fs.writeFileSync(path.join(docsDir, 'note.md'), '# Doc Note\ndeleted_descendant_marker\n', 'utf8');
+
+      const db = openStackDatabase({ dbPath: ':memory:' });
+      try {
+        const fsEng = createFsEngine({ db, workspaceRoot: dir });
+        const syncRes = fsEng.sync({});
+        assert.equal(syncRes.ok, true);
+
+        const cfgPage = db.prepare('SELECT page_text FROM fs_pages WHERE file_path = ?').get('runtime-config.txt');
+        assert.ok(cfgPage, 'Symlink to secret.env should be indexed');
+        assert.ok(!cfgPage.page_text.includes('ultra_secret_987'), 'Target .env secret must be redacted');
+
+        const aliasPage = db.prepare('SELECT page_text FROM fs_pages WHERE file_path = ?').get('alias.env');
+        assert.ok(aliasPage, 'Symlink named alias.env should be indexed');
+        assert.ok(!aliasPage.page_text.includes('also_secret_654'), 'Alias .env secret must be redacted');
+
+        // Delete docs/ directory and targeted-sync ['docs']
+        fs.rmSync(docsDir, { recursive: true, force: true });
+        const targeted = fsEng.sync({ paths: ['docs'] });
+        assert.ok(targeted.data.pages_removed >= 1);
+        const remaining = db.prepare('SELECT file_path FROM fs_pages WHERE file_path LIKE ?').all('docs/%');
+        assert.equal(remaining.length, 0, 'Deleted directory descendants must be pruned on targeted sync');
+      } finally {
+        db.close();
+      }
+    });
+  });
+
+  test('R02-4 [P1]: git-engine AST handles generic return types, multiline arrows, single-line class & delete(), Python f-strings/docstrings, and Java owner-qualified calls', () => {
+    withTempWorkspace('lens2-r02-ast-', ({ dir }) => {
+      fs.writeFileSync(
+        path.join(dir, 'sample.ts'),
+        [
+          'async function load(): Promise<User> { return fetchUser(); }',
+          'function unrelated() { return other(); }',
+          'const format = (x) =>',
+          '{ return render(x); };',
+          'class Worker { run(){ go(); } idle(){ rest(); } delete(key){ remove(key); } }'
+        ].join('\n'),
+        'utf8'
+      );
+      fs.writeFileSync(
+        path.join(dir, 'sample.py'),
+        [
+          'def greet(x):',
+          '    """',
+          '    def demo():',
+          '        fake_call()',
+          '    """',
+          '    return f"result: {real(x)}"'
+        ].join('\n'),
+        'utf8'
+      );
+      const javaSrc = [
+        'public class Ledger {',
+        '  public static int helper() { return 1; }',
+        '  public static int total() { return Ledger.helper(); }',
+        '}'
+      ].join('\n');
+
+      const db = openStackDatabase({ dbPath: ':memory:' });
+      try {
+        const gitEng = createGitEngine({ db, workspaceRoot: dir });
+        const idx = gitEng.indexRepo({ repoPath: dir });
+        assert.equal(idx.ok, true);
+
+        const loadEdges = db
+          .prepare('SELECT to_symbol FROM git_edges WHERE repo_name = ? AND from_file = ? AND from_symbol = ?')
+          .all(idx.data.repo, 'sample.ts', 'load')
+          .map((r) => r.to_symbol);
+        assert.deepEqual(loadEdges, ['fetchUser']);
+
+        const formatEdges = db
+          .prepare('SELECT to_symbol FROM git_edges WHERE repo_name = ? AND from_file = ? AND from_symbol = ?')
+          .all(idx.data.repo, 'sample.ts', 'format')
+          .map((r) => r.to_symbol);
+        assert.deepEqual(formatEdges, ['render']);
+
+        const tsSyms = db
+          .prepare('SELECT symbol_name FROM git_symbols WHERE repo_name = ? AND file_path = ?')
+          .all(idx.data.repo, 'sample.ts')
+          .map((r) => r.symbol_name);
+        assert.ok(tsSyms.includes('Worker.run'));
+        assert.ok(tsSyms.includes('Worker.idle'));
+        assert.ok(tsSyms.includes('Worker.delete'));
+
+        const pySyms = db
+          .prepare('SELECT symbol_name FROM git_symbols WHERE repo_name = ? AND file_path = ?')
+          .all(idx.data.repo, 'sample.py')
+          .map((r) => r.symbol_name);
+        assert.deepEqual(pySyms, ['greet'], 'Docstring def demo() must not become a phantom symbol');
+
+        const pyEdges = db
+          .prepare('SELECT to_symbol FROM git_edges WHERE repo_name = ? AND from_file = ? AND from_symbol = ?')
+          .all(idx.data.repo, 'sample.py', 'greet')
+          .map((r) => r.to_symbol);
+        assert.ok(pyEdges.includes('real'), 'f-string expression call real(x) must be captured');
+        assert.ok(!pyEdges.includes('fake_call'), 'Docstring call must not be captured');
+
+        const javaParsed = parseJavaSymbols(javaSrc);
+        assert.ok(
+          javaParsed.edges.some((e) => e.from_symbol === 'Ledger.total' && e.to_symbol === 'Ledger.helper'),
+          'Same-class static Ledger.helper() call must resolve to Ledger.helper'
+        );
+      } finally {
+        db.close();
+      }
+    });
+  });
+
+  test('R02-5 [P1]: git-alignment-engine avoids duplicate new-file entries, only strips paired a/b prefixes, and blames deleted HEAD files', () => {
+    const newFileDiff = [
+      'diff --git a/new.js b/new.js',
+      'new file mode 100644',
+      '--- /dev/null',
+      '+++ b/new.js',
+      '@@ -0,0 +1,2 @@',
+      '+export const x = 1;',
+      '+export const y = 2;'
+    ].join('\n');
+    const parsedNew = parseUnifiedDiffFiles(newFileDiff);
+    assert.equal(parsedNew.length, 1, 'New-file git diff must produce exactly 1 entry');
+    assert.equal(parsedNew[0].filePath, 'new.js');
+    assert.equal(parsedNew[0].status, 'added');
+
+    const unpairedPlainDiff = [
+      '--- a/mod.js',
+      '+++ a/mod.js',
+      '@@ -1 +1 @@',
+      '-old',
+      '+new'
+    ].join('\n');
+    const parsedPlain = parseUnifiedDiffFiles(unpairedPlainDiff);
+    assert.equal(parsedPlain.length, 1);
+    assert.equal(parsedPlain[0].oldPath, 'a/mod.js', 'Unpaired plain diff prefix a/ must not be stripped');
+    assert.equal(parsedPlain[0].newPath, 'a/mod.js');
+
+    withTempWorkspace('lens2-r02-blame-', ({ dir }) => {
+      execFileSync('git', ['init'], { cwd: dir, stdio: 'ignore' });
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir, stdio: 'ignore' });
+      execFileSync('git', ['config', 'user.name', 'Tester'], { cwd: dir, stdio: 'ignore' });
+      fs.writeFileSync(path.join(dir, 'gone.js'), 'export const keep = 1;\nexport const rule = 2;\n', 'utf8');
+      execFileSync('git', ['add', 'gone.js'], { cwd: dir, stdio: 'ignore' });
+      execFileSync('git', ['commit', '-m', 'Add gone.js\n\nConstraint: preserve rule invariant'], {
+        cwd: dir,
+        stdio: 'ignore'
+      });
+      const headSha = execFileSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
+      fs.unlinkSync(path.join(dir, 'gone.js'));
+
+      const deleteDiff = [
+        'diff --git a/gone.js b/gone.js',
+        'deleted file mode 100644',
+        '--- a/gone.js',
+        '+++ /dev/null',
+        '@@ -1,2 +0,0 @@',
+        '-export const keep = 1;',
+        '-export const rule = 2;'
+      ].join('\n');
+
+      const db = openStackDatabase({ dbPath: ':memory:' });
+      try {
+        const ctxEng = createContextEngine({ db, workspaceRoot: dir, ephemeral: true });
+        ctxEng.remember({
+          category: 'invariant',
+          content: `Keep rule export from commit ${headSha}`,
+          provenance: { file: 'gone.js', locator: 'L1-L2' }
+        });
+        const blamed = findBlamedDiffMemories(deleteDiff, { workspaceRoot: dir, db });
+        assert.ok(blamed.length >= 1, 'Deleted tracked file must still blame removed HEAD lines');
+        assert.ok(blamed.some((b) => String(b.commit_sha || '').startsWith(headSha) || String(b.summary || b.content || '').includes('rule')));
+      } finally {
+        db.close();
+      }
+    });
+  });
+
+  test('R02-6, R02-7, R02-10 [P1]: context-engine include_lineage=false, markdown budget enforcement with conflicts, and masked relocation checks', () => {
+    withTempWorkspace('lens2-r02-ctx-', ({ dir }) => {
+      // File with declaration ONLY inside a string literal
+      fs.writeFileSync(
+        path.join(dir, 'docs.js'),
+        "const info = 'example: function myMovedFn() {}';\nexport { info };\n",
+        'utf8'
+      );
+
+      const db = openStackDatabase({ dbPath: ':memory:' });
+      try {
+        const ctxEng = createContextEngine({ db, workspaceRoot: dir, ephemeral: true });
+
+        // R02-6: include_lineage: false must not leak superseded history
+        const v1 = ctxEng.remember({
+          category: 'decision',
+          content: 'Deprecated zephyr legacy protocol version one'
+        });
+        const rev = ctxEng.revise({
+          action: 'supersede',
+          target_id: v1.data.id,
+          new_content: 'Adopted modern borealis protocol version two',
+          reason: 'upgrade'
+        });
+        const noLin = ctxEng.retrieve({
+          query: 'zephyr legacy',
+          include_lineage: false
+        });
+        assert.equal(noLin.ok, true);
+        assert.ok(noLin.data.items.every((it) => !it.lineage));
+        assert.ok(!noLin.data.chronological_order.includes(v1.data.id), 'Superseded ID must not leak into chronological_order');
+        assert.ok(!String(noLin.data.rendered_context).includes('zephyr legacy protocol version one'));
+        assert.ok(!noLin.data.items.some((it) => it.id === rev.data.new_id), 'Superseded-only query must not surface child via lineage when include_lineage=false');
+
+        // R02-7: include_markdown: true respects token budget for 150, 320, 400 with conflicting decisions
+        ctxEng.remember({
+          category: 'decision',
+          content: 'Always enable strict TLS certificate pinning on gateway webhook dispatcher connections for production safety'
+        });
+        ctxEng.remember({
+          category: 'decision',
+          content: 'Never enable strict TLS certificate pinning on gateway webhook dispatcher connections for production safety'
+        });
+        for (const budget of [150, 320, 400]) {
+          const res = ctxEng.retrieve({
+            query: 'strict TLS certificate pinning gateway webhook dispatcher',
+            limit_tokens: budget,
+            include_markdown: true
+          });
+          assert.equal(res.ok, true);
+          const actualTokens = estimateTokens(res.data.rendered_context);
+          assert.ok(
+            actualTokens <= budget,
+            `rendered_context (${actualTokens} tokens) must fit within budget ${budget}`
+          );
+        }
+
+        // R02-10: Relocation must not accept declaration text inside a string literal as ast_symbol_name
+        db.prepare(`
+          INSERT INTO git_symbols (repo_name, file_path, symbol_name, symbol_type, signature, start_line, end_line, symbol_hash, snippet)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run('repo', 'docs.js', 'myMovedFn', 'function', 'function myMovedFn()', 1, 1, 'abc', "const info = 'example: function myMovedFn() {}';");
+        const drift = evaluateSpanDrift(
+          {
+            provenance_file: 'missing.js',
+            provenance_locator: 'L1',
+            quoted_sentence: 'function myMovedFn(reformattedArg) {}',
+            anchor_hash: null
+          },
+          dir,
+          db
+        );
+        assert.equal(drift.moved_candidate, undefined, 'String-literal example declaration must not be suggested as ast_symbol_name relocation');
+      } finally {
+        db.close();
+      }
+    });
+  });
+
+  test('R02-8 & R02-9 [P1]: epistemic metric contexts are disjoint-safe & symmetric; prune preserves short uppercase identifiers', () => {
+    const disjoint = detectStackConflicts([
+      { id: 1, content: 'Set worker service cache ttl 60s for reads' },
+      { id: 2, content: 'Set worker service retry backoff 5s for reads' }
+    ]);
+    assert.equal(disjoint.length, 0, 'Disjoint non-empty metric contexts must not conflict');
+
+    const orderA = detectStackConflicts([
+      { id: 1, content: 'Configure worker service timeout 10s' },
+      { id: 2, content: 'Configure worker service timeout 10s and delay 20s' }
+    ]);
+    const orderB = detectStackConflicts([
+      { id: 2, content: 'Configure worker service timeout 10s and delay 20s' },
+      { id: 1, content: 'Configure worker service timeout 10s' }
+    ]);
+    assert.equal(orderA.length, 0);
+    assert.equal(orderB.length, 0, 'Contextual metric conflict check must be order-independent');
+
+    const pruned = prunePostRetrieval([
+      { id: 1, content: 'Use region US' },
+      { id: 2, content: 'Use region EU' }
+    ]);
+    assert.equal(pruned.length, 2, 'Short uppercase region identifiers US/EU must not collapse');
+  });
+
+  test('R02-11 [P1]: tool-graph rejects infeasible/cyclic transitions on primary and learned paths and normalizes dispatcher ok:false', async () => {
+    const catalog = [
+      { name: 'seed_a', description: 'Produce alpha seed', inputSchema: { type: 'object', properties: {} }, consumes: [], produces: ['Alpha'] },
+      { name: 'bad_target', description: 'Needs infeasible CycA output', inputSchema: { type: 'object', properties: {} }, consumes: ['CycA'], produces: ['BadOut'] },
+      { name: 'cyc_1', description: 'Cycle one', inputSchema: { type: 'object', properties: {} }, consumes: ['CycB'], produces: ['CycA'] },
+      { name: 'cyc_2', description: 'Cycle two', inputSchema: { type: 'object', properties: {} }, consumes: ['CycA'], produces: ['CycB'] }
+    ];
+    const tg = createToolGraphEngine({
+      tools: catalog,
+      dispatcher: async (name) => {
+        if (name === 'seed_a') return { ok: false, error: 'dispatcher_boom' };
+        return { ok: true };
+      }
+    });
+
+    tg.reportOutcome({ task: 'run alpha seed', tools: ['seed_a', 'bad_target'], success: true });
+    tg.reportOutcome({ task: 'run alpha seed', tools: ['seed_a', 'bad_target'], success: true });
+    tg.reportOutcome({ task: 'run alpha seed', tools: ['seed_a', 'cyc_1'], success: true });
+    tg.reportOutcome({ task: 'run alpha seed', tools: ['seed_a', 'cyc_1'], success: true });
+
+    const found = tg.findTools({ task: 'run alpha seed', budget: 4 });
+    const names = found.data.tools.map((t) => t.name);
+    assert.ok(names.includes('seed_a'));
+    assert.ok(!names.includes('bad_target'), 'Infeasible learned target must not be admitted');
+    assert.ok(!names.includes('cyc_1'), 'Cyclic learned target must not be admitted');
+
+    const primaryBad = tg.findTools({ task: 'bad_target infeasible cyca', budget: 4 });
+    assert.ok(!primaryBad.data.tools.some((t) => t.name === 'bad_target'), 'Infeasible primary target must not be admitted');
+
+    const called = await tg.callTool({ name: 'seed_a', arguments: {} });
+    assert.equal(called.ok, false, 'Dispatcher { ok: false } must be normalized to error envelope');
+  });
+
+  test('R02-13 [P1]: observability-engine applies onlyBlocked before LIMIT on ID-scoped explainDecisions branches', () => {
+    withTempWorkspace('lens2-r02-obs-', ({ dir }) => {
+      const db = openStackDatabase({ dbPath: ':memory:' });
+      try {
+        db.prepare(`
+          INSERT INTO action_harness_events (event_id, session_id, tool_name, is_mutating, canonical_args_json, call_signature, decision, status, created_at_ms, updated_at_ms)
+          VALUES ('ah-old-block', 'sess-id-1', 'write_file', 1, '{}', 's0', 'BLOCK_DUPLICATE_WRITE', 'BLOCKED', 1000, 1000)
+        `).run();
+        const insAh = db.prepare(`
+          INSERT INTO action_harness_events (event_id, session_id, tool_name, is_mutating, canonical_args_json, call_signature, decision, status, created_at_ms, updated_at_ms)
+          VALUES (?, 'sess-id-1', 'read_file', 0, '{}', 's1', 'ALLOW', 'EXECUTED', ?, ?)
+        `);
+        for (let i = 0; i < 210; i += 1) insAh.run(`ah-allow-${i}`, 2000 + i, 2000 + i);
+
+        db.prepare(`
+          INSERT INTO grounded_events (event_id, session_id, tool_name, is_mutating, canonical_args_json, call_signature, decision, status, created_at_ms, updated_at_ms)
+          VALUES ('gh-old-block', 'sess-id-2', 'edit_file', 1, '{}', 'g0', 'REJECT_UNGROUNDED', 'REJECTED', 1000, 1000)
+        `).run();
+        const insGh = db.prepare(`
+          INSERT INTO grounded_events (event_id, session_id, tool_name, is_mutating, canonical_args_json, call_signature, decision, status, created_at_ms, updated_at_ms)
+          VALUES (?, 'sess-id-2', 'read_file', 0, '{}', 'g1', 'ALLOW', 'EXECUTED', ?, ?)
+        `);
+        for (let i = 0; i < 210; i += 1) insGh.run(`gh-allow-${i}`, 2000 + i, 2000 + i);
+
+        const obs = createObservabilityEngine({ db, workspaceRoot: dir, contextEngine: null });
+        const ahRes = obs.explainDecisions({ id: 'sess-id-1', onlyBlocked: true, limit: 10 });
+        assert.ok(ahRes.data.decisions.some((d) => d.id === 'ah-old-block'), 'ID-scoped action_harness onlyBlocked must find blocked row beyond 200 newer ALLOW rows');
+
+        const ghRes = obs.explainDecisions({ id: 'sess-id-2', onlyBlocked: true, limit: 10 });
+        assert.ok(ghRes.data.decisions.some((d) => d.id === 'gh-old-block'), 'ID-scoped grounded_events onlyBlocked must find blocked row beyond 200 newer ALLOW rows');
+      } finally {
+        db.close();
+      }
+    });
+  });
+
+  test('R02-14 [P1]: frontend-engine preserves Unicode CSS custom property case while lowercasing ASCII tokens', () => {
+    const fe = createFrontendEngine();
+    const res = fe.cssToTailwind({
+      css: '.box { width: var(--GrößeMax); border-radius: ToString; }'
+    });
+    assert.equal(res.ok, true);
+    const out = JSON.stringify(res.data);
+    assert.ok(out.includes('--GrößeMax'), `Expected --GrößeMax to preserve Unicode case in: ${out}`);
+    assert.ok(out.includes('rounded-[tostring]'), `Expected CB-09 rounded-[tostring] in: ${out}`);
   });
 });

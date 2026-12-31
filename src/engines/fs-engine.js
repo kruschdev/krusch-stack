@@ -732,14 +732,23 @@ export function createFsEngine({ db, workspaceRoot = process.cwd() }) {
    * @param {string} inputPath
    * @returns {{ ok: boolean, absPath: string, keyPath: string, pages: Array<object>, redacted?: boolean, error?: string }}
    */
-  function indexFilePages(inputPath) {
+  function indexFilePages(inputPath, { isSensitive = false } = {}) {
     const { absPath, keyPath } = resolveTargetFile(inputPath);
     if (!fs.existsSync(absPath) || !fs.statSync(absPath).isFile()) {
       return { ok: false, absPath, keyPath, pages: [], error: `File not found: ${inputPath}` };
     }
 
+    let resolvedRealPath = absPath;
+    try {
+      resolvedRealPath = fs.realpathSync(absPath);
+    } catch {
+      resolvedRealPath = absPath;
+    }
+
     let content = fs.readFileSync(absPath, 'utf8');
-    const redacted = isSensitiveEnvFile(absPath);
+    const redacted = Boolean(
+      isSensitive || isSensitiveEnvFile(absPath) || isSensitiveEnvFile(resolvedRealPath)
+    );
     if (redacted) {
       content = redactEnvSecrets(content);
     }
@@ -1168,7 +1177,9 @@ export function createFsEngine({ db, workspaceRoot = process.cwd() }) {
             isSensitiveEnvFile(realLinkTarget) ||
             isSensitiveEnvFile(absTarget)
           ) {
-            const res = indexFilePages(absTarget);
+            const res = indexFilePages(absTarget, {
+              isSensitive: isSensitiveEnvFile(realLinkTarget) || isSensitiveEnvFile(absTarget)
+            });
             if (res.ok) {
               seenKeyPaths.add(res.keyPath);
               filesSynced += 1;
@@ -1239,7 +1250,10 @@ export function createFsEngine({ db, workspaceRoot = process.cwd() }) {
       for (const row of existingFiles) {
         const fp = String(row.file_path || '');
         if (!fp || seenKeyPaths.has(fp)) continue;
-        const inMissingExplicit = explicitMissingKeyPaths.has(fp);
+        const inMissingExplicit = [...explicitMissingKeyPaths].some((m) => {
+          const normM = String(m || '').replace(/\/+$/, '');
+          return fp === m || (normM !== '' && fp.startsWith(`${normM}/`));
+        });
         const inScannedDir = scannedDirScopes.some((scope) => {
           if (scope === '') {
             return !path.isAbsolute(fp) && !fp.startsWith('..');
@@ -1252,7 +1266,9 @@ export function createFsEngine({ db, workspaceRoot = process.cwd() }) {
         try {
           const st = fs.lstatSync(absPath);
           const realAbs = fs.realpathSync(absPath);
-          stillValid = st.isFile() || (st.isSymbolicLink() && isContainedInRoot(realAbs) && fs.statSync(realAbs).isFile());
+          stillValid =
+            isContainedInRoot(realAbs) &&
+            (st.isFile() || (st.isSymbolicLink() && fs.statSync(realAbs).isFile()));
         } catch {
           stillValid = false;
         }

@@ -243,19 +243,26 @@ export function detectStackConflicts(activeItems = [], domainTerms = []) {
       if (!isLongDialogue && a.nums.length > 0 && b.nums.length > 0) {
         const sharesContext = (na, nb) =>
           [...na.context].some((c) => nb.context.has(c));
-        const hasConflictingMetric = a.nums.some((na) => {
-          const sameUnitPeers = b.nums.filter((nb) => nb.unit === na.unit);
-          if (sameUnitPeers.length === 0) return false;
-          const contextPeers = sameUnitPeers.filter((nb) => sharesContext(na, nb));
-          if (contextPeers.length > 0) {
-            const hasExactContextMatch = contextPeers.some((nb) => nb.raw === na.raw);
-            return !hasExactContextMatch && contextPeers.some((nb) => nb.raw !== na.raw);
-          }
-          // When both entries have no contextual words (e.g. "limit 10s" vs "limit 20s"), compare by unit + subject similarity
-          const hasExactUnitMatch = sameUnitPeers.some((nb) => nb.raw === na.raw);
-          if (hasExactUnitMatch) return false;
-          return na.unit !== '' && (subjectJaccard >= 0.35 || sharedSubjects.length >= 3);
-        });
+        const hasDirectionalMetricConflict = (leftNums, rightNums) =>
+          leftNums.some((na) => {
+            const sameUnitPeers = rightNums.filter((nb) => nb.unit === na.unit);
+            if (sameUnitPeers.length === 0) return false;
+            const contextPeers = sameUnitPeers.filter((nb) => sharesContext(na, nb));
+            if (contextPeers.length > 0) {
+              const hasExactContextMatch = contextPeers.some((nb) => nb.raw === na.raw);
+              return !hasExactContextMatch && contextPeers.some((nb) => nb.raw !== na.raw);
+            }
+            // Only fall back to unit-only comparison when BOTH metrics have no contextual words
+            if (na.context.size !== 0) return false;
+            const contextlessPeers = sameUnitPeers.filter((nb) => nb.context.size === 0);
+            if (contextlessPeers.length === 0) return false;
+            const hasExactUnitMatch = contextlessPeers.some((nb) => nb.raw === na.raw);
+            if (hasExactUnitMatch) return false;
+            return na.unit !== '' && (subjectJaccard >= 0.35 || sharedSubjects.length >= 3);
+          });
+        const hasConflictingMetric =
+          hasDirectionalMetricConflict(a.nums, b.nums) ||
+          hasDirectionalMetricConflict(b.nums, a.nums);
         if (hasConflictingMetric && (subjectJaccard >= 0.35 || sharedSubjects.length >= 3)) {
           numericConflict = true;
         }

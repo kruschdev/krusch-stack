@@ -503,7 +503,7 @@ export function createObservabilityEngine({
         `SELECT t.*, j.state AS journal_state, j.last_error AS journal_error, j.updated_at AS journal_updated_at
          FROM harness_tasks t
          LEFT JOIN harness_apply_journal j ON j.task_id = t.task_id
-         WHERE t.task_id = ?`,
+         WHERE t.task_id = ?${filterOnlyBlocked ? ` AND (${blockedStatusSql('t.status')} OR UPPER(COALESCE(j.state, '')) = 'ROLLED_BACK')` : ''}`,
         [filterId]
       );
     } else if (filterSessionId) {
@@ -585,7 +585,7 @@ export function createObservabilityEngine({
       ahRows = safeAll(
         db,
         `SELECT * FROM action_harness_events
-         WHERE (event_id = ? OR session_id = ?) AND session_id = ?
+         WHERE (event_id = ? OR session_id = ?) AND session_id = ?${filterOnlyBlocked ? ` AND (${blockedStatusSql('decision')} OR ${blockedStatusSql('status')})` : ''}
          ORDER BY created_at_ms DESC, rowid DESC
          LIMIT 200`,
         [filterId, filterId, filterSessionId]
@@ -594,7 +594,7 @@ export function createObservabilityEngine({
       ahRows = safeAll(
         db,
         `SELECT * FROM action_harness_events
-         WHERE event_id = ? OR session_id = ?
+         WHERE (event_id = ? OR session_id = ?)${filterOnlyBlocked ? ` AND (${blockedStatusSql('decision')} OR ${blockedStatusSql('status')})` : ''}
          ORDER BY created_at_ms DESC, rowid DESC
          LIMIT 200`,
         [filterId, filterId]
@@ -665,7 +665,7 @@ export function createObservabilityEngine({
       ghRows = safeAll(
         db,
         `SELECT * FROM grounded_events
-         WHERE (event_id = ? OR session_id = ?) AND session_id = ?
+         WHERE (event_id = ? OR session_id = ?) AND session_id = ?${filterOnlyBlocked ? ` AND (${blockedStatusSql('decision')} OR ${blockedStatusSql('status')})` : ''}
          ORDER BY created_at_ms DESC, rowid DESC
          LIMIT 200`,
         [filterId, filterId, filterSessionId]
@@ -674,7 +674,7 @@ export function createObservabilityEngine({
       ghRows = safeAll(
         db,
         `SELECT * FROM grounded_events
-         WHERE event_id = ? OR session_id = ?
+         WHERE (event_id = ? OR session_id = ?)${filterOnlyBlocked ? ` AND (${blockedStatusSql('decision')} OR ${blockedStatusSql('status')})` : ''}
          ORDER BY created_at_ms DESC, rowid DESC
          LIMIT 200`,
         [filterId, filterId]
@@ -793,7 +793,7 @@ export function createObservabilityEngine({
       gateRows = safeAll(
         db,
         `SELECT * FROM stack_hitl_gates
-         WHERE gate_id = ? OR task_id = ?
+         WHERE (gate_id = ? OR task_id = ?)${filterOnlyBlocked ? ` AND ${blockedStatusSql('status')}` : ''}
          ORDER BY created_at_ms DESC
          LIMIT 100`,
         [filterId, filterId]

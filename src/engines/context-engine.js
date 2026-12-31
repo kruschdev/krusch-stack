@@ -285,9 +285,96 @@ function isDeclarationLineForSymbol(line, symbolName) {
   return methodRe.test(trimmed);
 }
 
-function hasDeclarationForSymbol(text, symbolName) {
+/**
+ * Mask string literals and comments while preserving newlines and exact character offsets
+ * so declaration-line checks never match example code inside strings or comments.
+ * @param {string} text
+ * @param {string} [filePath='']
+ * @returns {string}
+ */
+function maskCodeLiteralsAndComments(text, filePath = '') {
+  const input = String(text ?? '');
+  const len = input.length;
+  const out = new Array(len);
+  const isPython = String(filePath || '').toLowerCase().endsWith('.py');
+  let i = 0;
+
+  while (i < len) {
+    const ch = input[i];
+    const next = input[i + 1];
+
+    if (isPython && ch === '#') {
+      while (i < len && input[i] !== '\n' && input[i] !== '\r') {
+        out[i] = ' ';
+        i += 1;
+      }
+      continue;
+    }
+
+    if (!isPython && ch === '/' && next === '/') {
+      while (i < len && input[i] !== '\n' && input[i] !== '\r') {
+        out[i] = ' ';
+        i += 1;
+      }
+      continue;
+    }
+
+    if (!isPython && ch === '/' && next === '*') {
+      out[i] = ' ';
+      out[i + 1] = ' ';
+      i += 2;
+      while (i < len) {
+        if (input[i] === '*' && input[i + 1] === '/') {
+          out[i] = ' ';
+          out[i + 1] = ' ';
+          i += 2;
+          break;
+        }
+        out[i] = input[i] === '\n' || input[i] === '\r' ? input[i] : ' ';
+        i += 1;
+      }
+      continue;
+    }
+
+    if (ch === "'" || ch === '"' || (!isPython && ch === '`')) {
+      const triple = isPython && (ch === "'" || ch === '"') && input[i + 1] === ch && input[i + 2] === ch;
+      const quote = triple ? ch + ch + ch : ch;
+      const qLen = quote.length;
+      for (let k = 0; k < qLen && i < len; k += 1) {
+        out[i] = ' ';
+        i += 1;
+      }
+      while (i < len) {
+        if (input[i] === '\\' && i + 1 < len) {
+          out[i] = ' ';
+          out[i + 1] = input[i + 1] === '\n' || input[i + 1] === '\r' ? input[i + 1] : ' ';
+          i += 2;
+          continue;
+        }
+        if (triple ? input.slice(i, i + 3) === quote : input[i] === ch) {
+          for (let k = 0; k < qLen && i < len; k += 1) {
+            out[i] = ' ';
+            i += 1;
+          }
+          break;
+        }
+        out[i] = input[i] === '\n' || input[i] === '\r' ? input[i] : ' ';
+        i += 1;
+      }
+      continue;
+    }
+
+    out[i] = ch;
+    i += 1;
+  }
+
+  return out.join('');
+}
+
+function hasDeclarationForSymbol(text, symbolName, filePath = '', { preMasked = false } = {}) {
   if (!text || !symbolName) return false;
-  const lines = String(text).split(/\r?\n/);
+  const target = preMasked ? String(text) : maskCodeLiteralsAndComments(text, filePath);
+  const lines = target.split(/\r?\n/);
   return lines.some((ln) => isDeclarationLineForSymbol(ln, symbolName));
 }
 
@@ -658,7 +745,7 @@ export function findCrossFileRelocationCandidate({
         for (const r of symRows) {
           const diskEntry = readEligibleCandidateFile(r.file_path);
           if (!diskEntry) continue;
-          if (!hasDeclarationForSymbol(diskEntry.normalizedText, declSymbol)) continue;
+          if (!hasDeclarationForSymbol(diskEntry.normalizedText, declSymbol, diskEntry.file)) continue;
           if (!byRealFile.has(diskEntry.realFile)) {
             byRealFile.set(diskEntry.realFile, {
               file: diskEntry.file,
@@ -680,15 +767,15 @@ export function findCrossFileRelocationCandidate({
             compareCandidateProximity(origRel, a.file, b.file)
           );
           const winner = candidates[0];
-          const diskLines = winner.normalizedText.split('\n');
+          const maskedDiskLines = maskCodeLiteralsAndComments(winner.normalizedText, winner.file).split('\n');
           let startLine = winner.start_line;
-          let endLine = Math.max(startLine, Math.min(winner.end_line, diskLines.length));
+          let endLine = Math.max(startLine, Math.min(winner.end_line, maskedDiskLines.length));
           const indexedSlice =
-            startLine >= 1 && startLine <= diskLines.length
-              ? diskLines.slice(startLine - 1, endLine).join('\n')
+            startLine >= 1 && startLine <= maskedDiskLines.length
+              ? maskedDiskLines.slice(startLine - 1, endLine).join('\n')
               : '';
-          if (!hasDeclarationForSymbol(indexedSlice, declSymbol)) {
-            const foundIdx = diskLines.findIndex((ln) => isDeclarationLineForSymbol(ln, declSymbol));
+          if (!hasDeclarationForSymbol(indexedSlice, declSymbol, winner.file, { preMasked: true })) {
+            const foundIdx = maskedDiskLines.findIndex((ln) => isDeclarationLineForSymbol(ln, declSymbol));
             if (foundIdx < 0) {
               return null;
             }
@@ -1317,6 +1404,7 @@ export function packStackTokenBudget(items, limitTokens = 4000, queryTerms = [],
 
   return {
     contextText: packedEntries.join(''),
+    packedEntries,
     packedCount: packedItems.length,
     totalTokens: currentTokens,
     packedItems,
@@ -1761,7 +1849,8 @@ export function createContextEngine({
         }
 
         const hasSuperseded = Boolean(hasSupersededStmt.get());
-        if (hasSuperseded) {
+        const scanSuperseded = shouldLoadLineage && hasSuperseded;
+        if (scanSuperseded) {
           for (const sRow of selectAllSupersededStmt.all()) {
             const sId = Number(sRow.id);
             rowMap.set(sId, sRow);
@@ -1777,7 +1866,7 @@ export function createContextEngine({
           }
         }
 
-        if (evalTerms.length > 0 && (hasSuperseded || activePool.length === maxScanLimit)) {
+        if (evalTerms.length > 0 && (scanSuperseded || activePool.length === maxScanLimit)) {
           const matchExprs = [];
           const matchParams = [];
           const likeClauses = [];
@@ -1794,7 +1883,9 @@ export function createContextEngine({
           }
           const scopeClause =
             activePool.length === maxScanLimit
-              ? `(status = 'superseded' OR (status = 'active' AND id < ${Number.isFinite(minVecId) ? minVecId : 0}))`
+              ? scanSuperseded
+                ? `(status = 'superseded' OR (status = 'active' AND id < ${Number.isFinite(minVecId) ? minVecId : 0}))`
+                : `(status = 'active' AND id < ${Number.isFinite(minVecId) ? minVecId : 0})`
               : `status = 'superseded'`;
           let lexSql = `
             SELECT
@@ -1820,7 +1911,7 @@ export function createContextEngine({
               if (!candidateRowMap.has(numId)) {
                 candidateRowMap.set(numId, row);
               }
-            } else if (row.status === 'superseded') {
+            } else if (shouldLoadLineage && row.status === 'superseded') {
               const { chain, terminalActive } = buildStackLineageChain(
                 row,
                 rowMap,
@@ -1901,7 +1992,7 @@ export function createContextEngine({
     const dfMap = new Map();
 
     for (const r of allCandidateRows) {
-      let lineage = r._lineageChain || null;
+      let lineage = shouldLoadLineage ? r._lineageChain || null : null;
       if (
         !lineage &&
         shouldLoadLineage &&
@@ -2007,8 +2098,8 @@ export function createContextEngine({
 
     const rawScoredItems = [];
     for (const r of allCandidateRows) {
-      const lineage = r._lineageChain || null;
-      const lineageText = r._lineageText || '';
+      const lineage = shouldLoadLineage ? r._lineageChain || null : null;
+      const lineageText = shouldLoadLineage ? r._lineageText || '' : '';
 
       let score = 0;
       let semanticScore = 0;
@@ -2182,7 +2273,7 @@ export function createContextEngine({
         category: r.category,
         status: r.status || 'active',
         content: r.content,
-        lineage: lineage && lineage.length > 1 ? lineage : null,
+        lineage: shouldLoadLineage && lineage && lineage.length > 1 ? lineage : null,
         lineageText,
         created_at: r.created_at || null,
         updated_at: r.updated_at || null,
@@ -2350,13 +2441,22 @@ export function createContextEngine({
       headerAndTimelineReserve = Math.max(0, targetReserve - stateDeduction);
     }
 
-    const reserveMarkdownChrome =
-      isLargeEpisodicStore || Boolean(include_markdown && tokenBudget >= 400);
-    const fixedHeaderReserve = reserveMarkdownChrome ? 45 : 0;
+    const stateBadge = include_state ? ' (State Included)' : '';
+    const reserveMarkdownChrome = isLargeEpisodicStore || Boolean(include_markdown);
+    const headerEstimateSample =
+      `# 🔍 Unified Context Retrieval: "${rawQuery}"${stateBadge}\n` +
+      `**Epistemic Status**: CONFLICTED | **Tokens**: ~${tokenBudget} / Budget: ${tokenBudget} | ` +
+      `**Items Packed**: ${filteredCandidates.length} / ${filteredCandidates.length} candidates\n\n`;
+    const fixedHeaderReserve = reserveMarkdownChrome
+      ? Math.max(
+          estimateTokens(headerEstimateSample),
+          tokenBudget < 400 ? Math.min(45, Math.floor(tokenBudget * 0.35)) : 45
+        )
+      : 0;
     const availableTokens = isLargeEpisodicStore
       ? Math.max(100, tokenBudget - stateDeduction - headerAndTimelineReserve)
       : reserveMarkdownChrome
-        ? Math.max(40, tokenBudget - stateDeduction - fixedHeaderReserve)
+        ? Math.max(0, tokenBudget - stateDeduction - fixedHeaderReserve)
         : tokenBudget;
 
     const packed = packStackTokenBudget(filteredCandidates, availableTokens, evalTerms, {
@@ -2365,120 +2465,163 @@ export function createContextEngine({
       preserveOrder: isWildcard
     });
 
-    const driftSummary = {
-      valid: 0,
-      healed_line_shift: 0,
-      stale_drift: 0
-    };
-
-    const items = [];
-    for (const cand of packed.packedItems) {
-      const { row, score, lineage, condensedContent, isCondensed } = cand;
-      const drift = evaluateSpanDrift(row, root, db);
-      if (drift.status === 'VALID') driftSummary.valid += 1;
-      else if (drift.status === 'HEALED_LINE_SHIFT') driftSummary.healed_line_shift += 1;
-      else driftSummary.stale_drift += 1;
-
-      items.push({
-        id: Number(row.id),
-        category: row.category,
-        content: isCondensed ? condensedContent : row.content,
-        status: row.status,
-        score: Number(score.toFixed(3)),
-        drift_status: drift.status,
-        ...(drift.moved_candidate ? { moved_candidate: drift.moved_candidate } : {}),
-        ...(shouldLoadLineage && lineage ? { lineage } : {}),
-        provenance: {
-          file: row.provenance_file || null,
-          locator: drift.current_locator || row.provenance_locator || null,
-          quoted_sentence: row.quoted_sentence || null,
-          anchor_hash: row.anchor_hash || null,
-          ...(drift.moved_candidate ? { moved_candidate: drift.moved_candidate } : {})
-        },
-        created_at: row.created_at,
-        updated_at: row.updated_at
-      });
-    }
-
-    const packedIdSet = new Set(items.map((it) => Number(it.id)));
-    const conflicts = !isWildcard
-      ? (packed.conflicts || []).filter((c) =>
-          c.memory_ids.every((id) => packedIdSet.has(Number(id)))
-        )
-      : [];
-
     const userStemSets = allCandidateRows.map((r) => r._userStems || r._stems);
-    const unattestedTerms = !isWildcard
-      ? computeUnattestedQueryTerms(distinctiveTerms, items, userStemSets)
-      : [];
+    const buildStateFromPacked = (packedList) => {
+      const ds = {
+        valid: 0,
+        healed_line_shift: 0,
+        stale_drift: 0
+      };
+      const builtItems = [];
+      for (const cand of packedList) {
+        const { row, score, lineage, condensedContent, isCondensed } = cand;
+        const drift = evaluateSpanDrift(row, root, db);
+        if (drift.status === 'VALID') ds.valid += 1;
+        else if (drift.status === 'HEALED_LINE_SHIFT') ds.healed_line_shift += 1;
+        else ds.stale_drift += 1;
 
-    const maxScore = items.length > 0 ? Math.max(...items.map((it) => it.score)) : 0;
-    let epistemicStatus = 'SUPPORTED';
-    if (!isWildcard && (items.length === 0 || maxScore < 0.5)) {
-      epistemicStatus = 'NO_KNOWN_SUPPORT';
-    } else if (conflicts.length > 0) {
-      epistemicStatus = 'CONFLICTED';
-    }
-
-    const chronologicalEvents = [];
-    const seenChrono = new Set();
-    for (const cand of packed.packedItems) {
-      if (cand.lineage && cand.lineage.length > 1) {
-        for (const step of cand.lineage) {
-          if (!seenChrono.has(step.id)) {
-            seenChrono.add(step.id);
-            chronologicalEvents.push({
-              id: Number(step.id),
-              status: String(step.status || 'active').toUpperCase(),
-              category: step.category,
-              created_at: step.created_at,
-              content: step.content,
-              score: cand.score || 0,
-              sessionId: cand._sessionId || 1,
-              sessionPos: cand._sessionPos ?? 999
-            });
-          }
-        }
-      } else if (!seenChrono.has(Number(cand.id))) {
-        seenChrono.add(Number(cand.id));
-        chronologicalEvents.push({
-          id: Number(cand.id),
-          status: String(cand.status || 'active').toUpperCase(),
-          category: cand.category,
-          created_at: cand.created_at || null,
-          content: cand.content,
-          score: cand.score || 0,
-          sessionId: cand._sessionId || 1,
-          sessionPos: cand._sessionPos ?? 999
+        builtItems.push({
+          id: Number(row.id),
+          category: row.category,
+          content: isCondensed ? condensedContent : row.content,
+          status: row.status,
+          score: Number(score.toFixed(3)),
+          drift_status: drift.status,
+          ...(drift.moved_candidate ? { moved_candidate: drift.moved_candidate } : {}),
+          ...(shouldLoadLineage && lineage ? { lineage } : {}),
+          provenance: {
+            file: row.provenance_file || null,
+            locator: drift.current_locator || row.provenance_locator || null,
+            quoted_sentence: row.quoted_sentence || null,
+            anchor_hash: row.anchor_hash || null,
+            ...(drift.moved_candidate ? { moved_candidate: drift.moved_candidate } : {})
+          },
+          created_at: row.created_at,
+          updated_at: row.updated_at
         });
       }
-    }
-    chronologicalEvents.sort((a, b) => a.id - b.id);
-    const chronologicalIds = chronologicalEvents.map((e) => e.id);
 
-    let statusSection = '';
-    if (epistemicStatus === 'NO_KNOWN_SUPPORT' && !isWildcard) {
-      statusSection += `> 🛑 **ABSTENTION (NO_KNOWN_SUPPORT)**: No grounded memory supports this query. Do not guess or fabricate unrecorded facts.\n\n`;
-    } else if (epistemicStatus === 'CONFLICTED') {
-      const conflictLines = conflicts
-        .slice(0, 5)
-        .map(
-          (c) =>
-            `- **Conflict between Memory #${c.older_id} and Memory #${c.newer_id}** (subject: \`${c.shared_subject.join(', ')}\`): ${c.resolution_hint}`
-        )
-        .join('\n');
-      statusSection += `### ⚠️ Contradiction Resolution Alert (\`CONFLICTED\`)\n${conflictLines}\n\n`;
-    }
+      const idSet = new Set(builtItems.map((it) => Number(it.id)));
+      const activeConflicts = !isWildcard
+        ? (packed.conflicts || []).filter((c) =>
+            c.memory_ids.every((id) => idSet.has(Number(id)))
+          )
+        : [];
+      const missingTerms = !isWildcard
+        ? computeUnattestedQueryTerms(distinctiveTerms, builtItems, userStemSets)
+        : [];
+      const bestScore = builtItems.length > 0 ? Math.max(...builtItems.map((it) => it.score)) : 0;
+      let status = 'SUPPORTED';
+      if (!isWildcard && (builtItems.length === 0 || bestScore < 0.5)) {
+        status = 'NO_KNOWN_SUPPORT';
+      } else if (activeConflicts.length > 0) {
+        status = 'CONFLICTED';
+      }
 
+      const events = [];
+      const seenChrono = new Set();
+      for (const cand of packedList) {
+        if (shouldLoadLineage && cand.lineage && cand.lineage.length > 1) {
+          for (const step of cand.lineage) {
+            if (!seenChrono.has(step.id)) {
+              seenChrono.add(step.id);
+              events.push({
+                id: Number(step.id),
+                status: String(step.status || 'active').toUpperCase(),
+                category: step.category,
+                created_at: step.created_at,
+                content: step.content,
+                score: cand.score || 0,
+                sessionId: cand._sessionId || 1,
+                sessionPos: cand._sessionPos ?? 999
+              });
+            }
+          }
+        } else if (!seenChrono.has(Number(cand.id))) {
+          seenChrono.add(Number(cand.id));
+          events.push({
+            id: Number(cand.id),
+            status: String(cand.status || 'active').toUpperCase(),
+            category: cand.category,
+            created_at: cand.created_at || null,
+            content: cand.content,
+            score: cand.score || 0,
+            sessionId: cand._sessionId || 1,
+            sessionPos: cand._sessionPos ?? 999
+          });
+        }
+      }
+      events.sort((a, b) => a.id - b.id);
+      return {
+        driftSummary: ds,
+        items: builtItems,
+        conflicts: activeConflicts,
+        unattestedTerms: missingTerms,
+        epistemicStatus: status,
+        chronologicalEvents: events,
+        chronologicalIds: events.map((e) => e.id)
+      };
+    };
+
+    const formatStatusSection = (status, conflictList, compact = false) => {
+      if (status === 'NO_KNOWN_SUPPORT' && !isWildcard) {
+        return compact
+          ? `> **NO_KNOWN_SUPPORT**: No grounded memory supports this query.\n\n`
+          : `> 🛑 **ABSTENTION (NO_KNOWN_SUPPORT)**: No grounded memory supports this query. Do not guess or fabricate unrecorded facts.\n\n`;
+      }
+      if (status === 'CONFLICTED') {
+        if (compact) {
+          const pairs = conflictList
+            .slice(0, 3)
+            .map((c) => `#${c.older_id} vs #${c.newer_id}`)
+            .join(', ');
+          return `### ⚠️ Contradiction Alert (\`CONFLICTED\`): ${pairs}\n\n`;
+        }
+        const conflictLines = conflictList
+          .slice(0, 5)
+          .map(
+            (c) =>
+              `- **Conflict between Memory #${c.older_id} and Memory #${c.newer_id}** (subject: \`${c.shared_subject.join(', ')}\`): ${c.resolution_hint}`
+          )
+          .join('\n');
+        return `### ⚠️ Contradiction Resolution Alert (\`CONFLICTED\`)\n${conflictLines}\n\n`;
+      }
+      return '';
+    };
+
+    const buildMarkdown = (status, unattested, packedCount, statusStr, contextStr, timelineStr, tokNum) => {
+      const badge =
+        unattested.length > 0
+          ? ` | **Unattested Query Terms**: \`${unattested.join(', ')}\``
+          : '';
+      const retrievalBody =
+        `# 🔍 Unified Context Retrieval: "${rawQuery}"${stateBadge}\n` +
+        `**Epistemic Status**: ${status} | **Tokens**: ~${tokNum} / Budget: ${tokenBudget} | ` +
+        `**Items Packed**: ${packedCount} / ${filteredCandidates.length} candidates${badge}\n\n` +
+        statusStr +
+        contextStr +
+        (timelineStr ? `\n---\n${timelineStr}` : '');
+      return isPureDialogueTranscript && stateHeader
+        ? `${retrievalBody}\n---\n${stateHeader}`
+        : `${stateHeader}${retrievalBody}`;
+    };
+
+    let activePackedItems = [...packed.packedItems];
+    let activePackedEntries = Array.isArray(packed.packedEntries)
+      ? [...packed.packedEntries]
+      : [packed.contextText];
+    let computed = buildStateFromPacked(activePackedItems);
+    let { driftSummary, items, conflicts, unattestedTerms, epistemicStatus, chronologicalEvents, chronologicalIds } = computed;
+
+    let statusSection = formatStatusSection(epistemicStatus, conflicts, false);
     const unattestedBadge =
       unattestedTerms.length > 0
         ? ` | **Unattested Query Terms**: \`${unattestedTerms.join(', ')}\``
         : '';
-    const stateBadge = include_state ? ' (State Included)' : '';
     const fixedHeaderSample =
       `# 🔍 Unified Context Retrieval: "${rawQuery}"${stateBadge}\n` +
       `**Epistemic Status**: ${epistemicStatus} | **Tokens**: ~9999 / Budget: ${tokenBudget} | ` +
-      `**Items Packed**: ${packed.packedCount} / ${filteredCandidates.length} candidates${unattestedBadge}\n\n`;
+      `**Items Packed**: ${activePackedItems.length} / ${filteredCandidates.length} candidates${unattestedBadge}\n\n`;
 
     const remainingTimelineTokens =
       tokenBudget -
@@ -2552,46 +2695,100 @@ export function createContextEngine({
       }
     }
 
-    let reportedTokensUsed = packed.isLargeEpisodic || include_markdown
-      ? estimateTokens(
-          `${stateHeader}# 🔍 Unified Context Retrieval: "${rawQuery}"${stateBadge}\n` +
-            `**Epistemic Status**: ${epistemicStatus} | **Tokens**: ~${tokenBudget} / Budget: ${tokenBudget} | ` +
-            `**Items Packed**: ${packed.packedCount} / ${filteredCandidates.length} candidates${unattestedBadge}\n\n` +
-            statusSection +
-            packed.contextText +
-            (timelineSection ? `\n---\n${timelineSection}` : '')
-        )
-      : packed.totalTokens;
-
-    let renderedContextText = packed.contextText;
+    let renderedContextText = activePackedEntries.join('');
     let renderedTimeline = timelineSection;
-    if ((packed.isLargeEpisodic || include_markdown) && reportedTokensUsed > tokenBudget && renderedTimeline) {
-      renderedTimeline = '';
-      reportedTokensUsed = estimateTokens(
-        `${stateHeader}# 🔍 Unified Context Retrieval: "${rawQuery}"${stateBadge}\n` +
-          `**Epistemic Status**: ${epistemicStatus} | **Tokens**: ~${tokenBudget} / Budget: ${tokenBudget} | ` +
-          `**Items Packed**: ${packed.packedCount} / ${filteredCandidates.length} candidates${unattestedBadge}\n\n` +
-          statusSection +
-          renderedContextText
-      );
-    }
+    let renderedStatusSection = statusSection;
+    let compactStatus = false;
 
-    const retrievalBody =
-      `# 🔍 Unified Context Retrieval: "${rawQuery}"${stateBadge}\n` +
-      `**Epistemic Status**: ${epistemicStatus} | **Tokens**: ~${reportedTokensUsed} / Budget: ${tokenBudget} | ` +
-      `**Items Packed**: ${packed.packedCount} / ${filteredCandidates.length} candidates${unattestedBadge}\n\n` +
-      statusSection +
-      renderedContextText +
-      (renderedTimeline ? `\n---\n${renderedTimeline}` : '');
-
-    const renderedMarkdown =
-      isPureDialogueTranscript && stateHeader
-        ? `${retrievalBody}\n---\n${stateHeader}`
-        : `${stateHeader}${retrievalBody}`;
+    let renderedMarkdown = buildMarkdown(
+      epistemicStatus,
+      unattestedTerms,
+      activePackedItems.length,
+      renderedStatusSection,
+      renderedContextText,
+      renderedTimeline,
+      tokenBudget
+    );
 
     if (packed.isLargeEpisodic || include_markdown) {
-      reportedTokensUsed = estimateTokens(renderedMarkdown);
+      if (estimateTokens(renderedMarkdown) > tokenBudget && renderedTimeline) {
+        renderedTimeline = '';
+        renderedMarkdown = buildMarkdown(
+          epistemicStatus,
+          unattestedTerms,
+          activePackedItems.length,
+          renderedStatusSection,
+          renderedContextText,
+          renderedTimeline,
+          tokenBudget
+        );
+      }
+
+      if (estimateTokens(renderedMarkdown) > tokenBudget && renderedStatusSection) {
+        compactStatus = true;
+        renderedStatusSection = formatStatusSection(epistemicStatus, conflicts, true);
+        renderedMarkdown = buildMarkdown(
+          epistemicStatus,
+          unattestedTerms,
+          activePackedItems.length,
+          renderedStatusSection,
+          renderedContextText,
+          renderedTimeline,
+          tokenBudget
+        );
+      }
+
+      while (estimateTokens(renderedMarkdown) > tokenBudget && activePackedItems.length > 0) {
+        activePackedItems.pop();
+        if (activePackedEntries.length > 0) activePackedEntries.pop();
+        computed = buildStateFromPacked(activePackedItems);
+        ({ driftSummary, items, conflicts, unattestedTerms, epistemicStatus, chronologicalEvents, chronologicalIds } = computed);
+        renderedContextText = activePackedEntries.join('');
+        renderedStatusSection = formatStatusSection(epistemicStatus, conflicts, compactStatus);
+        renderedMarkdown = buildMarkdown(
+          epistemicStatus,
+          unattestedTerms,
+          activePackedItems.length,
+          renderedStatusSection,
+          renderedContextText,
+          renderedTimeline,
+          tokenBudget
+        );
+      }
+
+      if (estimateTokens(renderedMarkdown) > tokenBudget && renderedStatusSection) {
+        renderedStatusSection = '';
+        renderedMarkdown = buildMarkdown(
+          epistemicStatus,
+          unattestedTerms,
+          activePackedItems.length,
+          renderedStatusSection,
+          renderedContextText,
+          renderedTimeline,
+          tokenBudget
+        );
+      }
+
+      const finalEst = estimateTokens(renderedMarkdown);
+      renderedMarkdown = buildMarkdown(
+        epistemicStatus,
+        unattestedTerms,
+        activePackedItems.length,
+        renderedStatusSection,
+        renderedContextText,
+        renderedTimeline,
+        finalEst
+      );
+      if (estimateTokens(renderedMarkdown) > tokenBudget) {
+        const maxChars = Math.max(0, Math.floor(tokenBudget * CHARS_PER_ESTIMATED_TOKEN));
+        renderedMarkdown = renderedMarkdown.slice(0, maxChars);
+      }
     }
+
+    const reportedTokensUsed =
+      packed.isLargeEpisodic || include_markdown
+        ? estimateTokens(renderedMarkdown)
+        : packed.totalTokens;
 
     const state = include_state
       ? {
@@ -2614,7 +2811,7 @@ export function createContextEngine({
       conflicts,
       chronological_order: chronologicalIds,
       unattested_query_terms: unattestedTerms,
-      ...(timelineSection ? { timeline_markdown: timelineSection.trim() } : {})
+      ...(renderedTimeline ? { timeline_markdown: renderedTimeline.trim() } : {})
     };
 
     Object.defineProperty(dataPayload, 'rendered_context', {

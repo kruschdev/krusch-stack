@@ -625,7 +625,7 @@ function formatTailwindArbitraryValue(val) {
  */
 function normalizeCssValuePreservingCustomProps(rawVal) {
   return String(rawVal || '').replace(
-    /(--[A-Za-z0-9_-]+)|([A-Z]+)/g,
+    /(--[A-Za-z0-9_\p{L}\p{N}\p{M}-]+)|([A-Z]+)/gu,
     (match, customProp) => (customProp ? customProp : match.toLowerCase())
   );
 }

@@ -422,8 +422,53 @@ function offsetToLine(lineOffsets, offset) {
   return Math.max(1, high + 1);
 }
 
+const CLASS_NON_METHOD_KEYWORDS = new Set([
+  'if',
+  'for',
+  'while',
+  'switch',
+  'catch',
+  'with',
+  'function',
+  'class',
+  'return',
+  'typeof',
+  'instanceof',
+  'await',
+  'new',
+  'super',
+  'import',
+  'export',
+  'from',
+  'void',
+  'throw',
+  'case',
+  'yield'
+]);
+
 /**
- * Mask Python comments (#...) and single/double/triple-quoted strings while preserving newlines.
+ * Check whether the quote at quoteIndex in a Python source string has an f-string prefix.
+ * @param {string} input
+ * @param {number} quoteIndex
+ * @returns {boolean}
+ */
+function isPythonFStringPrefix(input, quoteIndex) {
+  let k = quoteIndex - 1;
+  let hasF = false;
+  let prefixLen = 0;
+  while (k >= 0 && prefixLen < 2 && /[fFrRbBuU]/.test(input[k])) {
+    if (input[k] === 'f' || input[k] === 'F') hasF = true;
+    k -= 1;
+    prefixLen += 1;
+  }
+  if (!hasF) return false;
+  if (k >= 0 && /[A-Za-z0-9_]/.test(input[k])) return false;
+  return true;
+}
+
+/**
+ * Mask Python comments (#...) and single/double/triple-quoted strings while preserving newlines
+ * and keeping executable expressions inside f-string `{...}` interpolations visible.
  * @param {string} source
  * @returns {string}
  */
@@ -443,6 +488,7 @@ function maskPythonPreservingNewlines(source) {
       continue;
     }
     if (ch === "'" || ch === '"') {
+      const isFString = isPythonFStringPrefix(input, i);
       const triple = input[i + 1] === ch && input[i + 2] === ch;
       const quote = triple ? ch + ch + ch : ch;
       const qLen = quote.length;
@@ -450,12 +496,80 @@ function maskPythonPreservingNewlines(source) {
         out[i] = ' ';
         i += 1;
       }
+      let fBraceDepth = 0;
       while (i < len) {
+        if (isFString && fBraceDepth > 0) {
+          const cur = input[i];
+          if (cur === '#') {
+            while (i < len && input[i] !== '\n' && input[i] !== '\r') {
+              out[i] = ' ';
+              i += 1;
+            }
+            continue;
+          }
+          if (cur === "'" || cur === '"') {
+            const innerTriple = input[i + 1] === cur && input[i + 2] === cur;
+            const innerQuote = innerTriple ? cur + cur + cur : cur;
+            const innerLen = innerQuote.length;
+            for (let k = 0; k < innerLen && i < len; k += 1) {
+              out[i] = ' ';
+              i += 1;
+            }
+            while (i < len) {
+              if (input[i] === '\\' && i + 1 < len) {
+                out[i] = ' ';
+                out[i + 1] = input[i + 1] === '\n' || input[i + 1] === '\r' ? input[i + 1] : ' ';
+                i += 2;
+                continue;
+              }
+              if (innerTriple ? input.slice(i, i + 3) === innerQuote : input[i] === cur) {
+                for (let k = 0; k < innerLen && i < len; k += 1) {
+                  out[i] = ' ';
+                  i += 1;
+                }
+                break;
+              }
+              out[i] = input[i] === '\n' || input[i] === '\r' ? input[i] : ' ';
+              i += 1;
+            }
+            continue;
+          }
+          if (cur === '{') {
+            fBraceDepth += 1;
+            out[i] = '{';
+            i += 1;
+            continue;
+          }
+          if (cur === '}') {
+            fBraceDepth -= 1;
+            out[i] = fBraceDepth === 0 ? ' ' : '}';
+            i += 1;
+            continue;
+          }
+          out[i] = cur;
+          i += 1;
+          continue;
+        }
+
         if (input[i] === '\\' && i + 1 < len) {
           out[i] = ' ';
           out[i + 1] = input[i + 1] === '\n' || input[i + 1] === '\r' ? input[i + 1] : ' ';
           i += 2;
           continue;
+        }
+        if (isFString) {
+          if ((input[i] === '{' && input[i + 1] === '{') || (input[i] === '}' && input[i + 1] === '}')) {
+            out[i] = ' ';
+            out[i + 1] = ' ';
+            i += 2;
+            continue;
+          }
+          if (input[i] === '{') {
+            fBraceDepth = 1;
+            out[i] = ' ';
+            i += 1;
+            continue;
+          }
         }
         if (triple ? input.slice(i, i + 3) === quote : input[i] === ch) {
           for (let k = 0; k < qLen && i < len; k += 1) {
@@ -514,7 +628,7 @@ function scanJsTsAfterParams(masked, startIndex, { stopAtArrow = false, maxScan 
           prevNonSpace !== '|' &&
           prevNonSpace !== '&' &&
           prevNonSpace !== '=' &&
-          prevNonSpace !== '>' &&
+          prevNonSpace !== '⇒' &&
           prevNonSpace !== '<' &&
           prevNonSpace !== ',' &&
           prevNonSpace !== '(' &&
@@ -537,7 +651,7 @@ function scanJsTsAfterParams(masked, startIndex, { stopAtArrow = false, maxScan 
       else if (ch === '[') bracket += 1;
       else if (ch === ']') bracket = Math.max(0, bracket - 1);
       else if (ch === '=' && next === '>') {
-        prevNonSpace = '>';
+        prevNonSpace = '⇒';
         i += 2;
         continue;
       } else if (ch === '<') {
@@ -676,7 +790,7 @@ function parseJsTsSymbols(source) {
 
   function recordConciseArrow(symbolName, declStartIndex, arrowIndex) {
     let exprStart = arrowIndex + 2;
-    while (exprStart < masked.length && /[ \t]/.test(masked[exprStart])) exprStart += 1;
+    while (exprStart < masked.length && /\s/.test(masked[exprStart])) exprStart += 1;
     const exprEnd = findConciseExpressionEnd(masked, exprStart);
     const startLine = offsetToLine(lineOffsets, declStartIndex);
     const endLine = offsetToLine(lineOffsets, Math.max(declStartIndex, exprEnd - 1));
@@ -731,21 +845,64 @@ function parseJsTsSymbols(source) {
     const openBraceIndex = match.index + match[0].length - 1;
     const { closeBraceIndex } = recordSymbol(className, 'class', match.index, openBraceIndex, { emitEdges: false });
     const classInnerStart = openBraceIndex + 1;
-    const classBodyMasked = masked.slice(classInnerStart, closeBraceIndex);
-    const methodRegex = /(?:^|\n)[ \t]*(?:(?:public|private|protected|static|async|override|readonly|get|set)\s+)*\*?([A-Za-z_$][\w$]*)\s*(?:<[^>{;]+>)?\s*\(/g;
-    let lastMethodEndAbs = -1;
-    for (const mMatch of classBodyMasked.matchAll(methodRegex)) {
-      const mName = mMatch[1];
-      if (!mName || CALL_STOPWORDS.has(mName)) continue;
-      const declOffset = classInnerStart + mMatch.index + (mMatch[0].startsWith('\n') ? 1 : 0);
-      if (declOffset <= lastMethodEndAbs) continue;
-      const mOpenParen = classInnerStart + mMatch.index + mMatch[0].length - 1;
-      const mCloseParen = findMatchingParen(masked, mOpenParen);
-      if (mCloseParen < 0 || mCloseParen >= closeBraceIndex) continue;
-      const { openBraceIndex: mOpenBrace } = scanJsTsAfterParams(masked, mCloseParen + 1, { stopAtArrow: false });
-      if (mOpenBrace < 0 || mOpenBrace >= closeBraceIndex) continue;
-      const { closeBraceIndex: mCloseBrace } = recordSymbol(`${className}.${mName}`, 'method', declOffset, mOpenBrace);
-      lastMethodEndAbs = mCloseBrace;
+    const methodHeadAtPos = /^(?:(?:public|private|protected|static|async|override|readonly|get|set)\s+)*\*?([A-Za-z_$][\w$]*)\s*(?:<[^>{;]+>)?\s*\(/;
+    let pos = classInnerStart;
+    while (pos < closeBraceIndex) {
+      while (pos < closeBraceIndex && (/\s/.test(masked[pos]) || masked[pos] === ';')) {
+        pos += 1;
+      }
+      if (pos >= closeBraceIndex) break;
+
+      const slice = masked.slice(pos, closeBraceIndex);
+      const mMatch = methodHeadAtPos.exec(slice);
+      if (mMatch) {
+        const mName = mMatch[1];
+        const mOpenParen = pos + mMatch[0].length - 1;
+        const mCloseParen = findMatchingParen(masked, mOpenParen);
+        if (mCloseParen >= 0 && mCloseParen < closeBraceIndex) {
+          const { openBraceIndex: mOpenBrace } = scanJsTsAfterParams(masked, mCloseParen + 1, { stopAtArrow: false });
+          if (mOpenBrace >= 0 && mOpenBrace < closeBraceIndex) {
+            if (mName && !CLASS_NON_METHOD_KEYWORDS.has(mName)) {
+              const { closeBraceIndex: mCloseBrace } = recordSymbol(`${className}.${mName}`, 'method', pos, mOpenBrace);
+              pos = mCloseBrace + 1;
+            } else {
+              pos = findMatchingBrace(masked, mOpenBrace) + 1;
+            }
+            continue;
+          }
+        }
+      }
+
+      // Skip non-method class members (fields, decorators, static blocks) at brace depth 0
+      let bDepth = 0;
+      let pDepth = 0;
+      let brDepth = 0;
+      while (pos < closeBraceIndex) {
+        const c = masked[pos];
+        if (c === '{') {
+          bDepth += 1;
+        } else if (c === '}') {
+          if (bDepth > 0) bDepth -= 1;
+          if (bDepth === 0 && pDepth === 0 && brDepth === 0) {
+            pos += 1;
+            break;
+          }
+        } else if (c === '(') {
+          pDepth += 1;
+        } else if (c === ')') {
+          if (pDepth > 0) pDepth -= 1;
+        } else if (c === '[') {
+          brDepth += 1;
+        } else if (c === ']') {
+          if (brDepth > 0) brDepth -= 1;
+        } else if (bDepth === 0 && pDepth === 0 && brDepth === 0) {
+          if (c === ';' || c === '\n' || c === '\r') {
+            pos += 1;
+            break;
+          }
+        }
+        pos += 1;
+      }
     }
   }
 
@@ -758,7 +915,7 @@ function parseJsTsSymbols(source) {
       const arrowIdx = masked.indexOf('=>', match.index + match[0].length - 2);
       if (arrowIdx < 0) continue;
       let afterArrow = arrowIdx + 2;
-      while (afterArrow < masked.length && /[ \t]/.test(masked[afterArrow])) afterArrow += 1;
+      while (afterArrow < masked.length && /\s/.test(masked[afterArrow])) afterArrow += 1;
       if (masked[afterArrow] === '{') {
         recordSymbol(symbolName, 'function', match.index, afterArrow);
       } else {
@@ -776,7 +933,7 @@ function parseJsTsSymbols(source) {
       recordSymbol(symbolName, 'function', match.index, scanRes.openBraceIndex);
     } else if (scanRes.arrowIndex >= 0) {
       let afterArrow = scanRes.arrowIndex + 2;
-      while (afterArrow < masked.length && /[ \t]/.test(masked[afterArrow])) afterArrow += 1;
+      while (afterArrow < masked.length && /\s/.test(masked[afterArrow])) afterArrow += 1;
       if (masked[afterArrow] === '{') {
         recordSymbol(symbolName, 'function', match.index, afterArrow);
       } else {
@@ -802,7 +959,7 @@ function parsePythonSymbols(source) {
   const declRegex = /^(\s*)(?:async\s+)?(def|class)\s+([A-Za-z_]\w*)\s*(?:\(([^)]*)\))?(?:\s*->\s*[^:]+)?\s*:/;
 
   for (let idx = 0; idx < lines.length; idx += 1) {
-    const match = lines[idx].match(declRegex);
+    const match = maskedLines[idx].match(declRegex);
     if (!match) continue;
 
     const indent = match[1].length;
@@ -1070,16 +1227,27 @@ export function parseJavaSymbols(source) {
 
   for (const { owner, methodName, qualifiedName, maskedBody } of pendingMethodCalls) {
     const sameClassMethods = owner ? declaredMethodsByOwner.get(owner.name) : null;
-    const callRegex = /(?:\bthis\s*\.\s*)?([A-Za-z_$][\w$]*)\s*\(/g;
+    const callRegex = /(?:([A-Za-z_$][\w$]*)\s*\.\s*)?([A-Za-z_$][\w$]*)\s*\(/g;
     for (const cMatch of maskedBody.matchAll(callRegex)) {
-      const callee = cMatch[1];
-      if (!callee || callee === methodName || CALL_STOPWORDS.has(callee)) continue;
-      const beforeChar = cMatch.index > 0 ? maskedBody[cMatch.index - 1] : '';
-      const isQualifiedMember = beforeChar === '.' && !/\bthis\s*\.\s*$/.test(cMatch[0]);
-      const resolvedCallee =
-        !isQualifiedMember && owner && sameClassMethods && sameClassMethods.has(callee)
-          ? `${owner.name}.${callee}`
-          : callee;
+      const qualifier = cMatch[1] || '';
+      const callee = cMatch[2];
+      if (!callee || CALL_STOPWORDS.has(callee)) continue;
+      const beforeQual = cMatch.index > 0 ? maskedBody[cMatch.index - 1] : '';
+      const isSelfCall =
+        callee === methodName &&
+        ((!qualifier && beforeQual !== '.') ||
+          qualifier === 'this' ||
+          (owner && qualifier === owner.name && beforeQual !== '.'));
+      if (isSelfCall) continue;
+
+      let resolvedCallee = callee;
+      if (qualifier === 'this' && beforeQual !== '.' && owner && sameClassMethods && sameClassMethods.has(callee)) {
+        resolvedCallee = `${owner.name}.${callee}`;
+      } else if (qualifier && beforeQual !== '.' && declaredMethodsByOwner.get(qualifier)?.has(callee)) {
+        resolvedCallee = `${qualifier}.${callee}`;
+      } else if (!qualifier && beforeQual !== '.' && owner && sameClassMethods && sameClassMethods.has(callee)) {
+        resolvedCallee = `${owner.name}.${callee}`;
+      }
       addEdge(qualifiedName, resolvedCallee, 'calls');
       if (owner) {
         addEdge(owner.name, resolvedCallee, 'calls');
@@ -1594,7 +1762,8 @@ export function createGitEngine({ db, workspaceRoot = process.cwd() }) {
       }
     };
 
-    let repoName = explicitRepoName || path.basename(repoRoot) || defaultRepoName;
+    const baseRepoName = explicitRepoName || path.basename(repoRoot) || defaultRepoName;
+    let repoName = baseRepoName;
     if (explicitRepoName) {
       const existing = db.prepare('SELECT name, root_path FROM git_repositories WHERE name = ?').get(explicitRepoName);
       if (existing && !sameRoot(existing.root_path)) {
@@ -1610,12 +1779,38 @@ export function createGitEngine({ db, workspaceRoot = process.cwd() }) {
           false
         );
       }
-    } else {
-      const existing = db.prepare('SELECT name, root_path FROM git_repositories WHERE name = ?').get(repoName);
-      if (existing && !sameRoot(existing.root_path)) {
-        repoName = `${repoName}-${sha256(realRepoRoot).slice(0, 8)}`;
-      }
     }
+
+    const selectRepoByNameStmt = db.prepare('SELECT name, root_path FROM git_repositories WHERE name = ?');
+    const resolveUniqueRepoName = () => {
+      if (explicitRepoName) {
+        const existing = selectRepoByNameStmt.get(explicitRepoName);
+        if (existing && !sameRoot(existing.root_path)) {
+          return { collision: existing.root_path, name: null };
+        }
+        return { collision: null, name: explicitRepoName };
+      }
+      const existingBase = selectRepoByNameStmt.get(baseRepoName);
+      if (!existingBase || sameRoot(existingBase.root_path)) {
+        return { collision: null, name: baseRepoName };
+      }
+      const fullHash = sha256(realRepoRoot);
+      for (const prefixLen of [8, 12, 16, 24, 32, 64]) {
+        const candidate = `${baseRepoName}-${fullHash.slice(0, prefixLen)}`;
+        const existing = selectRepoByNameStmt.get(candidate);
+        if (!existing || sameRoot(existing.root_path)) {
+          return { collision: null, name: candidate };
+        }
+      }
+      for (let suffix = 2; suffix <= 1000; suffix += 1) {
+        const candidate = `${baseRepoName}-${fullHash.slice(0, 12)}-${suffix}`;
+        const existing = selectRepoByNameStmt.get(candidate);
+        if (!existing || sameRoot(existing.root_path)) {
+          return { collision: null, name: candidate };
+        }
+      }
+      return { collision: 'exhausted', name: null };
+    };
 
     const headCommit = readGitHeadCommit(repoRoot);
     const relFiles = walkIndexableFiles(repoRoot);
@@ -1649,6 +1844,22 @@ export function createGitEngine({ db, workspaceRoot = process.cwd() }) {
 
     db.exec('BEGIN IMMEDIATE');
     try {
+      const resolvedRepo = resolveUniqueRepoName();
+      if (resolvedRepo.collision) {
+        db.exec('ROLLBACK');
+        return okEnvelope(
+          'krusch_git_index_repo',
+          `Repository name collision: "${baseRepoName}" is already registered for a different root path.`,
+          {
+            error: 'repo_name_collision',
+            repo: baseRepoName,
+            existing_root: resolvedRepo.collision,
+            repo_path: repoRoot
+          },
+          false
+        );
+      }
+      repoName = resolvedRepo.name;
       upsertRepoStmt.run(repoName, repoRoot, headCommit);
 
       // Remove symbols and edges belonging to files deleted since last index
