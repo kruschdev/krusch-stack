@@ -9,10 +9,12 @@ import { pathToFileURL } from 'node:url';
 
 import { createKruschStack } from '../src/index.js';
 import {
+  isJsLineTerminator,
   stripJsCommentsPreservingLiterals,
   maskStringAndTemplateBodies,
   scanWebStandardPurity,
   isWebStandardPureBrickSource,
+  extractStaticFromClauses,
   extractExportedDeclaratorNames
 } from '../src/engines/shared/js-code-scanner.js';
 import {
@@ -2202,6 +2204,270 @@ test('Lens 4 R04 [Items 5-8]: ASI class, static{}, function() callbacks, TS gene
     const blastMs = performance.now() - t1;
     assert.equal(manyBlast.ok, true);
     assert.ok(blastMs < 500, `Brick Exchange 1,000-export parse took ${blastMs.toFixed(1)}ms (expected O(N) < 500ms)`);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Lens 4 R05 [Astra #1-#8, Carbon #1-#3]: line terminators, function/async ASI, class-body static{}, async generic arrows, ternary returns, import as/Unicode, top-level ASI & 2k perf', async () => {
+  // Astra #3: shared isJsLineTerminator helper handles \n, \r, \u2028, \u2029
+  for (const lt of ['\n', '\r', '\u2028', '\u2029']) {
+    assert.equal(isJsLineTerminator(lt), true);
+  }
+  for (const nonLt of [' ', '\t', '\f', '\v', '\u00A0', 'a']) {
+    assert.equal(isJsLineTerminator(nonLt), false);
+  }
+
+  // Astra #3: \u2028 and \u2029 before class declaration + regex quote
+  for (const [label, lt] of [['U+2028', '\u2028'], ['U+2029', '\u2029']]) {
+    const pureSrc = `const base=1${lt}class A {} /'/.test("'"); export const ok=1;`;
+    const impureSrc = `const base=1${lt}class A {} /'/.test("'"); export const env=process.env;`;
+    assert.match(maskStringAndTemplateBodies(stripJsCommentsPreservingLiterals(pureSrc)), /\bexport const ok=1/, label);
+    assert.equal(isWebStandardPureBrickSource(pureSrc), true, label);
+    assert.equal(isWebStandardPureBrickSource(impureSrc), false, label);
+
+    const lineCommentSrc = `// trailing${lt}class A {} /'/.test("'"); export const env=process.env;`;
+    assert.equal(isWebStandardPureBrickSource(lineCommentSrc), false, `${label} line comment`);
+    const blockCommentSrc = `const base=1/*${lt}*/class A {} /'/.test("'"); export const env=process.env;`;
+    assert.equal(isWebStandardPureBrickSource(blockCommentSrc), false, `${label} block comment`);
+  }
+
+  // Astra #1: ASI for function and async function declarations
+  const fnAsiCases = [
+    `"use strict"\nfunction f() {} /'/.test("a"); export const ok=1;`,
+    `"use strict"\nasync function f() {} /'/.test("a"); export const ok=1;`,
+    `const a = 1\nfunction f() {} /'/.test("a"); export const ok=1;`,
+    `const a = 1\nasync function f() {} /'/.test("a"); export const ok=1;`
+  ];
+  for (const src of fnAsiCases) {
+    assert.match(maskStringAndTemplateBodies(stripJsCommentsPreservingLiterals(src)), /\bexport const ok=1/, src);
+    assert.equal(isWebStandardPureBrickSource(src), true, src);
+    assert.equal(
+      isWebStandardPureBrickSource(src.replace('export const ok=1;', 'export const env=process.env;')),
+      false,
+      src
+    );
+  }
+  assert.equal(
+    isWebStandardPureBrickSource(`export const f = async function() { return 1; } / 2;`),
+    true
+  );
+
+  // Astra #2 & Carbon #3: class-body frame for static { ... } (declarations and expressions)
+  const staticClassCases = [
+    `class Outer { f(){} static { class Inner {} /'/.test("'"); } }\nexport const ok=1;`,
+    `class Outer { static x = 1\nstatic { class Inner extends Base {} /'/.test("'"); const SENTINEL = 1; } }`,
+    `class Outer { f = function() {}\nstatic { class Inner extends Base {} /'/.test("'"); const SENTINEL = 1; } }`,
+    `const C = class { f(){} static { class Inner {} /'/.test("'"); } }; export const ok=1;`
+  ];
+  for (const src of staticClassCases) {
+    assert.equal(
+      isWebStandardPureBrickSource(src),
+      true,
+      `pure static block: ${src}`
+    );
+    const impureVariant = src.includes('SENTINEL')
+      ? src.replace('const SENTINEL = 1;', 'const SENTINEL = process.env;')
+      : src.replace('export const ok=1;', 'export const env=process.env;');
+    assert.equal(
+      isWebStandardPureBrickSource(impureVariant),
+      false,
+      `impure static block must be caught: ${impureVariant}`
+    );
+  }
+  assert.deepEqual(
+    extractExportedDeclaratorNames(
+      `Outer = class { f(){} static { class Inner {} /[,;]/.test("'"); } }, ok = 1;`,
+      0
+    ),
+    ['Outer', 'ok']
+  );
+
+  // Astra #4 & #5 & Carbon #2: async generic arrow defaults + ternary arrow return types
+  assert.deepEqual(
+    extractExportedDeclaratorNames(`pick = async <T = Record<string, number>>(a: T) => a, ok = 1;`, 0),
+    ['pick', 'ok']
+  );
+  assert.deepEqual(
+    extractExportedDeclaratorNames(
+      `f = async <T, U = string>(a: T, b: U): Promise<Record<string, U>> => ({ x: b }), SECOND = 2;`,
+      0
+    ),
+    ['f', 'SECOND']
+  );
+  assert.deepEqual(
+    extractExportedDeclaratorNames(
+      `pick = true\n  ? <T, U = string>(a:T,b:U): Record<string, U> => ({x:b})\n  : null, ok = 1;`,
+      0
+    ),
+    ['pick', 'ok']
+  );
+  assert.deepEqual(
+    extractExportedDeclaratorNames(
+      `pick = true ? (a: number, b: string): Record<string, number> => ({ a }) : null, ok = 1;`,
+      0
+    ),
+    ['pick', 'ok']
+  );
+  assert.deepEqual(
+    extractExportedDeclaratorNames(`cmp = async < (y = 1), SECOND = 2;`, 0),
+    ['cmp', 'SECOND']
+  );
+  assert.deepEqual(
+    extractExportedDeclaratorNames(`x = cond ? foo() : bar => baz\nconst hidden = 1, leak = 2;`, 0),
+    ['x']
+  );
+
+  // Astra #8: top-level ASI termination in skipInitializer
+  assert.deepEqual(
+    extractExportedDeclaratorNames(`v = 1\nconst x=2, hidden=3;`, 0),
+    ['v']
+  );
+  assert.deepEqual(
+    extractExportedDeclaratorNames(`v = 1\u2028const x=2, hidden=3;`, 0),
+    ['v']
+  );
+  assert.deepEqual(
+    extractExportedDeclaratorNames(`v = 1\nasync function f() {} const hidden=3;`, 0),
+    ['v']
+  );
+  assert.deepEqual(
+    extractExportedDeclaratorNames(`v = 1\nexport interface Foo { a: number }`, 0),
+    ['v']
+  );
+
+  // Astra #6 & #7 & Carbon #1: structural import `as` identifier + Unicode IdentifierName
+  const importAsSrc = [
+    `import as from './a.js';`,
+    `import as, { b } from './b.js';`,
+    `import as, * as export from './c.js';`,
+    `export * as π from './p.js';`,
+    `export * as 𝔭 from './p2.js';`
+  ].join('\n');
+  const maskedImportAs = maskStringAndTemplateBodies(stripJsCommentsPreservingLiterals(importAsSrc));
+  const clauses = extractStaticFromClauses(maskedImportAs, importAsSrc, { includeExport: true });
+  assert.deepEqual(
+    clauses.map((c) => [c.kind, c.specifier]),
+    [
+      ['import', './a.js'],
+      ['import', './b.js'],
+      ['import', './c.js'],
+      ['export', './p.js'],
+      ['export', './p2.js']
+    ]
+  );
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kruschstack-r05-lens4-'));
+  try {
+    const stack = createKruschStack({ workspaceRoot: tmpDir, ephemeral: true });
+
+    // Verify transpileBrickSourceToCjs via sealBrick for \u2028, \u2029, function/async function ASI, and static{} classes
+    const sealR05 = await stack.brickExchange.sealBrick({
+      orgId: 'org-alpha',
+      authorId: 'alice',
+      blueprint: {
+        id: 'r05-lexer-parity',
+        exportName: 'runAll',
+        inputSchema: { type: 'integer' },
+        outputSchema: { type: 'object' }
+      },
+      source: [
+        `"use strict"`,
+        `function f1() {} /'/.test("a");`,
+        `const pad = 1`,
+        `async function f2() {} /'/.test("a");`,
+        `const base2028 = 1\u2028class A2028 {} /'/.test("'");`,
+        `const base2029 = 1\u2029class A2029 {} /'/.test("'");`,
+        `class Base {}`,
+        `class Outer1 { f(){} static { class Inner {} /'/.test("'"); } }`,
+        `class Outer2 { static x = 1`,
+        `static { class Inner extends Base {} /'/.test("'"); const SENTINEL = 1; void SENTINEL; } }`,
+        `class Outer3 { f = function() {}`,
+        `static { class Inner extends Base {} /'/.test("'"); const SENTINEL = 1; void SENTINEL; } }`,
+        `const CExpr = class { f(){} static { class Inner {} /'/.test("'"); } };`,
+        `export function runAll(n) { if (n === null) throw new Error('bad'); return { ok: Boolean(n && f1 && f2 && A2028 && A2029 && Outer1 && Outer2 && Outer3 && CExpr) }; }`
+      ].join('\n'),
+      positiveChecks: [{ name: 'ok', input: 1, expectedOutput: { ok: true } }],
+      faultChecks: [{ name: 'flt', input: null, expectThrow: true }]
+    });
+    assert.equal(sealR05.ok, true, JSON.stringify(sealR05));
+
+    // Verify top-level export `ok` after \u2028 / \u2029 / function ASI / static {} still transpiles to CJS export
+    const sealExportOk = await stack.brickExchange.sealBrick({
+      orgId: 'org-alpha',
+      authorId: 'alice',
+      blueprint: {
+        id: 'r05-export-ok',
+        exportName: 'check',
+        inputSchema: { type: 'integer' },
+        outputSchema: { type: 'integer' }
+      },
+      source: `"use strict"\nasync function h() {} /'/.test("a");\nconst b=1\u2028class X {} /'/.test("'");\nexport function check(n) { if (n === null) throw new Error('bad'); return ok + n; }\nexport const ok = 41;`,
+      positiveChecks: [{ name: 'ok', input: 1, expectedOutput: 42 }],
+      faultChecks: [{ name: 'flt', input: null, expectThrow: true }]
+    });
+    assert.equal(sealExportOk.ok, true, JSON.stringify(sealExportOk));
+
+    // Verify HydraScope + Brick Exchange import/re-export graph for `import as` and Unicode `export * as π` / `𝔭`
+    const repoDir = path.join(tmpDir, 'unicode-import-repo');
+    fs.mkdirSync(repoDir, { recursive: true });
+    for (const fname of ['a.js', 'b.js', 'c.js', 'p.js', 'p2.js']) {
+      fs.writeFileSync(path.join(repoDir, fname), `export const v = 1;\nexport default 1;\n`, 'utf8');
+    }
+    fs.writeFileSync(path.join(repoDir, 'entry.js'), importAsSrc + '\n', 'utf8');
+    fs.writeFileSync(
+      path.join(repoDir, 'asi.js'),
+      `"use strict"\nfunction f() {} /'/.test("a");\nconst base=1\u2028class A {} /'/.test("'");\nclass Outer { f(){} static { class Inner {} /'/.test("'"); } }\nexport const ok=1;\n`,
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(repoDir, 'asi_stop.js'),
+      `export const v = 1\nconst x=2, hidden=3;\n`,
+      'utf8'
+    );
+
+    const compiled = compileDirectoryToHydraGraph(repoDir);
+    assert.equal(compiled.ok, true);
+    const entryEdges = compiled.data.edges
+      .filter((e) => e.type === 'IMPORTS' && e.from === 'file:entry.js')
+      .map((e) => e.to)
+      .sort();
+    assert.deepEqual(entryEdges, ['file:a.js', 'file:b.js', 'file:c.js', 'file:p.js', 'file:p2.js']);
+    const asiNode = compiled.data.nodes.find((n) => n.id === 'file:asi.js');
+    assert.ok(asiNode.symbols.includes('ok'), `Missing ok in ${JSON.stringify(asiNode.symbols)}`);
+    const asiStopNode = compiled.data.nodes.find((n) => n.id === 'file:asi_stop.js');
+    assert.deepEqual(asiStopNode.symbols, ['v']);
+
+    for (const target of ['a.js', 'b.js', 'c.js', 'p.js', 'p2.js']) {
+      const blast = stack.brickExchange.analyzeBlastRadius({ repoDir, changedFiles: [target] });
+      assert.equal(blast.ok, true, target);
+      assert.deepEqual(blast.data.hop1Dependents, ['entry.js'], `Brick Exchange missed edge for ${target}`);
+    }
+
+    // Verify 2,000 semicolon-free exports run in O(N) (<500ms budget) in both HydraScope and Brick Exchange
+    const perfDir = path.join(tmpDir, 'many-no-semi');
+    fs.mkdirSync(perfDir, { recursive: true });
+    const noSemiSrc = Array.from({ length: 2000 }, (_, i) => `export const c${i} = ${i}`).join('\n');
+    fs.writeFileSync(path.join(perfDir, 'many.js'), noSemiSrc, 'utf8');
+
+    const t0 = performance.now();
+    const perfGraph = compileDirectoryToHydraGraph(perfDir);
+    const hydraMs = performance.now() - t0;
+    assert.equal(perfGraph.ok, true);
+    const perfNode = perfGraph.data.nodes.find((n) => n.id === 'file:many.js');
+    assert.equal(perfNode.symbols.length, 2000);
+
+    const t1 = performance.now();
+    const perfBlast = stack.brickExchange.analyzeBlastRadius({
+      repoDir: perfDir,
+      changedFiles: ['many.js']
+    });
+    const blastMs = performance.now() - t1;
+    assert.equal(perfBlast.ok, true);
+
+    console.log(`[R05 perf] 2,000 semicolon-free exports: HydraScope=${hydraMs.toFixed(1)}ms, BrickExchange=${blastMs.toFixed(1)}ms`);
+    assert.ok(hydraMs < 500, `HydraScope 2,000 semicolon-free exports took ${hydraMs.toFixed(1)}ms (expected O(N) < 500ms)`);
+    assert.ok(blastMs < 500, `Brick Exchange 2,000 semicolon-free exports took ${blastMs.toFixed(1)}ms (expected O(N) < 500ms)`);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

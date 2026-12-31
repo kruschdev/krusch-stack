@@ -105,6 +105,38 @@ export const BANNED_HOST_MODULES = new Set([
 const CONTROL_HEADER_KEYWORDS = new Set(['if', 'while', 'for', 'with', 'switch', 'catch']);
 const BLOCK_BODY_KEYWORDS = new Set(['try', 'finally', 'else', 'do', 'catch']);
 
+const TOP_LEVEL_ASI_STOP_KEYWORDS = new Set([
+  'export',
+  'import',
+  'const',
+  'let',
+  'var',
+  'function',
+  'class',
+  'return',
+  'if',
+  'for',
+  'while',
+  'switch',
+  'try',
+  'throw',
+  'type',
+  'interface',
+  'enum',
+  'declare'
+]);
+
+const IDENT_NAME_STICKY_RE = /[\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*/uy;
+
+/**
+ * Return true for any ECMAScript LineTerminator code unit (`\n`, `\r`, `\u2028`, `\u2029`).
+ * @param {string} ch
+ * @returns {boolean}
+ */
+export function isJsLineTerminator(ch) {
+  return ch === '\n' || ch === '\r' || ch === '\u2028' || ch === '\u2029';
+}
+
 const REGEX_PRECEDING_KEYWORDS = new Set([
   'return',
   'throw',
@@ -419,7 +451,7 @@ function consumeMaskedTemplateBody(code, startIdx, out, templateBraceStack, curr
   while (i < len) {
     const c = code[i];
     if (c === '\\' && i + 1 < len) {
-      out.push(' ', code[i + 1] === '\n' || code[i + 1] === '\r' ? code[i + 1] : ' ');
+      out.push(' ', isJsLineTerminator(code[i + 1]) ? code[i + 1] : ' ');
       i += 2;
       continue;
     }
@@ -432,7 +464,7 @@ function consumeMaskedTemplateBody(code, startIdx, out, templateBraceStack, curr
       templateBraceStack.push(currentBraceDepth);
       return i + 2;
     }
-    out.push(c === '\n' || c === '\r' ? c : ' ');
+    out.push(isJsLineTerminator(c) ? c : ' ');
     i += 1;
   }
   return i;
@@ -483,6 +515,15 @@ export function stripJsCommentsPreservingLiterals(source) {
       bracketDepth === refBracketDepth
     );
   };
+  const isInClassBody = () => {
+    const topBrace = braceStack.length > 0 ? braceStack[braceStack.length - 1] : null;
+    return (
+      topBrace !== null &&
+      (topBrace.kind === 'class-decl' || topBrace.kind === 'class-expr') &&
+      parenStack.length === topBrace.parenDepth &&
+      bracketDepth === topBrace.bracketDepth
+    );
+  };
   const matchesClassFrame = (entry) =>
     entry.braceDepth === braceStack.length &&
     entry.parenDepth === parenStack.length &&
@@ -508,10 +549,9 @@ export function stripJsCommentsPreservingLiterals(source) {
       classDeclStack.length > 0 &&
       matchesClassFrame(classDeclStack[classDeclStack.length - 1])
     ) {
-      classDeclStack.pop();
-      return true;
+      return classDeclStack.pop();
     }
-    return false;
+    return null;
   };
 
   while (i < len) {
@@ -522,8 +562,8 @@ export function stripJsCommentsPreservingLiterals(source) {
     if (ch === '/' && next === '/') {
       out.push(' ', ' ');
       i += 2;
-      while (i < len && text[i] !== '\n') {
-        out.push(text[i] === '\r' ? '\r' : ' ');
+      while (i < len && !isJsLineTerminator(text[i])) {
+        out.push(' ');
         i += 1;
       }
       continue;
@@ -539,16 +579,16 @@ export function stripJsCommentsPreservingLiterals(source) {
           i += 2;
           break;
         }
-        if (text[i] === '\n' || text[i] === '\r') sawNewline = true;
-        out.push(text[i] === '\n' || text[i] === '\r' ? text[i] : ' ');
+        if (isJsLineTerminator(text[i])) sawNewline = true;
+        out.push(isJsLineTerminator(text[i]) ? text[i] : ' ');
         i += 1;
       }
       continue;
     }
 
     // Whitespace preserves `canStartRegex`, `afterPropertyDot`, and `pendingControlKeyword`
-    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f' || ch === '\v') {
-      if (ch === '\n' || ch === '\r') sawNewline = true;
+    if (ch === ' ' || ch === '\t' || ch === '\f' || ch === '\v' || isJsLineTerminator(ch)) {
+      if (isJsLineTerminator(ch)) sawNewline = true;
       out.push(ch);
       i += 1;
       continue;
@@ -643,12 +683,12 @@ export function stripJsCommentsPreservingLiterals(source) {
       let inCharClass = false;
       while (i < len) {
         const c = text[i];
-        if (c === '\n' || c === '\r') {
+        if (isJsLineTerminator(c)) {
           break;
         }
         out.push(c);
         i += 1;
-        if (c === '\\' && i < len && text[i] !== '\n' && text[i] !== '\r') {
+        if (c === '\\' && i < len && !isJsLineTerminator(text[i])) {
           out.push(text[i]);
           i += 1;
           continue;
@@ -723,7 +763,21 @@ export function stripJsCommentsPreservingLiterals(source) {
         stmtBoundary = word === 'else' || word === 'do';
         canStartRegex = word === 'else' || word === 'do';
         prevTokenCanEndStmt = false;
-      } else if (word === 'static' && stmtBoundary) {
+      } else if (
+        pendingDeclHeader ||
+        pendingFuncExprHeader ||
+        (classDeclStack.length > 0 && matchesClassFrame(classDeclStack[classDeclStack.length - 1]))
+      ) {
+        pendingControlKeyword = null;
+        pendingBlockBrace = false;
+        pendingFuncExprBrace = false;
+        stmtBoundary = false;
+        canStartRegex = false;
+        prevTokenCanEndStmt = false;
+      } else if (
+        word === 'static' &&
+        (isInClassBody() || stmtBoundary || (hadNewline && isInStmtFrame() && prevTokenCanEndStmt))
+      ) {
         pendingControlKeyword = null;
         pendingBlockBrace = true;
         pendingDeclHeader = false;
@@ -736,7 +790,7 @@ export function stripJsCommentsPreservingLiterals(source) {
         pendingControlKeyword = null;
         pendingBlockBrace = false;
         pendingFuncExprBrace = false;
-        if (stmtBoundary) {
+        if (stmtBoundary || (hadNewline && isInStmtFrame() && prevTokenCanEndStmt)) {
           pendingDeclHeader = true;
           pendingFuncExprHeader = false;
         } else {
@@ -746,10 +800,8 @@ export function stripJsCommentsPreservingLiterals(source) {
         stmtBoundary = false;
         canStartRegex = false;
         prevTokenCanEndStmt = false;
-      } else if (
-        word === 'class' &&
-        (stmtBoundary || (hadNewline && isInStmtFrame() && prevTokenCanEndStmt))
-      ) {
+      } else if (word === 'class') {
+        const isDecl = stmtBoundary || (hadNewline && isInStmtFrame() && prevTokenCanEndStmt);
         pendingControlKeyword = null;
         pendingBlockBrace = false;
         pendingDeclHeader = false;
@@ -759,23 +811,13 @@ export function stripJsCommentsPreservingLiterals(source) {
           braceDepth: braceStack.length,
           parenDepth: parenStack.length,
           bracketDepth,
-          templateDepth: templateBraceStack.length
+          templateDepth: templateBraceStack.length,
+          isDecl
         });
         stmtBoundary = false;
         canStartRegex = false;
         prevTokenCanEndStmt = false;
-      } else if (
-        pendingDeclHeader ||
-        pendingFuncExprHeader ||
-        (classDeclStack.length > 0 && matchesClassFrame(classDeclStack[classDeclStack.length - 1]))
-      ) {
-        pendingControlKeyword = null;
-        pendingBlockBrace = false;
-        pendingFuncExprBrace = false;
-        stmtBoundary = false;
-        canStartRegex = false;
-        prevTokenCanEndStmt = false;
-      } else if (word === 'export' || word === 'default' || word === 'async') {
+      } else if (word === 'export' || word === 'default') {
         pendingControlKeyword = null;
         pendingBlockBrace = false;
         pendingFuncExprHeader = false;
@@ -783,6 +825,14 @@ export function stripJsCommentsPreservingLiterals(source) {
         stmtBoundary = stmtBoundary || word === 'export';
         canStartRegex = false;
         prevTokenCanEndStmt = false;
+      } else if (word === 'async') {
+        pendingControlKeyword = null;
+        pendingBlockBrace = false;
+        pendingFuncExprHeader = false;
+        pendingFuncExprBrace = false;
+        stmtBoundary = stmtBoundary || (hadNewline && isInStmtFrame() && prevTokenCanEndStmt);
+        canStartRegex = false;
+        prevTokenCanEndStmt = true;
       } else {
         pendingControlKeyword = null;
         pendingBlockBrace = false;
@@ -949,11 +999,20 @@ export function stripJsCommentsPreservingLiterals(source) {
     }
 
     if (ch === '{') {
-      const isClassBodyBrace = popTopClassIfSameFrame();
+      const classEntry = popTopClassIfSameFrame();
+      const isClassBodyBrace = classEntry !== null;
       const isFuncExprBrace = !isClassBodyBrace && pendingFuncExprBrace;
-      const isBlockBrace = pendingBlockBrace || isClassBodyBrace || stmtBoundary;
+      const isBlockBrace = pendingBlockBrace || (!isClassBodyBrace && stmtBoundary);
       braceStack.push({
-        kind: isFuncExprBrace ? 'fn-expr' : isBlockBrace ? 'block' : 'expr',
+        kind: isClassBodyBrace
+          ? classEntry.isDecl
+            ? 'class-decl'
+            : 'class-expr'
+          : isFuncExprBrace
+            ? 'fn-expr'
+            : isBlockBrace
+              ? 'block'
+              : 'expr',
         parenDepth: parenStack.length,
         bracketDepth
       });
@@ -964,7 +1023,7 @@ export function stripJsCommentsPreservingLiterals(source) {
       pendingDeclHeader = false;
       pendingFuncExprHeader = false;
       pendingFuncExprBrace = false;
-      stmtBoundary = isBlockBrace || isFuncExprBrace;
+      stmtBoundary = isBlockBrace || isFuncExprBrace || isClassBodyBrace;
       canStartRegex = true;
       prevTokenCanEndStmt = false;
     } else if (ch === '}') {
@@ -976,7 +1035,7 @@ export function stripJsCommentsPreservingLiterals(source) {
       pendingDeclHeader = false;
       pendingFuncExprHeader = false;
       pendingFuncExprBrace = false;
-      const isBlockClose = braceFrame.kind === 'block';
+      const isBlockClose = braceFrame.kind === 'block' || braceFrame.kind === 'class-decl';
       canStartRegex = isBlockClose;
       stmtBoundary = isBlockClose;
       prevTokenCanEndStmt = true;
@@ -1150,6 +1209,15 @@ export function maskStringAndTemplateBodies(commentStrippedCode) {
       bracketDepth === refBracketDepth
     );
   };
+  const isInClassBody = () => {
+    const topBrace = braceStack.length > 0 ? braceStack[braceStack.length - 1] : null;
+    return (
+      topBrace !== null &&
+      (topBrace.kind === 'class-decl' || topBrace.kind === 'class-expr') &&
+      parenStack.length === topBrace.parenDepth &&
+      bracketDepth === topBrace.bracketDepth
+    );
+  };
   const matchesClassFrame = (entry) =>
     entry.braceDepth === braceStack.length &&
     entry.parenDepth === parenStack.length &&
@@ -1175,18 +1243,17 @@ export function maskStringAndTemplateBodies(commentStrippedCode) {
       classDeclStack.length > 0 &&
       matchesClassFrame(classDeclStack[classDeclStack.length - 1])
     ) {
-      classDeclStack.pop();
-      return true;
+      return classDeclStack.pop();
     }
-    return false;
+    return null;
   };
 
   while (i < len) {
     const ch = code[i];
     const next = i + 1 < len ? code[i + 1] : '';
 
-    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f' || ch === '\v') {
-      if (ch === '\n' || ch === '\r') sawNewline = true;
+    if (ch === ' ' || ch === '\t' || ch === '\f' || ch === '\v' || isJsLineTerminator(ch)) {
+      if (isJsLineTerminator(ch)) sawNewline = true;
       out.push(ch);
       i += 1;
       continue;
@@ -1199,7 +1266,7 @@ export function maskStringAndTemplateBodies(commentStrippedCode) {
       while (i < len) {
         const c = code[i];
         if (c === '\\' && i + 1 < len) {
-          out.push(' ', code[i + 1] === '\n' || code[i + 1] === '\r' ? code[i + 1] : ' ');
+          out.push(' ', isJsLineTerminator(code[i + 1]) ? code[i + 1] : ' ');
           i += 2;
           continue;
         }
@@ -1208,7 +1275,7 @@ export function maskStringAndTemplateBodies(commentStrippedCode) {
           i += 1;
           break;
         }
-        out.push(c === '\n' || c === '\r' ? c : ' ');
+        out.push(isJsLineTerminator(c) ? c : ' ');
         i += 1;
       }
       canStartRegex = false;
@@ -1281,10 +1348,10 @@ export function maskStringAndTemplateBodies(commentStrippedCode) {
       let inCharClass = false;
       while (i < len) {
         const c = code[i];
-        if (c === '\n' || c === '\r') {
+        if (isJsLineTerminator(c)) {
           break;
         }
-        if (c === '\\' && i + 1 < len && code[i + 1] !== '\n' && code[i + 1] !== '\r') {
+        if (c === '\\' && i + 1 < len && !isJsLineTerminator(code[i + 1])) {
           out.push(' ', ' ');
           i += 2;
           continue;
@@ -1372,7 +1439,21 @@ export function maskStringAndTemplateBodies(commentStrippedCode) {
         stmtBoundary = word === 'else' || word === 'do';
         canStartRegex = word === 'else' || word === 'do';
         prevTokenCanEndStmt = false;
-      } else if (word === 'static' && stmtBoundary) {
+      } else if (
+        pendingDeclHeader ||
+        pendingFuncExprHeader ||
+        (classDeclStack.length > 0 && matchesClassFrame(classDeclStack[classDeclStack.length - 1]))
+      ) {
+        pendingControlKeyword = null;
+        pendingBlockBrace = false;
+        pendingFuncExprBrace = false;
+        stmtBoundary = false;
+        canStartRegex = false;
+        prevTokenCanEndStmt = false;
+      } else if (
+        word === 'static' &&
+        (isInClassBody() || stmtBoundary || (hadNewline && isInStmtFrame() && prevTokenCanEndStmt))
+      ) {
         pendingControlKeyword = null;
         pendingBlockBrace = true;
         pendingDeclHeader = false;
@@ -1385,7 +1466,7 @@ export function maskStringAndTemplateBodies(commentStrippedCode) {
         pendingControlKeyword = null;
         pendingBlockBrace = false;
         pendingFuncExprBrace = false;
-        if (stmtBoundary) {
+        if (stmtBoundary || (hadNewline && isInStmtFrame() && prevTokenCanEndStmt)) {
           pendingDeclHeader = true;
           pendingFuncExprHeader = false;
         } else {
@@ -1395,10 +1476,8 @@ export function maskStringAndTemplateBodies(commentStrippedCode) {
         stmtBoundary = false;
         canStartRegex = false;
         prevTokenCanEndStmt = false;
-      } else if (
-        word === 'class' &&
-        (stmtBoundary || (hadNewline && isInStmtFrame() && prevTokenCanEndStmt))
-      ) {
+      } else if (word === 'class') {
+        const isDecl = stmtBoundary || (hadNewline && isInStmtFrame() && prevTokenCanEndStmt);
         pendingControlKeyword = null;
         pendingBlockBrace = false;
         pendingDeclHeader = false;
@@ -1408,23 +1487,13 @@ export function maskStringAndTemplateBodies(commentStrippedCode) {
           braceDepth: braceStack.length,
           parenDepth: parenStack.length,
           bracketDepth,
-          templateDepth: templateBraceStack.length
+          templateDepth: templateBraceStack.length,
+          isDecl
         });
         stmtBoundary = false;
         canStartRegex = false;
         prevTokenCanEndStmt = false;
-      } else if (
-        pendingDeclHeader ||
-        pendingFuncExprHeader ||
-        (classDeclStack.length > 0 && matchesClassFrame(classDeclStack[classDeclStack.length - 1]))
-      ) {
-        pendingControlKeyword = null;
-        pendingBlockBrace = false;
-        pendingFuncExprBrace = false;
-        stmtBoundary = false;
-        canStartRegex = false;
-        prevTokenCanEndStmt = false;
-      } else if (word === 'export' || word === 'default' || word === 'async') {
+      } else if (word === 'export' || word === 'default') {
         pendingControlKeyword = null;
         pendingBlockBrace = false;
         pendingFuncExprHeader = false;
@@ -1432,6 +1501,14 @@ export function maskStringAndTemplateBodies(commentStrippedCode) {
         stmtBoundary = stmtBoundary || word === 'export';
         canStartRegex = false;
         prevTokenCanEndStmt = false;
+      } else if (word === 'async') {
+        pendingControlKeyword = null;
+        pendingBlockBrace = false;
+        pendingFuncExprHeader = false;
+        pendingFuncExprBrace = false;
+        stmtBoundary = stmtBoundary || (hadNewline && isInStmtFrame() && prevTokenCanEndStmt);
+        canStartRegex = false;
+        prevTokenCanEndStmt = true;
       } else {
         pendingControlKeyword = null;
         pendingBlockBrace = false;
@@ -1595,11 +1672,20 @@ export function maskStringAndTemplateBodies(commentStrippedCode) {
     }
 
     if (ch === '{') {
-      const isClassBodyBrace = popTopClassIfSameFrame();
+      const classEntry = popTopClassIfSameFrame();
+      const isClassBodyBrace = classEntry !== null;
       const isFuncExprBrace = !isClassBodyBrace && pendingFuncExprBrace;
-      const isBlockBrace = pendingBlockBrace || isClassBodyBrace || stmtBoundary;
+      const isBlockBrace = pendingBlockBrace || (!isClassBodyBrace && stmtBoundary);
       braceStack.push({
-        kind: isFuncExprBrace ? 'fn-expr' : isBlockBrace ? 'block' : 'expr',
+        kind: isClassBodyBrace
+          ? classEntry.isDecl
+            ? 'class-decl'
+            : 'class-expr'
+          : isFuncExprBrace
+            ? 'fn-expr'
+            : isBlockBrace
+              ? 'block'
+              : 'expr',
         parenDepth: parenStack.length,
         bracketDepth
       });
@@ -1610,7 +1696,7 @@ export function maskStringAndTemplateBodies(commentStrippedCode) {
       pendingDeclHeader = false;
       pendingFuncExprHeader = false;
       pendingFuncExprBrace = false;
-      stmtBoundary = isBlockBrace || isFuncExprBrace;
+      stmtBoundary = isBlockBrace || isFuncExprBrace || isClassBodyBrace;
       canStartRegex = true;
       prevTokenCanEndStmt = false;
     } else if (ch === '}') {
@@ -1622,7 +1708,7 @@ export function maskStringAndTemplateBodies(commentStrippedCode) {
       pendingDeclHeader = false;
       pendingFuncExprHeader = false;
       pendingFuncExprBrace = false;
-      const isBlockClose = braceFrame.kind === 'block';
+      const isBlockClose = braceFrame.kind === 'block' || braceFrame.kind === 'class-decl';
       canStartRegex = isBlockClose;
       stmtBoundary = isBlockClose;
       prevTokenCanEndStmt = true;
@@ -2018,10 +2104,27 @@ export function extractStaticFromClauses(
     return p;
   };
   const readWord = (idx) => {
-    if (idx >= len || !isIdentStart(src.charCodeAt(idx))) return null;
-    let end = idx + 1;
-    while (end < len && isIdentPart(src.charCodeAt(end))) end += 1;
-    return { word: src.slice(idx, end), end };
+    if (idx >= len) return null;
+    const firstCode = src.charCodeAt(idx);
+    if (firstCode < 128) {
+      if (!isIdentStart(firstCode)) return null;
+      let end = idx + 1;
+      while (end < len) {
+        const cc = src.charCodeAt(end);
+        if (cc < 128) {
+          if (!isIdentPart(cc)) break;
+          end += 1;
+          continue;
+        }
+        IDENT_NAME_STICKY_RE.lastIndex = idx;
+        const m = IDENT_NAME_STICKY_RE.exec(src);
+        return m ? { word: m[0], end: idx + m[0].length } : { word: src.slice(idx, end), end };
+      }
+      return { word: src.slice(idx, end), end };
+    }
+    IDENT_NAME_STICKY_RE.lastIndex = idx;
+    const m = IDENT_NAME_STICKY_RE.exec(src);
+    return m ? { word: m[0], end: idx + m[0].length } : null;
   };
   const prevNonWsChar = (idx) => {
     let p = idx - 1;
@@ -2082,17 +2185,22 @@ export function extractStaticFromClauses(
     let braceDepth = 0;
     let closedNamedBrace = false;
     let expectAliasName = false;
+    let afterStar = false;
     let matched = false;
     let restartAt = id.end;
 
     while (p < len) {
       const c = src[p];
       if (c === '{') {
+        afterStar = false;
+        expectAliasName = false;
         braceDepth += 1;
         p += 1;
         continue;
       }
       if (c === '}') {
+        afterStar = false;
+        expectAliasName = false;
         if (braceDepth > 0) {
           braceDepth -= 1;
           if (braceDepth === 0) closedNamedBrace = true;
@@ -2130,68 +2238,75 @@ export function extractStaticFromClauses(
         continue;
       }
       if (c === ';' || c === "'" || c === '"' || c === '`') {
+        afterStar = false;
+        expectAliasName = false;
         restartAt = c === ';' ? p + 1 : p;
         break;
       }
-      if (isIdentStart(src.charCodeAt(p))) {
-        const w = readWord(p);
-        if (w) {
-          if (expectAliasName) {
-            expectAliasName = false;
-            p = w.end;
-            continue;
-          }
-          if (w.word === 'as') {
-            if (closedNamedBrace) {
-              restartAt = p;
-              break;
-            }
-            expectAliasName = true;
-            p = w.end;
-            continue;
-          }
-          if (w.word === 'from') {
-            const qPos = skipWs(w.end);
-            const q = src[qPos];
-            if (q === "'" || q === '"') {
-              let specEnd = qPos + 1;
-              while (specEnd < len) {
-                if (src[specEnd] === '\\' && specEnd + 1 < len) {
-                  specEnd += 2;
-                  continue;
-                }
-                if (src[specEnd] === q) break;
-                specEnd += 1;
-              }
-              if (specEnd < len && src[specEnd] === q) {
-                if (emitClause && !(skipTypeOnly && isTypeOnly)) {
-                  results.push({
-                    kind: kw,
-                    clause: orig.slice(clauseStart, p).trim(),
-                    specifier: orig.slice(qPos + 1, specEnd),
-                    isTypeOnly,
-                    start: i,
-                    end: specEnd + 1
-                  });
-                }
-                restartAt = specEnd + 1;
-                matched = true;
-                break;
-              }
-            }
-          }
-          if (closedNamedBrace) {
-            restartAt = p;
-            break;
-          }
-          if (w.word === 'import' || w.word === 'export') {
-            restartAt = p;
-            break;
-          }
+      if (c === '*') {
+        afterStar = true;
+        expectAliasName = false;
+        p += 1;
+        continue;
+      }
+      const w = readWord(p);
+      if (w) {
+        if (expectAliasName) {
+          expectAliasName = false;
+          afterStar = false;
           p = w.end;
           continue;
         }
+        if (afterStar && w.word === 'as') {
+          afterStar = false;
+          expectAliasName = true;
+          p = w.end;
+          continue;
+        }
+        afterStar = false;
+        if (w.word === 'from') {
+          const qPos = skipWs(w.end);
+          const q = src[qPos];
+          if (q === "'" || q === '"') {
+            let specEnd = qPos + 1;
+            while (specEnd < len) {
+              if (src[specEnd] === '\\' && specEnd + 1 < len) {
+                specEnd += 2;
+                continue;
+              }
+              if (src[specEnd] === q) break;
+              specEnd += 1;
+            }
+            if (specEnd < len && src[specEnd] === q) {
+              if (emitClause && !(skipTypeOnly && isTypeOnly)) {
+                results.push({
+                  kind: kw,
+                  clause: orig.slice(clauseStart, p).trim(),
+                  specifier: orig.slice(qPos + 1, specEnd),
+                  isTypeOnly,
+                  start: i,
+                  end: specEnd + 1
+                });
+              }
+              restartAt = specEnd + 1;
+              matched = true;
+              break;
+            }
+          }
+        }
+        if (closedNamedBrace) {
+          restartAt = p;
+          break;
+        }
+        if (w.word === 'import' || w.word === 'export') {
+          restartAt = p;
+          break;
+        }
+        p = w.end;
+        continue;
       }
+      afterStar = false;
+      expectAliasName = false;
       if (closedNamedBrace) {
         restartAt = p;
         break;
@@ -2270,8 +2385,8 @@ export function extractExportedDeclaratorNames(rawCode, startIdx = 0, preMasked 
     let inCharClass = false;
     while (p < len) {
       const c = code[p];
-      if (c === '\n' || c === '\r') return p;
-      if (c === '\\' && p + 1 < len && code[p + 1] !== '\n' && code[p + 1] !== '\r') {
+      if (isJsLineTerminator(c)) return p;
+      if (c === '\\' && p + 1 < len && !isJsLineTerminator(code[p + 1])) {
         p += 2;
         continue;
       }
@@ -2304,7 +2419,7 @@ export function extractExportedDeclaratorNames(rawCode, startIdx = 0, preMasked 
       const c = code[p];
       const n = p + 1 < len ? code[p + 1] : '';
       if (c === '/' && n === '/') {
-        while (p < len && code[p] !== '\n') p += 1;
+        while (p < len && !isJsLineTerminator(code[p])) p += 1;
         continue;
       }
       if (c === '/' && n === '*') {
@@ -2408,7 +2523,7 @@ export function extractExportedDeclaratorNames(rawCode, startIdx = 0, preMasked 
       const ch = code[q];
       const nx = q + 1 < len ? code[q + 1] : '';
       if (ch === '/' && nx === '/') {
-        while (q < len && code[q] !== '\n') q += 1;
+        while (q < len && !isJsLineTerminator(code[q])) q += 1;
         continue;
       }
       if (ch === '/' && nx === '*') {
@@ -2491,9 +2606,12 @@ export function extractExportedDeclaratorNames(rawCode, startIdx = 0, preMasked 
     let pendingDeclHeader = false;
     let pendingFuncExprHeader = false;
     let pendingFuncExprBrace = false;
+    let pendingAsyncArrow = false;
+    let pendingGenericArrowParen = false;
     let sawNewline = false;
     let prevTokenCanEndStmt = false;
     const parenStack = [];
+    const parenHasColonStack = [];
     const braceStack = [];
     const classDeclStack = [];
     const exprTernaryStack = [];
@@ -2508,6 +2626,38 @@ export function extractExportedDeclaratorNames(rawCode, startIdx = 0, preMasked 
         parenStack.length === refParenDepth &&
         bracket === refBracketDepth
       );
+    };
+    const isInClassBody = () => {
+      const topBrace = braceStack.length > 0 ? braceStack[braceStack.length - 1] : null;
+      return (
+        topBrace !== null &&
+        (topBrace.kind === 'class-decl' || topBrace.kind === 'class-expr') &&
+        parenStack.length === topBrace.parenDepth &&
+        bracket === topBrace.bracketDepth
+      );
+    };
+    const startsAsyncFunctionOnSameLine = (afterIdx) => {
+      let q = afterIdx;
+      while (q < len) {
+        const ch = code[q];
+        if (isJsLineTerminator(ch)) return false;
+        if (ch === ' ' || ch === '\t' || ch === '\f' || ch === '\v') {
+          q += 1;
+          continue;
+        }
+        if (ch === '/' && code[q + 1] === '*') {
+          q += 2;
+          while (q < len && !(code[q] === '*' && code[q + 1] === '/')) {
+            if (isJsLineTerminator(code[q])) return false;
+            q += 1;
+          }
+          q = Math.min(len, q + 2);
+          continue;
+        }
+        break;
+      }
+      const nextId = readId(q);
+      return Boolean(nextId && nextId.name === 'function');
     };
     const matchesClassFrame = (entry) =>
       entry.braceDepth === braceStack.length &&
@@ -2529,28 +2679,27 @@ export function extractExportedDeclaratorNames(rawCode, startIdx = 0, preMasked 
     };
     const popTopClassIfSameFrame = () => {
       if (classDeclStack.length > 0 && matchesClassFrame(classDeclStack[classDeclStack.length - 1])) {
-        classDeclStack.pop();
-        return true;
+        return classDeclStack.pop();
       }
-      return false;
+      return null;
     };
 
     while (p < len) {
       const c = code[p];
       const n = p + 1 < len ? code[p + 1] : '';
-      if (c === ' ' || c === '\t' || c === '\n' || c === '\r' || c === '\f' || c === '\v') {
-        if (c === '\n' || c === '\r') sawNewline = true;
+      if (c === ' ' || c === '\t' || c === '\f' || c === '\v' || isJsLineTerminator(c)) {
+        if (isJsLineTerminator(c)) sawNewline = true;
         p += 1;
         continue;
       }
       if (c === '/' && n === '/') {
-        while (p < len && code[p] !== '\n') p += 1;
+        while (p < len && !isJsLineTerminator(code[p])) p += 1;
         continue;
       }
       if (c === '/' && n === '*') {
         p += 2;
         while (p < len && !(code[p] === '*' && code[p + 1] === '/')) {
-          if (code[p] === '\n' || code[p] === '\r') sawNewline = true;
+          if (isJsLineTerminator(code[p])) sawNewline = true;
           p += 1;
         }
         p = Math.min(len, p + 2);
@@ -2565,6 +2714,8 @@ export function extractExportedDeclaratorNames(rawCode, startIdx = 0, preMasked 
         pendingDeclHeader = false;
         pendingFuncExprHeader = false;
         pendingFuncExprBrace = false;
+        pendingAsyncArrow = false;
+        pendingGenericArrowParen = false;
         stmtBoundary = false;
         sawNewline = false;
         prevTokenCanEndStmt = true;
@@ -2579,17 +2730,37 @@ export function extractExportedDeclaratorNames(rawCode, startIdx = 0, preMasked 
         pendingDeclHeader = false;
         pendingFuncExprHeader = false;
         pendingFuncExprBrace = false;
+        pendingAsyncArrow = false;
+        pendingGenericArrowParen = false;
         stmtBoundary = false;
         sawNewline = false;
         prevTokenCanEndStmt = true;
         continue;
       }
       if (isIdentStart(c.charCodeAt(0))) {
+        const wordStart = p;
         const id = readId(p);
         const word = id ? id.name : c;
         p = id ? id.end : p + 1;
         const hadNewline = sawNewline;
         sawNewline = false;
+        if (
+          !stopOnBrace &&
+          !stopOnBracket &&
+          paren === 0 &&
+          brace === 0 &&
+          bracket === 0 &&
+          ternaryDepth === 0 &&
+          !afterDot &&
+          hadNewline &&
+          prevTokenCanEndStmt &&
+          (TOP_LEVEL_ASI_STOP_KEYWORDS.has(word) ||
+            (word === 'async' && startsAsyncFunctionOnSameLine(p)))
+        ) {
+          return wordStart;
+        }
+        pendingAsyncArrow = false;
+        pendingGenericArrowParen = false;
         if (afterDot) {
           afterDot = false;
           pendingControlKeyword = null;
@@ -2627,7 +2798,21 @@ export function extractExportedDeclaratorNames(rawCode, startIdx = 0, preMasked 
           stmtBoundary = word === 'else' || word === 'do';
           canStartRegex = word === 'else' || word === 'do';
           prevTokenCanEndStmt = false;
-        } else if (word === 'static' && stmtBoundary) {
+        } else if (
+          pendingDeclHeader ||
+          pendingFuncExprHeader ||
+          (classDeclStack.length > 0 && matchesClassFrame(classDeclStack[classDeclStack.length - 1]))
+        ) {
+          pendingControlKeyword = null;
+          pendingBlockBrace = false;
+          pendingFuncExprBrace = false;
+          stmtBoundary = false;
+          canStartRegex = false;
+          prevTokenCanEndStmt = false;
+        } else if (
+          word === 'static' &&
+          (isInClassBody() || stmtBoundary || (hadNewline && isInStmtFrame() && prevTokenCanEndStmt))
+        ) {
           pendingControlKeyword = null;
           pendingBlockBrace = true;
           pendingDeclHeader = false;
@@ -2640,7 +2825,7 @@ export function extractExportedDeclaratorNames(rawCode, startIdx = 0, preMasked 
           pendingControlKeyword = null;
           pendingBlockBrace = false;
           pendingFuncExprBrace = false;
-          if (stmtBoundary) {
+          if (stmtBoundary || (hadNewline && isInStmtFrame() && prevTokenCanEndStmt)) {
             pendingDeclHeader = true;
             pendingFuncExprHeader = false;
           } else {
@@ -2650,10 +2835,8 @@ export function extractExportedDeclaratorNames(rawCode, startIdx = 0, preMasked 
           stmtBoundary = false;
           canStartRegex = false;
           prevTokenCanEndStmt = false;
-        } else if (
-          word === 'class' &&
-          (stmtBoundary || (hadNewline && isInStmtFrame() && prevTokenCanEndStmt))
-        ) {
+        } else if (word === 'class') {
+          const isDecl = stmtBoundary || (hadNewline && isInStmtFrame() && prevTokenCanEndStmt);
           pendingControlKeyword = null;
           pendingBlockBrace = false;
           pendingDeclHeader = false;
@@ -2662,22 +2845,29 @@ export function extractExportedDeclaratorNames(rawCode, startIdx = 0, preMasked 
           classDeclStack.push({
             braceDepth: braceStack.length,
             parenDepth: parenStack.length,
-            bracketDepth: bracket
+            bracketDepth: bracket,
+            isDecl
           });
           stmtBoundary = false;
           canStartRegex = false;
           prevTokenCanEndStmt = false;
-        } else if (
-          pendingDeclHeader ||
-          pendingFuncExprHeader ||
-          (classDeclStack.length > 0 && matchesClassFrame(classDeclStack[classDeclStack.length - 1]))
-        ) {
+        } else if (word === 'export' || word === 'default') {
           pendingControlKeyword = null;
           pendingBlockBrace = false;
+          pendingFuncExprHeader = false;
           pendingFuncExprBrace = false;
-          stmtBoundary = false;
+          stmtBoundary = stmtBoundary || word === 'export';
           canStartRegex = false;
           prevTokenCanEndStmt = false;
+        } else if (word === 'async') {
+          pendingControlKeyword = null;
+          pendingBlockBrace = false;
+          pendingFuncExprHeader = false;
+          pendingFuncExprBrace = false;
+          pendingAsyncArrow = true;
+          stmtBoundary = stmtBoundary || (hadNewline && isInStmtFrame() && prevTokenCanEndStmt);
+          canStartRegex = false;
+          prevTokenCanEndStmt = true;
         } else {
           pendingControlKeyword = null;
           pendingBlockBrace = false;
@@ -2699,6 +2889,8 @@ export function extractExportedDeclaratorNames(rawCode, startIdx = 0, preMasked 
         pendingDeclHeader = false;
         pendingFuncExprHeader = false;
         pendingFuncExprBrace = false;
+        pendingAsyncArrow = false;
+        pendingGenericArrowParen = false;
         stmtBoundary = false;
         sawNewline = false;
         prevTokenCanEndStmt = true;
@@ -2706,26 +2898,38 @@ export function extractExportedDeclaratorNames(rawCode, startIdx = 0, preMasked 
       }
       if (c === '<') {
         const isFuncHeaderGeneric = pendingDeclHeader || pendingFuncExprHeader;
+        const isAsyncGenericCandidate = pendingAsyncArrow;
+        pendingAsyncArrow = false;
+        pendingGenericArrowParen = false;
         const genericEnd = matchGenericArgListEnd(p, {
-          allowDefaultEquals: canStartRegex || isFuncHeaderGeneric
+          allowDefaultEquals: canStartRegex || isFuncHeaderGeneric || isAsyncGenericCandidate
         });
         if (genericEnd !== -1) {
-          const isLeadingGenericArrow = canStartRegex && code[skipWs(genericEnd)] === '(';
-          if (!canStartRegex || isLeadingGenericArrow || isFuncHeaderGeneric) {
+          const isLeadingGenericArrow =
+            (canStartRegex || isAsyncGenericCandidate) && code[skipWs(genericEnd)] === '(';
+          const acceptGeneric =
+            isFuncHeaderGeneric ||
+            isLeadingGenericArrow ||
+            (!canStartRegex && !isAsyncGenericCandidate);
+          if (acceptGeneric) {
             p = genericEnd;
             canStartRegex = false;
             afterDot = false;
             pendingControlKeyword = null;
             pendingBlockBrace = false;
             pendingFuncExprBrace = false;
+            pendingGenericArrowParen = isLeadingGenericArrow;
             stmtBoundary = false;
             sawNewline = false;
             prevTokenCanEndStmt = false;
             continue;
           }
         }
+      } else {
+        pendingAsyncArrow = false;
       }
       if (c === '.' || (c === '?' && n === '.' && !(code[p + 2] >= '0' && code[p + 2] <= '9'))) {
+        pendingGenericArrowParen = false;
         if (c === '.' && n === '.' && code[p + 2] === '.') {
           p += 3;
           canStartRegex = true;
@@ -2763,8 +2967,11 @@ export function extractExportedDeclaratorNames(rawCode, startIdx = 0, preMasked 
               ? 'decl-header'
               : pendingFuncExprHeader
                 ? 'fn-expr-header'
-                : 'expr';
+                : pendingGenericArrowParen
+                  ? 'generic-arrow-header'
+                  : 'expr';
         parenStack.push(frameKind);
+        parenHasColonStack.push(false);
         exprTernaryStack.push(ternaryDepth);
         ternaryDepth = 0;
         paren += 1;
@@ -2773,30 +2980,46 @@ export function extractExportedDeclaratorNames(rawCode, startIdx = 0, preMasked 
         pendingFuncExprHeader = false;
         pendingFuncExprBrace = false;
         pendingBlockBrace = false;
+        pendingGenericArrowParen = false;
         stmtBoundary = false;
         canStartRegex = true;
         prevTokenCanEndStmt = false;
         p += 1;
         continue;
       }
+      pendingGenericArrowParen = false;
       pendingControlKeyword = null;
       if (c === ')') {
         paren = Math.max(0, paren - 1);
         const frame = parenStack.length > 0 ? parenStack.pop() : 'expr';
+        const hasParamTypeColon =
+          parenHasColonStack.length > 0 ? parenHasColonStack.pop() : false;
         ternaryDepth = exprTernaryStack.length > 0 ? exprTernaryStack.pop() : 0;
         pruneClassDeclStack();
         pendingFuncExprHeader = false;
-        if (ternaryDepth === 0 && frame !== 'control-header') {
-          const allowBrace = frame === 'decl-header' || frame === 'fn-expr-header';
+        if (frame !== 'control-header') {
+          const allowBrace =
+            ternaryDepth === 0 && (frame === 'decl-header' || frame === 'fn-expr-header');
           const rtEnd = skipTsReturnTypeAnnotation(p + 1, { allowBrace });
           if (rtEnd !== -1) {
-            p = rtEnd;
-            canStartRegex = false;
-            pendingBlockBrace = frame === 'decl-header';
-            pendingFuncExprBrace = frame === 'fn-expr-header';
-            stmtBoundary = false;
-            prevTokenCanEndStmt = false;
-            continue;
+            const isArrowRt = code[rtEnd] === '=' && code[rtEnd + 1] === '>';
+            const acceptRt =
+              ternaryDepth === 0 ||
+              (isArrowRt &&
+                (frame === 'decl-header' ||
+                  frame === 'fn-expr-header' ||
+                  frame === 'generic-arrow-header' ||
+                  hasParamTypeColon ||
+                  code.slice(p + 1, rtEnd).includes('<')));
+            if (acceptRt) {
+              p = rtEnd;
+              canStartRegex = false;
+              pendingBlockBrace = frame === 'decl-header';
+              pendingFuncExprBrace = frame === 'fn-expr-header';
+              stmtBoundary = false;
+              prevTokenCanEndStmt = false;
+              continue;
+            }
           }
         }
         if (frame === 'control-header') {
@@ -2828,11 +3051,20 @@ export function extractExportedDeclaratorNames(rawCode, startIdx = 0, preMasked 
         continue;
       }
       if (c === '{') {
-        const isClassBodyBrace = popTopClassIfSameFrame();
+        const classEntry = popTopClassIfSameFrame();
+        const isClassBodyBrace = classEntry !== null;
         const isFuncExprBrace = !isClassBodyBrace && pendingFuncExprBrace;
-        const isBlockBrace = pendingBlockBrace || isClassBodyBrace || stmtBoundary;
+        const isBlockBrace = pendingBlockBrace || (!isClassBodyBrace && stmtBoundary);
         braceStack.push({
-          kind: isFuncExprBrace ? 'fn-expr' : isBlockBrace ? 'block' : 'expr',
+          kind: isClassBodyBrace
+            ? classEntry.isDecl
+              ? 'class-decl'
+              : 'class-expr'
+            : isFuncExprBrace
+              ? 'fn-expr'
+              : isBlockBrace
+                ? 'block'
+                : 'expr',
           parenDepth: parenStack.length,
           bracketDepth: bracket
         });
@@ -2843,7 +3075,7 @@ export function extractExportedDeclaratorNames(rawCode, startIdx = 0, preMasked 
         pendingDeclHeader = false;
         pendingFuncExprHeader = false;
         pendingFuncExprBrace = false;
-        stmtBoundary = isBlockBrace || isFuncExprBrace;
+        stmtBoundary = isBlockBrace || isFuncExprBrace || isClassBodyBrace;
         canStartRegex = true;
         prevTokenCanEndStmt = false;
       } else if (c === '}') {
@@ -2856,7 +3088,7 @@ export function extractExportedDeclaratorNames(rawCode, startIdx = 0, preMasked 
         pendingDeclHeader = false;
         pendingFuncExprHeader = false;
         pendingFuncExprBrace = false;
-        const isBlockClose = braceFrame.kind === 'block';
+        const isBlockClose = braceFrame.kind === 'block' || braceFrame.kind === 'class-decl';
         canStartRegex = isBlockClose;
         stmtBoundary = isBlockClose;
         prevTokenCanEndStmt = true;
@@ -2951,6 +3183,9 @@ export function extractExportedDeclaratorNames(rawCode, startIdx = 0, preMasked 
           ternaryDepth -= 1;
           stmtBoundary = false;
         } else {
+          if (parenHasColonStack.length > 0) {
+            parenHasColonStack[parenHasColonStack.length - 1] = true;
+          }
           const topBrace = braceStack.length > 0 ? braceStack[braceStack.length - 1] : null;
           const inBlockFrame =
             topBrace === null || topBrace.kind === 'block' || topBrace.kind === 'fn-expr';
