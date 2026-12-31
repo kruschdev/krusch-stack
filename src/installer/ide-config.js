@@ -10,7 +10,16 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { okEnvelope } from '../db/sqlite.js';
-import { parsePacksOption, STACK_PACK_METADATA } from '../mcp/pack-registry.js';
+import {
+  createStackPackRegistry,
+  parsePacksOption,
+  STACK_PACK_METADATA
+} from '../mcp/pack-registry.js';
+import {
+  resolveAllowedComponentSet,
+  resolveRawToolCatalog,
+  resolveEffectivePinnedTools
+} from '../mcp/server.js';
 
 export const IDE_CONFIG_PATHS = {
   claude: '.mcp.json',
@@ -130,22 +139,80 @@ function getAllowedPackSlugsForConfig({ mode, profile, includeExtended = false }
   return allowed;
 }
 
+function isKruschStackPackageOrScriptToken(token) {
+  if (typeof token !== 'string') return false;
+  const trimmed = token.trim();
+  if (!trimmed) return false;
+  if (trimmed === 'krusch-stack' || trimmed.startsWith('krusch-stack@')) return true;
+  const normalized = trimmed.replace(/\\/g, '/');
+  if (normalized === 'bin/krusch-stack.js' || normalized.endsWith('/bin/krusch-stack.js')) return true;
+  if (normalized === 'krusch-stack.js' || normalized.endsWith('/krusch-stack.js')) return true;
+  return false;
+}
+
 function isKruschStackManagedServerEntry(serverName, entry) {
   if (!KNOWN_MANAGED_SERVER_NAMES.has(serverName)) return false;
   if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false;
-  if (entry.command === 'krusch-stack') return true;
-  if (Array.isArray(entry.args) && entry.args.includes('krusch-stack')) return true;
+  const command = typeof entry.command === 'string' ? entry.command.trim() : '';
+  const args = Array.isArray(entry.args) ? entry.args : [];
+  const cmdBase = path.basename(command.replace(/\\/g, '/'));
+  if (command === 'krusch-stack' || cmdBase === 'krusch-stack') {
+    const firstArg = args[0];
+    return firstArg === undefined || firstArg === 'mcp' || firstArg === 'serve';
+  }
+  const cmdLower = cmdBase.toLowerCase();
+  if (
+    cmdLower === 'npx' ||
+    cmdLower === 'npx.cmd' ||
+    cmdLower === 'node' ||
+    cmdLower === 'node.exe' ||
+    cmdLower === 'bun' ||
+    cmdLower === 'bun.exe'
+  ) {
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i];
+      if (typeof arg !== 'string') return false;
+      const trimmed = arg.trim();
+      if (trimmed === '-y' || trimmed === '--yes') {
+        if (cmdLower.startsWith('npx')) continue;
+        return false;
+      }
+      if (cmdLower.startsWith('npx') && (trimmed === '-p' || trimmed === '--package') && i + 1 < args.length) {
+        const pkg = args[++i];
+        if (!isKruschStackPackageOrScriptToken(pkg)) return false;
+        continue;
+      }
+      if (isKruschStackPackageOrScriptToken(trimmed)) {
+        const nextArg = args[i + 1];
+        return nextArg === 'mcp' || nextArg === 'serve';
+      }
+      return false;
+    }
+  }
   return false;
 }
 
 function writeFileAtomically(absPath, content) {
   const dir = path.dirname(absPath);
+  let existingMode = null;
+  try {
+    existingMode = fs.statSync(absPath).mode & 0o7777;
+  } catch (err) {
+    if (err?.code !== 'ENOENT') {
+      throw err;
+    }
+  }
   const tmpPath = path.join(
     dir,
     `.${path.basename(absPath)}.tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`
   );
   try {
-    fs.writeFileSync(tmpPath, content, 'utf8');
+    const writeOpts =
+      existingMode !== null ? { encoding: 'utf8', mode: existingMode } : { encoding: 'utf8' };
+    fs.writeFileSync(tmpPath, content, writeOpts);
+    if (existingMode !== null) {
+      fs.chmodSync(tmpPath, existingMode);
+    }
     fs.renameSync(tmpPath, absPath);
   } catch (err) {
     try {
@@ -279,13 +346,29 @@ export function generateIdeConfig({
       const serverArgs = ['-y', 'krusch-stack', 'mcp', '--server', serverName];
       if (deferTools) {
         serverArgs.push('--defer-tools');
-      } else if (parsedPacks === 'all') {
-        serverArgs.push('--packs', 'all');
-      } else if (parsedPacks === 'none') {
-        serverArgs.push('--packs', 'none');
-      } else if (Array.isArray(parsedPacks)) {
-        const serverPack = MODULAR_SERVER_TO_PACK[serverName];
-        serverArgs.push('--packs', serverPack && requestedPackSet.has(serverPack) ? serverPack : 'none');
+      } else if (parsedPacks !== undefined) {
+        const serverAllowed = resolveAllowedComponentSet({
+          server: serverName,
+          includeExtended: true
+        });
+        const serverRawTools = resolveRawToolCatalog(serverAllowed, true);
+        const serverRegistry = createStackPackRegistry(serverRawTools, {
+          pinnedToolNames: resolveEffectivePinnedTools(serverName),
+          initialPacks: 'none'
+        });
+        if (serverRegistry.packs.length > 0) {
+          if (parsedPacks === 'all') {
+            serverArgs.push('--packs', 'all');
+          } else if (parsedPacks === 'none') {
+            serverArgs.push('--packs', 'none');
+          } else if (Array.isArray(parsedPacks)) {
+            const serverPack = MODULAR_SERVER_TO_PACK[serverName];
+            serverArgs.push(
+              '--packs',
+              serverPack && requestedPackSet.has(serverPack) ? serverPack : 'none'
+            );
+          }
+        }
       }
       mcpServers[serverName] = {
         command: 'npx',

@@ -1493,7 +1493,7 @@ export function resolveAllowedComponentSet({
   if (includeExtended) {
     return new Set([...baseSet, ...MODULAR_EXTENSION_COMPONENTS]);
   }
-  return baseSet;
+  return new Set(baseSet);
 }
 
 /**
@@ -1501,9 +1501,9 @@ export function resolveAllowedComponentSet({
  * When `deferTools: true` is set, collapses the filtered catalog into pinned core tools + 3 BM25 bridge meta-tools.
  */
 export function resolveEffectivePinnedTools(server, pinnedToolNames) {
-  if (Array.isArray(pinnedToolNames)) return pinnedToolNames;
+  if (Array.isArray(pinnedToolNames)) return [...pinnedToolNames];
   if (server && Object.hasOwn(MODULAR_SERVER_PINNED_DEFAULTS, server)) {
-    return MODULAR_SERVER_PINNED_DEFAULTS[server];
+    return [...MODULAR_SERVER_PINNED_DEFAULTS[server]];
   }
   return undefined;
 }
@@ -1567,6 +1567,64 @@ const ALL_TOOL_DEF_MAP = new Map(
   [...ALL_STACK_TOOLS, ...MODULAR_EXTENSION_TOOLS].map((t) => [t.name, t])
 );
 
+function validateSchemaValue(value, schema, label, errors) {
+  if (!schema || typeof schema !== 'object') return;
+  const expectedType = schema.type;
+  if (expectedType === 'string' && typeof value !== 'string') {
+    errors.push(`Argument "${label}" must be a string`);
+    return;
+  }
+  if (expectedType === 'boolean' && typeof value !== 'boolean') {
+    errors.push(`Argument "${label}" must be a boolean`);
+    return;
+  }
+  if (expectedType === 'number' || expectedType === 'integer') {
+    if (typeof value !== 'number' || !Number.isFinite(value)) {
+      const isNumericString =
+        typeof value === 'string' && value.trim() !== '' && Number.isFinite(Number(value));
+      if (!isNumericString) {
+        errors.push(`Argument "${label}" must be a ${expectedType}`);
+      }
+    } else if (expectedType === 'integer' && !Number.isInteger(value)) {
+      errors.push(`Argument "${label}" must be an integer`);
+    }
+    return;
+  }
+  if (expectedType === 'array') {
+    if (!Array.isArray(value)) {
+      errors.push(`Argument "${label}" must be an array`);
+      return;
+    }
+    if (schema.items && typeof schema.items === 'object') {
+      for (let i = 0; i < value.length; i++) {
+        validateSchemaValue(value[i], schema.items, `${label}[${i}]`, errors);
+      }
+    }
+    return;
+  }
+  if (expectedType === 'object' || schema.required || schema.properties) {
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+      errors.push(`Argument "${label}" must be an object`);
+      return;
+    }
+    if (Array.isArray(schema.required)) {
+      for (const reqKey of schema.required) {
+        if (!Object.hasOwn(value, reqKey) || value[reqKey] === undefined) {
+          errors.push(`Missing required argument "${label}.${reqKey}"`);
+        }
+      }
+    }
+    const properties =
+      schema.properties && typeof schema.properties === 'object' ? schema.properties : null;
+    if (properties) {
+      for (const [key, propSchema] of Object.entries(properties)) {
+        if (!Object.hasOwn(value, key) || value[key] === undefined) continue;
+        validateSchemaValue(value[key], propSchema, `${label}.${key}`, errors);
+      }
+    }
+  }
+}
+
 function validateToolArguments(toolDef, args) {
   const schema = toolDef?.inputSchema;
   if (!schema || typeof schema !== 'object') return null;
@@ -1585,31 +1643,7 @@ function validateToolArguments(toolDef, args) {
   if (properties) {
     for (const [key, propSchema] of Object.entries(properties)) {
       if (!Object.hasOwn(safeArgs, key) || safeArgs[key] === undefined) continue;
-      const val = safeArgs[key];
-      const expectedType = propSchema?.type;
-      if (!expectedType) continue;
-      if (expectedType === 'string' && typeof val !== 'string') {
-        errors.push(`Argument "${key}" must be a string`);
-      } else if (expectedType === 'boolean' && typeof val !== 'boolean') {
-        errors.push(`Argument "${key}" must be a boolean`);
-      } else if (expectedType === 'array' && !Array.isArray(val)) {
-        errors.push(`Argument "${key}" must be an array`);
-      } else if (
-        expectedType === 'object' &&
-        (val === null || typeof val !== 'object' || Array.isArray(val))
-      ) {
-        errors.push(`Argument "${key}" must be an object`);
-      } else if (expectedType === 'number' || expectedType === 'integer') {
-        if (typeof val !== 'number' || !Number.isFinite(val)) {
-          const isNumericString =
-            typeof val === 'string' && val.trim() !== '' && Number.isFinite(Number(val));
-          if (!isNumericString) {
-            errors.push(`Argument "${key}" must be a ${expectedType}`);
-          }
-        } else if (expectedType === 'integer' && !Number.isInteger(val)) {
-          errors.push(`Argument "${key}" must be an integer`);
-        }
-      }
+      validateSchemaValue(safeArgs[key], propSchema, key, errors);
     }
   }
 
@@ -1784,6 +1818,14 @@ export async function dispatchStackTool(stack, toolName, rawArgs = {}, options =
         false
       );
     }
+  }
+
+  if (
+    toolName === 'brick_blast_radius' &&
+    args.targetFiles === undefined &&
+    args.changedFiles !== undefined
+  ) {
+    args = { ...args, targetFiles: args.changedFiles };
   }
 
   const targetToolDef = ALL_TOOL_DEF_MAP.get(toolName);

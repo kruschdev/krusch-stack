@@ -180,6 +180,7 @@ export function createStackPackRegistry(rawTools = [], options = {}) {
   const coreToolMap = new Map();
   const seenPackToolNames = new Set();
   const groupedByComponent = new Map();
+  const pinnedComponents = new Set();
 
   for (const rawTool of rawTools) {
     if (!rawTool || typeof rawTool !== 'object' || typeof rawTool.name !== 'string') continue;
@@ -187,7 +188,9 @@ export function createStackPackRegistry(rawTools = [], options = {}) {
     if (cleanDef.name === controlName) {
       throw new Error(`[createStackPackRegistry] Tool "${cleanDef.name}" collides with enablePackToolName.`);
     }
+    const compSlug = normalizePackKey(rawTool.component || 'general') || 'general';
     if (pinnedSet.has(cleanDef.name)) {
+      pinnedComponents.add(compSlug);
       if (!coreToolMap.has(cleanDef.name)) {
         coreToolMap.set(cleanDef.name, cleanDef);
         coreTools.push(cleanDef);
@@ -196,7 +199,6 @@ export function createStackPackRegistry(rawTools = [], options = {}) {
     }
     if (seenPackToolNames.has(cleanDef.name)) continue;
     seenPackToolNames.add(cleanDef.name);
-    const compSlug = normalizePackKey(rawTool.component || 'general') || 'general';
     if (!groupedByComponent.has(compSlug)) {
       groupedByComponent.set(compSlug, []);
     }
@@ -217,6 +219,7 @@ export function createStackPackRegistry(rawTools = [], options = {}) {
       }
       if (tools.length === 0) {
         groupedByComponent.delete(slug);
+        pinnedComponents.add(slug);
       }
       if (coreTools.length >= promoteLimit) break;
     }
@@ -265,6 +268,24 @@ export function createStackPackRegistry(rawTools = [], options = {}) {
     packs.push(normalized);
   }
 
+  const satisfiedAliasToSlug = new Map();
+  for (const slug of pinnedComponents) {
+    if (groupedByComponent.has(slug) || RESERVED_PACK_SLUGS.has(slug)) continue;
+    const meta = Object.hasOwn(STACK_PACK_METADATA, slug) ? STACK_PACK_METADATA[slug] : null;
+    const aliases = [slug, ...(meta?.aliases || [])]
+      .map(normalizePackKey)
+      .filter(Boolean);
+    for (const alias of aliases) {
+      if (
+        !RESERVED_PACK_SLUGS.has(alias) &&
+        !aliasToSlug.has(alias) &&
+        !satisfiedAliasToSlug.has(alias)
+      ) {
+        satisfiedAliasToSlug.set(alias, slug);
+      }
+    }
+  }
+
   const parsedInitial = parsePacksOption(options.initialPacks ?? 'none') ?? 'none';
   const enableAllInitially = parsedInitial === 'all';
   const enabledSlugs = new Set();
@@ -273,8 +294,12 @@ export function createStackPackRegistry(rawTools = [], options = {}) {
     for (const p of packs) enabledSlugs.add(p.slug);
   } else if (Array.isArray(parsedInitial)) {
     for (const entry of parsedInitial) {
-      const resolved = aliasToSlug.get(normalizePackKey(entry));
+      const key = normalizePackKey(entry);
+      const resolved = aliasToSlug.get(key);
       if (!resolved) {
+        if (satisfiedAliasToSlug.has(key)) {
+          continue;
+        }
         const known = packs.map((p) => p.slug).join(', ') || '(none)';
         throw new Error(
           `[createStackPackRegistry] Unknown initial pack "${entry}". Available packs: ${known}.`

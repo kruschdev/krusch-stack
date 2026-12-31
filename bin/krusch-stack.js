@@ -302,26 +302,60 @@ export function startHttpGateway(options = {}) {
     includeExtended
   });
 
+  const allowedRawToolNames = new Set(gatewayRawTools.map((t) => t.name));
+
+  const checkToolGraphAccess = (toolName) => {
+    const cleanName = String(toolName || '').trim();
+    if (!cleanName) return null;
+    if (packRegistry) {
+      if (packRegistry.enablePackToolName && cleanName === packRegistry.enablePackToolName) {
+        return null;
+      }
+      if (!packRegistry.isToolActive(cleanName)) {
+        const disabledPack = packRegistry.getPackForTool(cleanName);
+        if (disabledPack) {
+          const enableTool = packRegistry.enablePackToolName || STACK_ENABLE_PACK_TOOL;
+          return {
+            ok: false,
+            tool: cleanName,
+            summary: `Tool '${cleanName}' belongs to opt-in pack '${disabledPack}', which is not enabled. Call ${enableTool}({ pack: "${disabledPack}" }) first.`,
+            data: {
+              code: 'PACK_NOT_ENABLED',
+              pack: disabledPack,
+              enableTool
+            }
+          };
+        }
+        return {
+          ok: false,
+          tool: cleanName,
+          summary: `Tool '${cleanName}' is not enabled in the active profile`,
+          data: {
+            error: `MethodNotFound: Tool '${cleanName}' is unknown or disabled in the active KruschStack profile`,
+            code: 'TOOL_NOT_ENABLED'
+          }
+        };
+      }
+    } else if (!allowedRawToolNames.has(cleanName)) {
+      return {
+        ok: false,
+        tool: cleanName,
+        summary: `Tool '${cleanName}' is not enabled in the active profile`,
+        data: {
+          error: `MethodNotFound: Tool '${cleanName}' is unknown or disabled in the active KruschStack profile`,
+          code: 'TOOL_NOT_ENABLED'
+        }
+      };
+    }
+    return null;
+  };
+
   const gatewayToolGraph =
     options.toolGraph ||
     createToolGraphEngine(gatewayRawTools, {
       dispatcher: (toolName, toolArgs) => {
-        if (packRegistry && !packRegistry.isToolActive(toolName)) {
-          const disabledPack = packRegistry.getPackForTool(toolName);
-          if (disabledPack) {
-            const enableTool = packRegistry.enablePackToolName || STACK_ENABLE_PACK_TOOL;
-            return {
-              ok: false,
-              tool: toolName,
-              summary: `Tool '${toolName}' belongs to opt-in pack '${disabledPack}', which is not enabled. Call ${enableTool}({ pack: "${disabledPack}" }) first.`,
-              data: {
-                code: 'PACK_NOT_ENABLED',
-                pack: disabledPack,
-                enableTool
-              }
-            };
-          }
-        }
+        const denied = checkToolGraphAccess(toolName);
+        if (denied) return denied;
         return dispatchStackTool(stack, toolName, toolArgs, {
           profile: effectiveProfile,
           components: options.components,
@@ -1122,11 +1156,17 @@ export function startHttpGateway(options = {}) {
           const actionMap = {
             find: () => gatewayToolGraph.findTools(parsed),
             describe: () => gatewayToolGraph.describeTool(parsed),
-            call: () =>
-              gatewayToolGraph.callTool(
-                parsed.name || parsed.tool_name || parsed.tool || '',
+            call: () => {
+              const targetTool = String(
+                parsed.name || parsed.tool_name || parsed.tool || ''
+              ).trim();
+              const denied = checkToolGraphAccess(targetTool);
+              if (denied) return denied;
+              return gatewayToolGraph.callTool(
+                targetTool,
                 parsed.arguments || parsed.args || {}
-              ),
+              );
+            },
             outcome: () => gatewayToolGraph.reportOutcome(parsed),
             reset: () => gatewayToolGraph.resetState(),
             stats: () => ({
@@ -1324,11 +1364,6 @@ async function main() {
   }
 
   if (command === 'init') {
-    const stack = createKruschStack({
-      workspaceRoot: flags.workspaceRoot,
-      profile: flags.profile,
-      ephemeral: flags.ephemeral
-    });
     const ideRes = writeIdeConfigs({
       targetDir: flags.workspaceRoot,
       ide: flags.ide,
@@ -1347,6 +1382,11 @@ async function main() {
       process.exitCode = 1;
       return;
     }
+    const stack = createKruschStack({
+      workspaceRoot: flags.workspaceRoot,
+      profile: flags.profile,
+      ephemeral: flags.ephemeral
+    });
     const docRes = stack.doctor();
     const activeToolCount = getStackTools({
       profile: flags.profile,

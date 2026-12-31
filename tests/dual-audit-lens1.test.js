@@ -20,6 +20,8 @@ import {
   getStackTools,
   dispatchStackTool,
   createStackPackRegistry,
+  resolveAllowedComponentSet,
+  resolveEffectivePinnedTools,
   STACK_ENABLE_PACK_TOOL
 } from '../src/mcp/server.js';
 import { parseCliArgs, startHttpGateway } from '../bin/krusch-stack.js';
@@ -420,6 +422,7 @@ describe('Dual-Audit Lens 1 Regression Suite (Transport, Persistence, CLI & Inst
       );
       assert.equal(cliRes.status, 1);
       assert.equal(fs.existsSync(path.join(ws, '.mcp.json')), false);
+      assert.equal(fs.existsSync(path.join(ws, '.krusch-stack', 'stack.db')), false);
     } finally {
       fs.rmSync(ws, { recursive: true, force: true });
     }
@@ -562,6 +565,249 @@ describe('Dual-Audit Lens 1 Regression Suite (Transport, Persistence, CLI & Inst
       assert.equal(pendingRowDoc.ok, false);
       assert.equal(pendingRowDoc.data.recovery_pending_count, 1);
       docDb.close();
+    } finally {
+      fs.rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  test('R02-1 & R02-2: Unmanaged IDE entry with krusch-stack arg is preserved and existing file permissions survive atomic write', () => {
+    const ws = makeTempDir('krusch-l1-r02-ide-');
+    try {
+      const claudePath = path.join(ws, '.mcp.json');
+      const existing = {
+        mcpServers: {
+          'krusch-git': { command: 'node', args: ['standalone-git.js', '--repo', 'krusch-stack'] },
+          'krusch-fs': { command: 'npx', args: ['-y', 'other-pkg', 'krusch-stack', 'mcp'] },
+          'krusch-frontend-mcp': { command: 'npx', args: ['-y', 'krusch-stack@1.3.2', 'mcp', '--server', 'krusch-frontend-mcp'] },
+          'krusch-workspace': { command: 'krusch-stack', args: ['mcp', '--server', 'krusch-workspace'] }
+        }
+      };
+      fs.writeFileSync(claudePath, JSON.stringify(existing, null, 2), { encoding: 'utf8', mode: 0o600 });
+      fs.chmodSync(claudePath, 0o640);
+
+      const res = writeIdeConfigs({
+        targetDir: ws,
+        ide: 'claude',
+        mode: 'unified',
+        profile: 'memory-only'
+      });
+      assert.equal(res.ok, true);
+
+      const parsed = JSON.parse(fs.readFileSync(claudePath, 'utf8'));
+      assert.deepEqual(parsed.mcpServers['krusch-git'], existing.mcpServers['krusch-git']);
+      assert.deepEqual(parsed.mcpServers['krusch-fs'], existing.mcpServers['krusch-fs']);
+      assert.equal(parsed.mcpServers['krusch-frontend-mcp'], undefined);
+      assert.equal(parsed.mcpServers['krusch-workspace'], undefined);
+      assert.ok(parsed.mcpServers['krusch-stack']);
+
+      const finalMode = fs.statSync(claudePath).mode & 0o7777;
+      assert.equal(finalMode, 0o640);
+    } finally {
+      fs.rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  test('R02-3: resolveAllowedComponentSet and resolveEffectivePinnedTools return defensive copies', () => {
+    const allowed1 = resolveAllowedComponentSet({ profile: 'memory-only' });
+    allowed1.add('harness');
+    const allowed2 = resolveAllowedComponentSet({ profile: 'memory-only' });
+    assert.equal(allowed2.has('harness'), false);
+    assert.deepEqual([...allowed2], ['context']);
+
+    const pins1 = resolveEffectivePinnedTools('krusch-cascade-router');
+    pins1.push('evil_tool');
+    const pins2 = resolveEffectivePinnedTools('krusch-cascade-router');
+    assert.equal(pins2.includes('evil_tool'), false);
+    assert.deepEqual(pins2, ['krusch_route_task', 'krusch_stack_status']);
+
+    const callerPins = ['custom_a'];
+    const pins3 = resolveEffectivePinnedTools('krusch-cascade-router', callerPins);
+    pins3.push('custom_b');
+    assert.deepEqual(callerPins, ['custom_a']);
+  });
+
+  test('R02-4: Invalid CLI init creates no DB directory or stack.db on disk', () => {
+    const ws = makeTempDir('krusch-l1-r02-initdb-');
+    try {
+      const cliRes = spawnSync(
+        process.execPath,
+        [CLI_PATH, 'init', '--ide', 'claude', '--profile', 'memory-only', '--packs', 'git', '--workspace', ws, '--json'],
+        { encoding: 'utf8' }
+      );
+      assert.equal(cliRes.status, 1);
+      assert.equal(fs.existsSync(path.join(ws, '.mcp.json')), false);
+      assert.equal(fs.existsSync(path.join(ws, '.agent', 'AGENTS.md')), false);
+      assert.equal(fs.existsSync(path.join(ws, '.krusch-stack', 'stack.db')), false);
+      assert.equal(fs.existsSync(path.join(ws, '.krusch-stack')), false);
+    } finally {
+      fs.rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  test('R02-5: Fully pinned modular components omit --packs in ide-config and accept valid pinned pack names in pack-registry', () => {
+    const modCfg = generateIdeConfig({ mode: 'modular', profile: 'core', packs: 'router' });
+    assert.equal(modCfg.mcpServers['krusch-cascade-router'].args.includes('--packs'), false);
+    assert.deepEqual(modCfg.mcpServers['krusch-git'].args.slice(-2), ['--packs', 'none']);
+
+    const modCfgAll = generateIdeConfig({ mode: 'modular', profile: 'core', packs: 'all' });
+    assert.equal(modCfgAll.mcpServers['krusch-cascade-router'].args.includes('--packs'), false);
+
+    // Explicitly passing --packs router to the fully pinned router server is a no-op, not an error
+    const routerTools = getStackTools({ server: 'krusch-cascade-router', packs: 'router' });
+    assert.deepEqual(
+      routerTools.map((t) => t.name).sort(),
+      ['krusch_route_task', 'krusch_stack_status']
+    );
+
+    // Truly unknown/unowned pack names are still rejected
+    assert.throws(
+      () => getStackTools({ server: 'krusch-cascade-router', packs: 'git' }),
+      /Unknown initial pack "git"/
+    );
+    assert.throws(
+      () => getStackTools({ server: 'krusch-cascade-router', packs: 'nonexistent-pack' }),
+      /Unknown initial pack "nonexistent-pack"/
+    );
+
+    // Promoted fallback component pack name is also accepted as already-satisfied
+    const promotedRegistry = createStackPackRegistry(
+      [
+        {
+          name: 'custom_alpha',
+          component: 'custom',
+          description: 'Custom alpha tool',
+          inputSchema: { type: 'object', properties: {} },
+          annotations: {
+            title: 'Custom Alpha',
+            readOnlyHint: true,
+            destructiveHint: false,
+            idempotentHint: true,
+            openWorldHint: false
+          }
+        }
+      ],
+      { initialPacks: ['custom'] }
+    );
+    assert.equal(promotedRegistry.coreTools.length, 1);
+
+    // CLI init --modular --profile core --packs router succeeds end-to-end
+    const ws = makeTempDir('krusch-l1-r02-router-');
+    try {
+      const cliRes = spawnSync(
+        process.execPath,
+        [CLI_PATH, 'init', '--ide', 'claude', '--modular', '--profile', 'core', '--packs', 'router', '--workspace', ws, '--json'],
+        { encoding: 'utf8' }
+      );
+      assert.equal(cliRes.status, 0, cliRes.stderr);
+      const parsed = JSON.parse(fs.readFileSync(path.join(ws, '.mcp.json'), 'utf8'));
+      assert.equal(parsed.mcpServers['krusch-cascade-router'].args.includes('--packs'), false);
+    } finally {
+      fs.rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  test('R02-6: Injected toolGraph still enforces gateway profile and pack filtering on /tool-graph/call', async () => {
+    const ws = makeTempDir('krusch-l1-r02-injtg-');
+    let gwProfile = null;
+    let gwPacks = null;
+    try {
+      const fullStack = createKruschStack({ workspaceRoot: ws, ephemeral: true, profile: 'full' });
+
+      gwProfile = await startHttpGateway({
+        stack: fullStack,
+        toolGraph: fullStack.toolGraph,
+        workspaceRoot: ws,
+        profile: 'memory-only',
+        deferTools: false,
+        port: 0
+      });
+      const base1 = `http://127.0.0.1:${gwProfile.port}`;
+      const blockedProfile = await fetch(`${base1}/tool-graph/call`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'krusch_run', arguments: { goal: 'escape' } })
+      });
+      assert.equal(blockedProfile.status, 403);
+      assert.equal((await blockedProfile.json()).data.code, 'TOOL_NOT_ENABLED');
+
+      const allowedProfile = await fetch(`${base1}/tool-graph/call`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'krusch_context_health', arguments: {} })
+      });
+      assert.equal(allowedProfile.status, 200);
+
+      gwPacks = await startHttpGateway({
+        stack: fullStack,
+        toolGraph: fullStack.toolGraph,
+        workspaceRoot: ws,
+        profile: 'full',
+        packs: 'none',
+        port: 0
+      });
+      const base2 = `http://127.0.0.1:${gwPacks.port}`;
+      const blockedPack = await fetch(`${base2}/tool-graph/call`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'generate_color_palette', arguments: {} })
+      });
+      assert.equal(blockedPack.status, 403);
+      assert.equal((await blockedPack.json()).data.code, 'PACK_NOT_ENABLED');
+    } finally {
+      if (gwProfile?.server) await new Promise((resolve) => gwProfile.server.close(resolve));
+      if (gwPacks?.server) await new Promise((resolve) => gwPacks.server.close(resolve));
+      fs.rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  test('R02-7 & R02-8: brick_blast_radius accepts changedFiles alias and krusch_run validates nested edit required fields', async () => {
+    const ws = makeTempDir('krusch-l1-r02-args-');
+    try {
+      fs.writeFileSync(path.join(ws, 'index.js'), 'export const ok = true;\n', 'utf8');
+      const stack = createKruschStack({ workspaceRoot: ws, ephemeral: true, profile: 'full', includeExtended: true });
+
+      // R02-7: changedFiles alias works without targetFiles
+      const blastRes = await dispatchStackTool(stack, 'brick_blast_radius', {
+        repoRoot: ws,
+        changedFiles: ['index.js']
+      });
+      assert.equal(blastRes.ok, true);
+
+      // Missing both targetFiles and changedFiles still fails validation
+      const blastMissing = await dispatchStackTool(stack, 'brick_blast_radius', { repoRoot: ws });
+      assert.equal(blastMissing.ok, false);
+      assert.equal(blastMissing.data.code, 'INVALID_ARGUMENTS');
+
+      // Non-array changedFiles fails validation
+      const blastBadType = await dispatchStackTool(stack, 'brick_blast_radius', {
+        repoRoot: ws,
+        changedFiles: 'index.js'
+      });
+      assert.equal(blastBadType.ok, false);
+      assert.equal(blastBadType.data.code, 'INVALID_ARGUMENTS');
+
+      // R02-8: krusch_run validates nested required fields inside edits[]
+      const missingEditContent = await dispatchStackTool(stack, 'krusch_run', {
+        goal: 'update',
+        edits: [{ file_path: 'index.js' }]
+      });
+      assert.equal(missingEditContent.ok, false);
+      assert.equal(missingEditContent.data.code, 'INVALID_ARGUMENTS');
+      assert.match(missingEditContent.summary, /edits\[0\]\.content/);
+
+      const badEditType = await dispatchStackTool(stack, 'krusch_run', {
+        goal: 'update',
+        edits: [{ file_path: 'index.js', content: 42 }]
+      });
+      assert.equal(badEditType.ok, false);
+      assert.equal(badEditType.data.code, 'INVALID_ARGUMENTS');
+      assert.match(badEditType.summary, /edits\[0\]\.content/);
+
+      const validEdit = await dispatchStackTool(stack, 'krusch_run', {
+        goal: 'update',
+        edits: [{ file_path: 'index.js', content: 'export const ok = false;\n' }]
+      });
+      assert.equal(validEdit.ok, true);
     } finally {
       fs.rmSync(ws, { recursive: true, force: true });
     }
